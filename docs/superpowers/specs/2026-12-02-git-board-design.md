@@ -80,8 +80,8 @@
 
 | 入口 | 说明 |
 |---|---|
-| 会话标题栏的图标按钮 | 一次点击打开；图标来自 `conversation.session.header.corner` 或同层 header 槽位，具体槽位由 spike S1 确认 |
-| `/git-board` 斜杠命令 | 无图标依赖；命令执行时由客户端打开弹层（也可只返回文本，见回落） |
+| 会话标题栏的图标按钮 | 一次点击打开；注册到 `conversation.session.header.utilities`（`corner` 已被右栏展开按钮独占，仅作备份） |
+| `/git-board` 斜杠命令 | 无图标依赖；客户端监听 `command/executed` 后打开弹层，命令本身只返回文本回执 |
 
 弹层尺寸建议：宽度 `min(1100px, 92vw)`，高度 `min(720px, 84vh)`，内容区自行滚动；主题走
 `--dsw-alias-*` token，不写字面色值。
@@ -97,9 +97,12 @@
 | 输入框下方 dock | 否 | 一行高度 | 空间不足，全表要再弹一层 |
 | 插件页配置卡 | 否 | 无 | 要先进插件页，且插件页不适合放表格 |
 
-**技术风险**：DSH 没有公开的「插件注册模态框」入口，弹层要由插件组件用 portal 自绘；
-焦点陷阱、Esc、滚动锁定、与宿主快捷键的冲突都得自己处理。宿主文档要求不加载宿主 UI 基元包、
-照其源码抄样式与行为。S1 验不通时的回落顺序：主面板页面（参考 Schedule 的 Automation tasks 页）→ `conversation.input.dock` 一行摘要 + 弹层。
+**弹层实现（spike S1 已确认，2026-12-02）**：DSH 没有公开的「插件注册模态框」入口，且
+`dsh-client-ui-primitives` 未随安装分发（仅 devDependency），弹层必须自绘：`createPortal(document.body)`
+（宿主对浮层的既定要求）+ `role="dialog"`/`aria-modal="true"` + body 滚动锁 + 遮罩点击关闭 +
+焦点陷阱（打开记 `activeElement`、Tab 循环、关闭还原）。**Escape 必须在 `capture` 阶段
+`stopPropagation`**，否则会命中宿主的「Esc Esc 停止当前回合」。z-index 高于宿主 dialog 层，
+顶部留白参考 `--dsh-frame-overlay-top`。`shell.overlay` 是注册即挂载的常驻覆盖层，不用于本弹层。
 
 ### 3.2 弹层内容：两栏同屏（A）
 
@@ -250,8 +253,11 @@ type RecentWork = {
 2. 面板通过 `ctx.remote.commands.execute(sessionId, line, [])` 调用同一命令（dispatch dock 就是这么切档位的）。
 3. 后续可加 agent 工具 `git_board`（与命令共用方法），本期不做，避免扩大工具面。
 
-**待 spike 验证**：命令返回值能否携带结构化 JSON。若只能返回文本，降级为
-「Host 把快照写成 JSON 文件到插件目录，客户端读取」，契约不变、只换传输。
+**返回通道（spike S2 已确认，2026-12-02）**：`ctx.remote.commands.execute` 的返回值被 strict schema
+限死为 `{ commandId, result: { kind, text?, sourceEventSeq? } }`，无法携带结构化对象。因此约定：
+`text` 以版本前缀 `@@git-board:1@@` 开头，后接 `JSON.stringify(快照)`；客户端 `startsWith` 后
+`JSON.parse`，解析失败按错误处理。单次载荷控制在 200KB 以内；超限才降级为临时文件 + 文本摘要，
+那不是默认通道。
 
 ## 6. 失败面与安全
 
@@ -285,7 +291,6 @@ type RecentWork = {
 
 | 键 | 默认 | 说明 |
 |---|---|---|
-| `headerButton` | `true` | 是否在会话标题栏注册入口图标；关掉只留 `/git-board` 命令 |
 | `enabled` | `true` | 总开关；关闭即不注册命令、不采集 cwd |
 | `maxProjects` | `12` | 注册表上限，也是「打开即检查」的上限 |
 | `retentionDays` | `30` | 超过该天数未出现的项目自动剪枝 |
@@ -310,15 +315,17 @@ type RecentWork = {
   `--no-merges` 过滤生效、窗口切换后排行重排序、同一天多项目提交的合计与分组一致；
 - 新行为先加回归用例（沿用本仓库惯例）。
 
-## 10. 风险与 spike（阻塞实施）
+## 10. 风险与 spike（结论：2026-12-02 已验）
 
-| # | 未验证项 | 验证方式 | 验不通的退路 |
-|---|---|---|---|
-| S1 | 模态弹层能否由插件自绘：可用的标题栏图标槽位、portal 与主题 token、焦点陷阱与 Esc 是否与宿主快捷键冲突；`/git-board` 命令能否触发客户端打开弹层 | 写 30 行探查插件：注册一个标题栏按钮 + portal 弹层，验证 Esc/遮罩/焦点，并读 `dsh-client-ui-primitives` 的 Modal 实现与 `conversation.session.header.*` 槽位 | 回落主面板页面（参考 `dsh-client-ui-schedule` 的 Automation tasks 页）→ 再回落 `conversation.input.dock` 一行摘要 + 弹层 |
-| S2 | 会话命令能否把结构化 JSON 带回客户端 | 探查插件注册一个返回对象的命令，客户端打印收到的值 | 改为「快照 JSON 文件 + 客户端读取」 |
-| S3 | Host 插件能否 `execFile('git')` | 探查插件在 `agent/created` 里跑 `git --version` 并落日志 | 无退路：不能执行 git 则本插件不成立，回到「纯 git 配置方案」 |
+| # | 结论 | 证据锚点 |
+|---|---|---|
+| S1 | PASS：`conversation.session.header.utilities` 与 `corner` 座位存在；弹层用 `createPortal` 自绘可行；`dsh-client-ui-primitives` 未分发，Esc/焦点/滚动锁自写 | `dsh-client-ui-sidebar-right/README.md:59`、`dsh-client-ui-conversation/README.md:119`、`dsh-client-ui-conversation/README.md:145` |
+| S2 | FAIL：命令返回 strict schema 只允许 `{ commandId, result: { kind, text? } }`；改走版本前缀 JSON 文本 | `dsh-commands/lib/typert.remote-client.js:21-31` |
+| S3 | PASS：宿主自身 spawn `git ls-remote`，installed Host code 与插件同进程执行 | `dsh-plugin-manager/README.md:31`、`dsh-plugin-manager/README.md:60` |
 
-S1/S2/S3 全部在写正式实现之前完成；任一不通，先向我报告再决定范围。
+残余 UNKNOWN（不阻塞）：header 座位 `inject` 是否收到 `sessionId`——实现按可选参数兜底，
+并在诊断日志打印实参；`--dsh-frame-overlay-top` 的实际值在运行时读 CSS 变量，不写死。
+完整证据见 `dispatch/git-board-spike.md`（工作文件，不入库）。
 
 ## 11. 交付分阶段
 
