@@ -5,24 +5,34 @@
 
 ## 1. 冻结契约（批间只读）
 
-命令 `/git-board` 的返回，Host 与 Client 双方按下表实现，任一方不得单方面改字段：
+命令 `/git-board` **只有文本通道**：宿主 `remote.commands.execute` 的 result 是 strict
+schema（只承认 `kind` / `text` / `sourceEventSeq`），结构化字段会被丢弃，因此 Host 不返回
+`data`，也不存在 `ok:true/data` 包装；客户端只从 `text` 解析。
+
+| 子命令 | `text` 形态 |
+|---|---|
+| `/git-board` | 一行回执文本，如 `git-board：3 个项目，1 个落后（面板由客户端打开）` |
+| `/git-board snapshot` | `@@git-board:1@@` + 纯 JSON（完整载荷，见下） |
+| `/git-board recent <7\|14\|30>` | `@@git-board:1@@` + 纯 JSON（`recent`、`registryUpdatedAt`、`autoCheck`、`sync`） |
+| `/git-board check [path]` | `@@git-board:1@@` + 纯 JSON（`projects`、`registryUpdatedAt`、`autoCheck`、`sync`） |
+| `/git-board ignore <path>` | 同 `check` |
+| `/git-board sync <path>` | 纯文本回执（成功或失败原因），不带前缀 |
+
+完整载荷（`snapshot`）：
 
 ```json
 {
-  "ok": true,
-  "data": {
-    "projects": [ProjectRow],
-    "recent": RecentWork,
-    "registryUpdatedAt": 1733145600000
-  }
+  "projects": [ProjectRow],
+  "recent": RecentWork,
+  "registryUpdatedAt": 1733145600000,
+  "autoCheck": true,
+  "sync": { "enabled": true, "autostash": true }
 }
 ```
 
 - `ProjectRow`、`RecentWork`、`DayBucket`、`ProjectActivity`、`CommitEntry` 的字段名与
-  类型以设计稿 §4 为准，逐字一致；
-- Host 的 handler 返回 `{ kind: "success", text: "<JSON>", data: <同一对象> }`——`text` 是
-  兜底通道，`data` 是结构化通道；客户端用 `extractCommandPayload(outcome)` 先取 `data`，
-  没有再从 `text` 解析 JSON（S2 未定，两条通道都实现）；
+  类型以设计稿 §4 为准，逐字一致；各子命令按需裁剪上表列出的字段；
+- 前缀 `@@git-board:1@@` 后必须是纯 JSON，不拼任何其它字符；客户端解析失败按不可用处理；
 - `error` 一律 `{ kind: "error", text: "<可读原因>" }`，不抛异常。
 
 ## 2. 批次

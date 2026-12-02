@@ -28,8 +28,8 @@ function parseMs(isoString) {
   return Number.isFinite(ms) ? ms : null
 }
 
-// projectActivity 的签名不带时区，活跃天数只能取提交自带日历日（ISO 前缀）；
-// 图表分桶另有 bucketByDay(tzOffsetMinutes) 负责时区换算。
+// 活跃天数口径：显式注入 tzOffsetMinutes 时与 bucketByDay 共用 dayKey；
+// 未注入时沿用提交自带日历日（ISO 前缀），保证既有调用方行为不变。
 const ISO_DATE_PREFIX = /^(\d{4}-\d{2}-\d{2})(?:[T ]|$)/
 
 function commitDayKey(date) {
@@ -38,6 +38,10 @@ function commitDayKey(date) {
     if (match) return match[1]
   }
   return dayKey(date, 0)
+}
+
+function activityDayKey(date, tzOffsetMinutes) {
+  return Number.isFinite(tzOffsetMinutes) ? dayKey(date, tzOffsetMinutes) : commitDayKey(date)
 }
 
 /**
@@ -157,9 +161,10 @@ export function bucketByDay(commits, { windowDays = 0, now = Date.now(), tzOffse
  * 项目活跃度：commits 降序，同数按 name 升序。registry 内零提交项目也保留。
  * @param {Array<{projectId: string, projectName?: string, date: string}>} commits
  * @param {Array<{id?: string, projectId?: string, name?: string}>} projects
+ * @param {number} [tzOffsetMinutes] 显式传入时按该时区计活跃天数（与 bucketByDay 同口径）；省略时沿用提交自带日历日。
  * @returns {Array<{projectId: string, name: string, commits: number, activeDays: number, lastCommitAt: string|null}>}
  */
-export function projectActivity(commits, projects) {
+export function projectActivity(commits, projects, tzOffsetMinutes) {
   const list = Array.isArray(commits) ? commits : []
   const registry = Array.isArray(projects) ? projects : []
   const meta = new Map()
@@ -188,7 +193,7 @@ export function projectActivity(commits, projects) {
     }
     const ms = parseMs(commit.date)
     if (ms === null) continue
-    const key = commitDayKey(commit.date)
+    const key = activityDayKey(commit.date, tzOffsetMinutes)
     const stat = stats.get(projectId) || { commits: 0, days: new Set(), lastCommitAt: null, lastMs: -Infinity }
     stat.commits += 1
     if (key !== null) stat.days.add(key)
@@ -239,7 +244,7 @@ export function buildRecentWork({
       windowDays: length,
       since: new Date(nowMs).toISOString(),
       days,
-      projects: projectActivity([], registry),
+      projects: projectActivity([], registry, offset),
       totalCommits: 0,
       activeProjects: 0,
       timeline: [],
@@ -261,6 +266,7 @@ export function buildRecentWork({
   const projectRows = projectActivity(
     inWindow.map(({ commit }) => commit),
     registry,
+    offset,
   )
   const nameById = new Map()
   for (const project of registry) {

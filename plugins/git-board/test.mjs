@@ -97,6 +97,42 @@ check('ls-remote parses a 40/64 hex sha and rejects junk', () => {
   assert.equal(parseLsRemote('deadbeef\trefs/heads/main'), null)
 })
 
+check('decideRemoteState returns fresh for equal shas, stale for differs, unknown when missing', () => {
+  assert.equal(decideRemoteState({ remoteSha: SHA_A, localSha: SHA_A }), 'fresh')
+  assert.equal(decideRemoteState({ remoteSha: SHA_A, localSha: SHA_B }), 'stale')
+  assert.equal(decideRemoteState({ remoteSha: null, localSha: SHA_A }), 'unknown')
+  assert.equal(decideRemoteState({ remoteSha: SHA_A, localSha: '' }), 'unknown')
+  assert.equal(decideRemoteState({ remoteSha: SHA_A }), 'unknown')
+  assert.equal(decideRemoteState({}), 'unknown')
+  assert.equal(decideRemoteState(), 'unknown')
+})
+
+check('normalizeProject prefers realpath, falls back to path and takes the last segment as name', () => {
+  const winPath = 'C:\\work\\alpha\\'
+  const winReal = 'C:\\real\\alpha'
+  assert.deepEqual(normalizeProject({ path: winPath, realpath: winReal, seenAt: 7 }), {
+    id: winReal,
+    name: 'alpha',
+    path: winPath,
+    lastSeenAt: 7,
+  })
+  const posixPath = '/srv/repos/beta/'
+  assert.deepEqual(normalizeProject({ path: posixPath, realpath: null, seenAt: 3 }), {
+    id: posixPath,
+    name: 'beta',
+    path: posixPath,
+    lastSeenAt: 3,
+  })
+  assert.deepEqual(normalizeProject({ path: '/srv/repos/beta' }), {
+    id: '/srv/repos/beta',
+    name: 'beta',
+    path: '/srv/repos/beta',
+    lastSeenAt: 0,
+  })
+  assert.equal(normalizeProject({}).id, '')
+  assert.equal(normalizeProject({}).name, '')
+})
+
 // 3. log -------------------------------------------------------------------
 
 check('log parses multiple lines, keeps tabs in subject, skips empty and truncated', () => {
@@ -225,6 +261,20 @@ check('projectActivity sorts by commits then name and computes active days', () 
   })
 })
 
+check('projectActivity counts active days in the injected timezone', () => {
+  const projects = [{ id: 'p1', name: 'alpha' }]
+  const commits = [
+    { projectId: 'p1', projectName: 'alpha', sha: '1', date: '2026-12-01T20:00:00.000Z' }, // 东八区 12-02
+    { projectId: 'p1', projectName: 'alpha', sha: '2', date: '2026-12-01T10:00:00.000Z' }, // 东八区 12-01
+  ]
+  // UTC 同一天，东八区跨两天：与 bucketByDay 同一时区口径。
+  assert.equal(projectActivity(commits, projects, 0)[0].activeDays, 1)
+  const cn = projectActivity(commits, projects, TZ_CN)
+  assert.equal(cn[0].activeDays, 2)
+  assert.equal(cn[0].commits, 2)
+  assert.equal(cn[0].lastCommitAt, '2026-12-01T20:00:00.000Z')
+})
+
 // 7. buildRecentWork -------------------------------------------------------
 
 check('buildRecentWork reports totals, since and a sorted truncated timeline', () => {
@@ -264,6 +314,24 @@ check('buildRecentWork reports totals, since and a sorted truncated timeline', (
   assert.equal(quiet.days.length, 7)
   assert.deepEqual(quiet.timeline, [])
   assert.equal(quiet.projects.length, 2)
+})
+
+check('buildRecentWork forwards tzOffsetMinutes into day buckets and active days', () => {
+  const now = Date.parse('2026-12-02T04:00:00.000Z') // 东八区 2026-12-02 12:00
+  const projects = [{ id: 'p1', name: 'alpha' }]
+  const commits = [
+    { projectId: 'p1', projectName: 'alpha', sha: '1', date: '2026-12-01T20:00:00.000Z' }, // 东八区 12-02
+    { projectId: 'p1', projectName: 'alpha', sha: '2', date: '2026-12-01T10:00:00.000Z' }, // 东八区 12-01
+  ]
+  const cn = buildRecentWork({ commits, projects, windowDays: 3, now, tzOffsetMinutes: TZ_CN })
+  assert.deepEqual(cn.days.map((day) => day.total), [0, 1, 1])
+  assert.equal(cn.projects[0].activeDays, 2)
+
+  const utc = buildRecentWork({ commits, projects, windowDays: 3, now, tzOffsetMinutes: 0 })
+  assert.deepEqual(utc.days.map((day) => day.total), [0, 2, 0])
+  assert.equal(utc.projects[0].activeDays, 1)
+  // 两种口径下总提交数一致，仅按天分布不同。
+  assert.equal(cn.totalCommits, utc.totalCommits)
 })
 
 // 8. store -----------------------------------------------------------------

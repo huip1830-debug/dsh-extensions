@@ -170,7 +170,7 @@ type ProjectRow = {
   branch: string | null      // detached 时 null
   detached: boolean
   upstream: string | null    // 例 'origin/main'；无 upstream 时 null
-  dirty: number              // status --porcelain=v2 的条目数
+  dirty: number | null       // status --porcelain=v2 的条目数；本地读取失败时 null（不是 0）
   ahead: number | null       // 上次 fetch 时的领先数
   behind: number | null      // 上次 fetch 时的落后数
   remoteState: RemoteState

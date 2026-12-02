@@ -41,7 +41,7 @@ export const inject = []
 const PAYLOAD_PREFIX = '@@git-board:1@@'
 
 /** 非法参数的唯一回执（设计稿 §5.4）。 */
-const USAGE = '用法：/git-board [recent <7|14|30>|check [path]|sync <path>|ignore <path>]'
+const USAGE = '用法：/git-board [snapshot|recent <7|14|30>|check [path]|sync <path>|ignore <path>]'
 
 /** 近期工作窗口只允许这三档（设计稿 §4、§8）。 */
 const WINDOWS = [7, 14, 30]
@@ -49,8 +49,18 @@ const WINDOWS = [7, 14, 30]
 /** git 输出缓冲上限：4MB（设计稿 §5.2）。 */
 const MAX_BUFFER = 4 * 1024 * 1024
 
-/** 环境净化要删除的交互变量：不让 git 打开编辑器 / pager 挂住宿主进程。 */
-const GIT_ENV_DROP = ['GIT_EDITOR', 'GIT_PAGER', 'GIT_SEQUENCE_EDITOR']
+/**
+ * 环境净化要删除的变量，两类：
+ *   1. 交互：不让 git 打开编辑器 / pager 挂住宿主进程；
+ *   2. 指错仓库：宿主机上继承来的仓库定向变量会让命令指向别的仓库（甚至别的
+ *      worktree 的 index），同步时造成误读、误写、误 abort。
+ * `GIT_SSH` / `GIT_SSH_COMMAND` 是认证所需，刻意保留。
+ */
+const GIT_ENV_DROP = [
+  'GIT_EDITOR', 'GIT_PAGER', 'GIT_SEQUENCE_EDITOR',
+  'GIT_DIR', 'GIT_WORK_TREE', 'GIT_INDEX_FILE', 'GIT_OBJECT_DIRECTORY',
+  'GIT_ALTERNATE_OBJECT_DIRECTORIES', 'GIT_NAMESPACE', 'GIT_COMMON_DIR',
+]
 
 /**
  * 本地只读命令（status/log/rev-parse）的超时下限。
@@ -199,7 +209,10 @@ async function mapLimit(items, limit, task) {
 // ---------------------------------------------------------------------------
 // git 执行（设计要求 3）：execFile + 环境净化 + 一切错误转 { ok:false, reason }
 
-/** 净化后的环境：禁交互提示、稳定 locale，并去掉用户自定义的编辑器/pager 变量。 */
+/**
+ * 净化后的环境：禁交互提示、稳定 locale，去掉编辑器/pager 与仓库定向变量
+ * （`GIT_SSH*` 保留，认证需要）。
+ */
 function gitEnv() {
   const env = { ...process.env }
   env.GIT_TERMINAL_PROMPT = '0'
@@ -292,7 +305,10 @@ function toCommit(parsed) {
   }
 }
 
-/** 该项目的空行（读取失败时的降级形态，字段仍严格照 §4）。 */
+/**
+ * 该项目的空行（读取失败时的降级形态，字段仍严格照 §4）。
+ * `dirty` 用 null 表示「未知」，绝不用 0 冒充「干净」。
+ */
 function emptyRow(entry) {
   return {
     id: entry.id,
@@ -301,7 +317,7 @@ function emptyRow(entry) {
     branch: null,
     detached: false,
     upstream: null,
-    dirty: 0,
+    dirty: null,
     ahead: null,
     behind: null,
     remoteState: 'unknown',
@@ -309,6 +325,17 @@ function emptyRow(entry) {
     lastCommit: null,
     recentCommits: [],
   }
+}
+
+/**
+ * 本地读取失败的分类诊断（写进 `remoteDetail`）。
+ * 未装 git → `no-git`；git 能跑但目录不是仓库 → `not-a-repo`；其余用 git 失败的
+ * 具体 reason（`timeout` / `max-buffer` / `busy` / `exit` …），再附首行原文。
+ */
+function localFailureDetail(failure) {
+  if (failure.reason === 'no-git') return 'no-git：未安装 git 或 git 不在 PATH 中'
+  if (/not a git repository|not a repository/i.test(failure.message)) return 'not-a-repo：该目录不是 git 仓库'
+  return `${failure.reason}：${failure.message}`
 }
 
 /**
@@ -335,17 +362,28 @@ async function readProject(entry, settings) {
       row.name = basename(row.path) || row.name
     }
 
-    const status = statusResult.ok
-      ? parseStatusV2(statusResult.stdout)
-      : { branch: null, detached: false, upstream: null, ahead: null, behind: null, dirty: 0 }
+    // 仓库级探测（toplevel / HEAD / status）任一失败即「本地读取失败」：branch 保持
+    // null、dirty 保持 null（未知，不是 0）、remoteState 置 error 并写明原因；
+    // 不再拿解析出的空值去猜 detached / 干净。
+    const decisive = !topResult.ok
+      ? topResult
+      : (!branchResult.ok ? branchResult : (!statusResult.ok ? statusResult : null))
+    if (decisive !== null) {
+      row.remoteState = 'error'
+      row.remoteDetail = localFailureDetail(decisive)
+      settings.log(`read project failed (${row.id}): ${decisive.reason} ${decisive.message}`)
+      return { row, commits }
+    }
+
+    const status = parseStatusV2(statusResult.stdout)
     const branchName = branchResult.ok ? branchResult.stdout.trim() : ''
-    // detached 的两种信号：`rev-parse` 返回 HEAD，或 status 头写 (detached)。
-    const detached = status.detached === true || branchName === 'HEAD'
+    // detached 只在 `rev-parse --abbrev-ref HEAD` 成功且结果确为 HEAD 时成立。
+    const detached = branchName === 'HEAD'
     row.detached = detached
     row.branch = detached
       ? null
       : (branchName !== '' ? branchName : (typeof status.branch === 'string' ? status.branch : null))
-    row.dirty = typeof status.dirty === 'number' ? status.dirty : 0
+    row.dirty = typeof status.dirty === 'number' ? status.dirty : null
     // 无 upstream（命令失败）即 null；ahead/behind 只在有 upstream 时有意义。
     row.upstream = upstreamResult.ok ? parseUpstream(upstreamResult.stdout) : null
     row.ahead = row.upstream === null ? null : (typeof status.ahead === 'number' ? status.ahead : null)
@@ -455,10 +493,22 @@ function recentWorkOf(commits, entries, windowDays, now, config) {
  */
 async function probeRemote(row, config, settings) {
   try {
-    if (row.detached === true || typeof row.branch !== 'string' || row.branch === '') {
+    // 本地读取已失败：没有可信的 branch / upstream 基准，保留原诊断，不覆盖成
+    // 「请先切到分支」这种误导性结论。
+    if (row.remoteState === 'error') return
+    // detached 只可能由 `rev-parse --abbrev-ref HEAD` 成功且返回 HEAD 得到。
+    if (row.detached === true) {
       row.remoteState = 'error'
-      row.remoteDetail = '当前处于 detached HEAD 或无分支，请先切到分支再检查'
+      row.remoteDetail = '当前处于 detached HEAD，请先切到分支再检查'
       row.checkedAt = Date.now()
+      return
+    }
+    // branch 为 null 但不是 detached：属于本地读取不完整，按 error 处理。
+    if (typeof row.branch !== 'string' || row.branch === '') {
+      row.remoteState = 'error'
+      row.remoteDetail = '无法读取当前分支（本地仓库状态读取失败），跳过远端检查'
+      row.checkedAt = Date.now()
+      settings.log(`probe skipped (${row.id}): no branch`)
       return
     }
     const remote = remoteOf(row.upstream)
@@ -518,27 +568,65 @@ async function applyRemoteChecks(rows, config, settings) {
 }
 
 // ---------------------------------------------------------------------------
-// 同步（设计要求 6）：唯一写操作；失败/冲突立即 rebase --abort
+// 同步（设计要求 6）：唯一写操作；只回滚「本次同步自己制造出来的」 rebase
 
 /** 冲突类失败的可读补充（设计稿 §6：报冲突并给两条出路）。 */
 function conflictHint(message) {
   if (!/CONFLICT|Automatic merge failed|needs merge|Resolve all conflicts|unmerged/i.test(String(message))) return ''
-  return '（冲突：已执行 git rebase --abort 恢复同步前状态；可手动解决后重试，或在单独的 worktree 中处理）'
+  return '（冲突：可解决后 git rebase --continue，或 git rebase --abort 放弃本次同步；也可在单独的 worktree 中处理）'
 }
 
-/** 忽略 abort 自身的错误：恢复失败不改变「同步失败」这个结论。 */
-async function abortRebase(cwd, timeout, log) {
+/** rebase 的两个状态目录（`--git-path` 的入参）。 */
+const REBASE_PATH_NAMES = ['rebase-merge', 'rebase-apply']
+
+/**
+ * 探测 rebase 是否进行中：`git rev-parse --git-path <name>` 给出本仓库（含 linked
+ * worktree）内的真实路径，路径存在即视为进行中。不假设 cwd 就是 .git 所在目录。
+ * @returns {Promise<'yes'|'no'|'unknown'>} `unknown` 表示两条探测命令都没给出可信结果
+ */
+async function detectRebase(cwd, timeout, log) {
+  let unknown = false
+  for (const name of REBASE_PATH_NAMES) {
+    const result = await runGit(['rev-parse', '--git-path', name], { cwd, timeout })
+    if (!result.ok) {
+      unknown = true
+      log(`rebase probe failed (${cwd}, ${name}): ${result.reason} ${result.message}`)
+      continue
+    }
+    const relative = result.stdout.trim()
+    if (relative === '') {
+      unknown = true
+      continue
+    }
+    if (existsSync(resolve(cwd, relative))) return 'yes'
+  }
+  return unknown ? 'unknown' : 'no'
+}
+
+/**
+ * 恢复同步前状态：仅当「同步前没有 rebase、同步后出现」时才 `git rebase --abort`。
+ * 同步前就存在的 rebase 一律不碰（同步入口已挡掉，这里再兜一层）。
+ * @returns {Promise<string|null>} 追加到错误文案的恢复说明；无需 abort 时 null
+ */
+async function restoreRebaseState(cwd, timeout, preState, log) {
+  if (preState !== 'no') return null
+  const after = await detectRebase(cwd, timeout, log)
+  if (after !== 'yes') return null
   try {
     const result = await runGit(['rebase', '--abort'], { cwd, timeout })
-    if (!result.ok) log(`rebase --abort failed (${cwd}): ${result.reason} ${result.message}`)
+    if (result.ok) return '已执行 git rebase --abort 恢复同步前状态'
+    log(`rebase --abort failed (${cwd}): ${result.reason} ${result.message}`)
+    return `git rebase --abort 失败：${result.message}`
   } catch (error) {
     log(`rebase --abort threw (${cwd}): ${messageOf(error)}`)
+    return `git rebase --abort 失败：${messageOf(error)}`
   }
 }
 
 /**
  * 同步单个项目：`fetch <remote> --prune` 再 `pull --rebase [--autostash] <remote> <branch>`。
- * 失败或冲突立即 `git rebase --abort`，返回 `{ kind:'error', text }`。
+ * 失败或冲突时，只在本次同步新制造出 rebase 的情况下 `git rebase --abort`，
+ * 返回 `{ kind:'error', text }`。
  */
 async function syncProject(entry, config, settings) {
   const cwd = entry.path
@@ -546,7 +634,10 @@ async function syncProject(entry, config, settings) {
   const syncTimeout = Math.max(config.probeTimeoutMs, SYNC_TIMEOUT_FLOOR_MS)
   const name = entry.name !== '' ? entry.name : basename(cwd)
 
+  let rebaseBefore = 'unknown'
   try {
+    // 只读前置：先确认这是仓库、在分支上、有 upstream；任何一项失败都没碰过工作区，
+    // 直接报错即可，不需要 rebase 收尾。
     const branchResult = await runGit(['rev-parse', '--abbrev-ref', 'HEAD'], { cwd, timeout: localTimeout })
     if (!branchResult.ok) {
       return errorOutcome(`无法读取当前分支：${branchResult.message}`)
@@ -566,10 +657,23 @@ async function syncProject(entry, config, settings) {
     const remote = remoteOf(upstream)
     const remoteBranch = upstreamBranchOf(upstream) !== '' ? upstreamBranchOf(upstream) : branch
 
+    // 同步前置：已有 rebase 时绝不继续，避免把用户自己的 rebase 当成我们的失败回滚掉。
+    rebaseBefore = await detectRebase(cwd, localTimeout, settings.log)
+    if (rebaseBefore === 'yes') {
+      return errorOutcome('当前仓库已有一个未完成的 rebase，请先处理（git rebase --continue 或 git rebase --abort）再同步')
+    }
+    if (rebaseBefore === 'unknown') {
+      return errorOutcome('无法确认当前仓库是否已有未完成的 rebase，为避免误中止已存在的 rebase，本次同步已跳过')
+    }
+    // 之后的失败路径复用这一个收尾函数：只 abort「同步前没有、同步后出现」的 rebase。
+    const failSync = async (text) => {
+      const recovery = await restoreRebaseState(cwd, localTimeout, rebaseBefore, settings.log)
+      return errorOutcome(recovery === null ? text : `${text}（${recovery}）`)
+    }
+
     const fetchResult = await runGit(['fetch', remote, '--prune'], { cwd, timeout: syncTimeout })
     if (!fetchResult.ok) {
-      await abortRebase(cwd, localTimeout, settings.log)
-      return errorOutcome(`fetch 失败：${fetchResult.message}`)
+      return failSync(`fetch 失败：${fetchResult.message}`)
     }
 
     const pullArgs = ['pull', '--rebase']
@@ -577,16 +681,14 @@ async function syncProject(entry, config, settings) {
     pullArgs.push(remote, remoteBranch)
     const pullResult = await runGit(pullArgs, { cwd, timeout: syncTimeout })
     if (!pullResult.ok) {
-      await abortRebase(cwd, localTimeout, settings.log)
-      return errorOutcome(`同步失败：${pullResult.message}${conflictHint(pullResult.message)}`)
+      return failSync(`同步失败：${pullResult.message}${conflictHint(pullResult.message)}`)
     }
     // `--autostash` 的弹回失败不一定改退出码：git 会在 rebase 成功后尝试 stash apply，
     // 冲突时只打印 "Applying autostash resulted in conflicts."（设计稿 §6：中止并报告，
     // 不强制覆盖工作区；改动仍安全地留在 stash 里）。
     const pullOutput = `${pullResult.stdout}\n${pullResult.stderr}`
     if (config.sync.autostash && /Applying autostash resulted in conflicts/i.test(pullOutput)) {
-      await abortRebase(cwd, localTimeout, settings.log)
-      return errorOutcome(
+      return failSync(
         '同步失败：rebase 已结束，但 --autostash 的改动弹回时冲突；改动仍在 git stash 中，'
         + '请手动 git stash pop 解决（不强制覆盖工作区）',
       )
@@ -595,15 +697,17 @@ async function syncProject(entry, config, settings) {
     const autostashText = config.sync.autostash ? ' --autostash' : ''
     return successText(`已同步 ${name}：fetch ${remote} --prune，pull --rebase${autostashText} ${remote}/${remoteBranch}`)
   } catch (error) {
-    await abortRebase(cwd, localTimeout, settings.log)
-    return errorOutcome(`同步失败：${messageOf(error)}`)
+    // 兜底：中途抛异常时同样只在本次同步新制造出 rebase 的情况下回滚。
+    const recovery = await restoreRebaseState(cwd, localTimeout, rebaseBefore, settings.log)
+    const text = `同步失败：${messageOf(error)}`
+    return errorOutcome(recovery === null ? text : `${text}（${recovery}）`)
   }
 }
 
 // ---------------------------------------------------------------------------
 // 返回通道（设计要求 8）
 
-/** 成功：文本通道是版本前缀 + 纯 JSON（plan §1 的 data 通道见文件末注释）。 */
+/** 成功（结构化载荷）：文本通道是版本前缀 + 纯 JSON（宿主 strict schema，无 data 字段）。 */
 function success(data) {
   try {
     return { kind: 'success', text: PAYLOAD_PREFIX + JSON.stringify(data) }
@@ -782,16 +886,24 @@ function createHandler(config, registry) {
       const cwd = sessionCwd(payload.agent)
       const now = Date.now()
 
-      // 无参：完整快照（本地字段，无网络）。
+      // 无参：只回一行回执文本（严格 schema 下不带 JSON）；完整载荷走 `snapshot`。
       if (verb === '') {
+        const settings = makeSettings(now, false, config.recentWindowDays)
+        const { rows } = await readAllProjects(registry.entries, config, settings)
+        const behind = rows.filter((row) => typeof row.behind === 'number' && row.behind > 0).length
+        return successText(`git-board：${rows.length} 个项目，${behind} 个落后（面板由客户端打开）`)
+      }
+
+      // snapshot：完整载荷（本地字段，无网络），供客户端一次取全。
+      if (verb === 'snapshot') {
         const settings = makeSettings(now, true, config.recentWindowDays)
         const { rows, commits } = await readAllProjects(registry.entries, config, settings)
-        const data = {
+        return success({
           projects: rows,
           recent: recentWorkOf(commits, registry.entries, config.recentWindowDays, now, config),
           registryUpdatedAt: registry.updatedAt,
-        }
-        return success({ ...data, ...contract() })
+          ...contract(),
+        })
       }
 
       // recent <7|14|30>：只重算近期工作（零网络）。
@@ -877,7 +989,7 @@ function registerCommand(ctx, handler) {
         const register = () => cctx.commands.register({
           name: 'git-board',
           description: '查看项目同步状态与近期工作，触发远端检查或同步',
-          input: { hint: '[recent <7|14|30>|check [path]|sync <path>|ignore <path>]' },
+          input: { hint: '[snapshot|recent <7|14|30>|check [path]|sync <path>|ignore <path>]' },
           handler,
         })
         if (typeof cctx.effect === 'function') return cctx.effect(register)
@@ -965,8 +1077,8 @@ export function apply(ctx, rawConfig) {
   }
 }
 
-// 契约说明（plan §1 两条通道）：本轮返回 `{ kind:'success', text: '@@git-board:1@@' + JSON }`。
-// spike S2 记录 `remote.commands.execute` 的 result 是 strict schema（只承认
-// kind/text/sourceEventSeq），因此不额外追加 `data` 字段；客户端的
-// `extractCommandPayload` 在 `data` 缺席时回落到文本通道（client.js:415-424），
-// 前缀后是纯 JSON，客户端 `parsePayloadText` 可直接解析。
+// 契约说明（plan §1 只有文本通道）：`remote.commands.execute` 的 result 是 strict schema
+// （只承认 kind/text/sourceEventSeq），结构化字段会被丢弃，因此一律不返回 `data`。
+// 裸 `/git-board` 只回一行回执文本；`/git-board snapshot` 返回
+// `'@@git-board:1@@' + 纯 JSON`（字段 projects/recent/registryUpdatedAt/autoCheck/sync），
+// 客户端 `extractCommandPayload`（client.js:481-505）从文本通道解析。

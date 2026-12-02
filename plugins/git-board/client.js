@@ -80,6 +80,25 @@ window.__ModuleLoader__.load({
     /** Default window; mirrors `recentWindowDays` in cordis.patch.yml (spec §8). */
     const DEFAULT_WINDOW = 14
 
+    /**
+     * Data entry used by the modal: `/git-board snapshot`. The bare `/git-board`
+     * is the open-only entry (typing it opens the modal); it is never asked for
+     * data, because the Host answers it with a one-line receipt.
+     */
+    const SNAPSHOT_LINE = '/' + COMMAND_NAME + ' snapshot'
+
+    /**
+     * Session-scoped client memory, alive for the whole page (module) lifetime.
+     * Keys are SessionIds; a seat that cannot resolve one collapses into
+     * `GLOBAL_SESSION_KEY` so the same one-shot rules still hold.
+     */
+    const GLOBAL_SESSION_KEY = '__global__'
+    const autoCheckedSessions = new Map()
+    const windowDaysBySession = new Map()
+
+    /** Printed once so a real-host trace can settle the seat `inject` shape. */
+    let seatArgLogged = false
+
     /** Focusable descendants used by the modal's Tab loop. */
     const FOCUSABLE = [
       'button:not([disabled])',
@@ -365,6 +384,17 @@ window.__ModuleLoader__.load({
     }
 
     /**
+     * Stable key for the session-scoped client memory. A missing SessionId
+     * collapses into one shared bucket, so auto-check and the window chip still
+     * behave when the seat cannot name its session.
+     * @param value - a SessionId or anything `sessionIdOf` accepts.
+     */
+    function sessionKeyOf(value) {
+      const sessionId = sessionIdOf(value)
+      return sessionId === undefined ? GLOBAL_SESSION_KEY : sessionId
+    }
+
+    /**
      * Normalize one `command/executed` emission, which the shipped host sends
      * positionally as `(sessionId, name, result)`. A single-event-object shape
      * is also accepted, reading `line` / `name` / `text` defensively (spec §10
@@ -559,6 +589,24 @@ window.__ModuleLoader__.load({
       return detail === undefined ? translate('errorUnknown') : detail
     }
 
+    /** Failure texts that mean the Host has no `/git-board` command at all. */
+    const UNSUPPORTED_ERROR = /unknown[-_ ]?command|unsupported|not registered|command not found|未注册|未知命令/i
+
+    /**
+     * True when a failed outcome says the command itself is absent / not
+     * registered, as opposed to a git or payload failure. The header icon is
+     * hidden (for the rest of the page life) on this class of failure.
+     * @param outcome - `{ ok:false, reason, detail?, code? }`.
+     */
+    function isUnsupportedOutcome(outcome) {
+      if (outcome === null || typeof outcome !== 'object') return false
+      if (outcome.reason === 'unsupported') return true
+      for (const value of [outcome.detail, outcome.code, outcome.reason]) {
+        if (typeof value === 'string' && UNSUPPORTED_ERROR.test(value)) return true
+      }
+      return false
+    }
+
     /** Behind/ahead pair, or undefined when the host could not tell. */
     function aheadBehindOf(project) {
       if (project === null || typeof project !== 'object') return undefined
@@ -641,6 +689,10 @@ window.__ModuleLoader__.load({
 
     function createBoardStore() {
       let state = { open: false, sessionId: undefined }
+      // Module-wide flag: once the Host says `/git-board` is unknown, the
+      // header icon stays hidden for the rest of the page life instead of
+      // reopening into the same error.
+      let unsupported = false
       let runner = undefined
       const listeners = new Set()
       const emit = () => {
@@ -661,7 +713,15 @@ window.__ModuleLoader__.load({
           }
         },
         snapshot() {
-          return state
+          return { open: state.open, sessionId: state.sessionId, unsupported }
+        },
+        markUnsupported() {
+          if (unsupported === true) return
+          unsupported = true
+          emit()
+        },
+        isUnsupported() {
+          return unsupported
         },
         open(sessionId) {
           const id = sessionIdOf(sessionId)
@@ -722,18 +782,24 @@ window.__ModuleLoader__.load({
      */
     function HeaderButton(props) {
       const t = typeof props.t === 'function' ? props.t : (key) => key
-      const sessionId = props.sessionId
+      const seatSessionId = sessionIdOf(props.sessionId)
       const [state, setState] = useState(store.snapshot())
 
       useEffect(() => store.subscribe(() => setState(store.snapshot())), [])
 
-      const open = state.open === true && (state.sessionId === undefined || state.sessionId === sessionId)
+      // A seat that cannot resolve its SessionId acts as a wildcard: it must
+      // still render the modal for an open request from any session.
+      const open = state.open === true && (
+        state.sessionId === undefined
+        || seatSessionId === undefined
+        || state.sessionId === seatSessionId
+      )
       const label = t('open')
-      const dialogSessionId = state.sessionId === undefined ? sessionId : state.sessionId
+      const dialogSessionId = state.sessionId === undefined ? seatSessionId : state.sessionId
 
-      const children = [
-        h('style', { key: 'gb-css' }, HEADER_CSS),
-        h('button', {
+      const children = [h('style', { key: 'gb-css' }, HEADER_CSS)]
+      if (state.unsupported !== true) {
+        children.push(h('button', {
           key: 'gb-button',
           type: 'button',
           className: 'gb-hdrBtn',
@@ -743,8 +809,8 @@ window.__ModuleLoader__.load({
           onClick: () => {
             if (typeof props.open === 'function') props.open()
           },
-        }, headerIcon()),
-      ]
+        }, headerIcon()))
+      }
       if (open) {
         children.push(h(BoardDialog, {
           key: 'gb-dialog',
@@ -1098,12 +1164,14 @@ window.__ModuleLoader__.load({
 
     /**
      * The modal. Opens on the header icon or on `/git-board`, loads the snapshot
-     * through `remote.commands.execute(sessionId, '/git-board', [])`, and keeps
-     * every mutation (check / sync / ignore / recent) on the same command face.
+     * through `remote.commands.execute(sessionId, '/git-board snapshot', [])`,
+     * and keeps every mutation (check / sync / ignore / recent) on the same
+     * command face.
      */
     function BoardDialog(props) {
       const t = typeof props.t === 'function' ? props.t : (key) => key
       const sessionId = props.sessionId
+      const sessionKey = sessionKeyOf(sessionId)
       const onClose = typeof props.onClose === 'function' ? props.onClose : () => {}
       const panelRef = useRef(null)
       const restoreRef = useRef(null)
@@ -1117,12 +1185,20 @@ window.__ModuleLoader__.load({
       const [notice, setNotice] = useState(null)
       const [busy, setBusy] = useState({})
       const [confirmId, setConfirmId] = useState(null)
-      const [windowDays, setWindowDays] = useState(DEFAULT_WINDOW)
+      // A re-opened dialog starts on the window the user last picked for this
+      // session; the payload's `recent.windowDays` is only the fallback.
+      const [windowDays, setWindowDays] = useState(() => {
+        const remembered = windowDaysBySession.get(sessionKey)
+        return WINDOWS.indexOf(remembered) >= 0 ? remembered : DEFAULT_WINDOW
+      })
       const [windowBusy, setWindowBusy] = useState(false)
-      const lastLineRef = useRef('/' + COMMAND_NAME)
-      // One automatic check per open cycle: flipped before the request leaves
-      // so a re-render, a retry or a payload echo cannot start a second one.
-      const autoCheckOnceRef = useRef(false)
+      const lastLineRef = useRef(SNAPSHOT_LINE)
+
+      /** The window remembered for this session, if it is still a valid chip. */
+      const rememberedWindowDays = () => {
+        const value = windowDaysBySession.get(sessionKey)
+        return WINDOWS.indexOf(value) >= 0 ? value : undefined
+      }
 
       /** `sync.enabled` / `sync.autostash` from the payload; both default true. */
       const syncSettings = syncSettingsOf(snapshot)
@@ -1131,7 +1207,16 @@ window.__ModuleLoader__.load({
       const applyOutcome = (data) => {
         if (data === null || typeof data !== 'object') return
         if (data.recent !== undefined && WINDOWS.indexOf(data.recent.windowDays) >= 0) {
-          setWindowDays(data.recent.windowDays)
+          const incoming = data.recent.windowDays
+          const remembered = rememberedWindowDays()
+          if (remembered === undefined) {
+            windowDaysBySession.set(sessionKey, incoming)
+            setWindowDays(incoming)
+          } else if (remembered === incoming) {
+            setWindowDays(incoming)
+          }
+          // A remembered choice wins over the payload's config default; `load`
+          // then re-requests the remembered window (see below).
         }
         setSnapshot((previous) => {
           const base = previous === null || typeof previous !== 'object'
@@ -1203,19 +1288,23 @@ window.__ModuleLoader__.load({
         })
       }
 
-      /** Consume the payload's one-shot `autoCheck` request (first snapshot only). */
+      /**
+       * Consume the payload's `autoCheck` request. The one-shot flag lives in a
+       * module-level Map keyed by session, so closing and re-opening the dialog
+       * (or a retry) never starts a second automatic check for that session.
+       */
       const maybeAutoCheck = (data) => {
         if (data === null || typeof data !== 'object' || data.autoCheck !== true) return
-        if (autoCheckOnceRef.current === true) return
+        if (autoCheckedSessions.get(sessionKey) === true) return
         const rows = Array.isArray(data.projects) ? data.projects : []
         if (rows.length === 0) return
-        autoCheckOnceRef.current = true
+        autoCheckedSessions.set(sessionKey, true)
         runAutoCheck(rows)
       }
 
-      /** Reload the whole snapshot; `line` defaults to the plain command. */
+      /** Reload the whole snapshot; `line` defaults to the data-entry subcommand. */
       const load = (line) => {
-        const command = typeof line === 'string' && line !== '' ? line : '/' + COMMAND_NAME
+        const command = typeof line === 'string' && line !== '' ? line : SNAPSHOT_LINE
         lastLineRef.current = command
         setStatus('loading')
         setError(null)
@@ -1224,15 +1313,26 @@ window.__ModuleLoader__.load({
           if (outcome === null || typeof outcome !== 'object' || outcome.ok !== true) {
             setStatus('error')
             setError(reasonTextOf(outcome, t))
+            if (isUnsupportedOutcome(outcome)) store.markUnsupported()
             return
           }
           applyOutcome(outcome.data)
           setStatus('ready')
           maybeAutoCheck(outcome.data)
+          // The snapshot came back on the Host's configured window; a remembered
+          // per-session choice re-reads that window instead of silently lying.
+          const remembered = rememberedWindowDays()
+          if (remembered !== undefined
+            && outcome.data.recent !== undefined
+            && outcome.data.recent.windowDays !== remembered) {
+            switchWindow(remembered)
+          }
         }, (failure) => {
           if (!mountedRef.current) return
+          const message = String(failure && failure.message ? failure.message : failure)
           setStatus('error')
-          setError(String(failure && failure.message ? failure.message : failure))
+          setError(message)
+          if (isUnsupportedOutcome({ detail: message })) store.markUnsupported()
         })
       }
 
@@ -1288,7 +1388,7 @@ window.__ModuleLoader__.load({
 
       useEffect(() => {
         mountedRef.current = true
-        load('/' + COMMAND_NAME)
+        load(SNAPSHOT_LINE)
         return () => {
           mountedRef.current = false
         }
@@ -1513,14 +1613,23 @@ window.__ModuleLoader__.load({
       const switchWindow = (days) => {
         if (WINDOWS.indexOf(days) < 0 || windowBusy === true) return
         const previousWindow = windowDays
+        const previousRemembered = rememberedWindowDays()
+        // Remember the choice for this session as soon as it is made; a failed
+        // request rolls both the chip and the memory back.
+        windowDaysBySession.set(sessionKey, days)
         setWindowBusy(true)
         setNotice(null)
         setWindowDays(days)
+        const rollbackWindow = () => {
+          setWindowDays(previousWindow)
+          if (previousRemembered === undefined) windowDaysBySession.delete(sessionKey)
+          else windowDaysBySession.set(sessionKey, previousRemembered)
+        }
         store.run(recentLine(days), sessionId).then((outcome) => {
           if (!mountedRef.current) return
           setWindowBusy(false)
           if (outcome === null || typeof outcome !== 'object' || outcome.ok !== true) {
-            setWindowDays(previousWindow)
+            rollbackWindow()
             setNotice(t('recentFailed', { detail: reasonTextOf(outcome, t) }))
             return
           }
@@ -1529,7 +1638,7 @@ window.__ModuleLoader__.load({
         }, (failure) => {
           if (!mountedRef.current) return
           setWindowBusy(false)
-          setWindowDays(previousWindow)
+          rollbackWindow()
           setNotice(t('recentFailed', { detail: String(failure && failure.message ? failure.message : failure) }))
         })
       }
@@ -1554,9 +1663,12 @@ window.__ModuleLoader__.load({
           : project !== null && typeof project === 'object' && typeof project.branch === 'string' && project.branch !== ''
             ? project.branch
             : t('unknownValue')
-        const dirty = project !== null && typeof project === 'object' && Number.isFinite(project.dirty)
-          ? String(project.dirty)
-          : t('unknownValue')
+        const dirtyValue = project !== null && typeof project === 'object' ? project.dirty : undefined
+        // `null` means the Host could not read `git status` (sync spec §4): show
+        // the unknown dash, never a fake `0`, and surface the reason in the
+        // remote cell so the row explains itself.
+        const dirtyKnown = typeof dirtyValue === 'number' && Number.isFinite(dirtyValue)
+        const dirty = dirtyKnown ? String(dirtyValue) : t('unknownValue')
         const aheadBehind = aheadBehindOf(project)
         const remoteState = project !== null && typeof project === 'object' && typeof project.remoteState === 'string'
           ? project.remoteState
@@ -1577,6 +1689,13 @@ window.__ModuleLoader__.load({
           remoteClass = 'gb-warn'
         } else if (remoteState === 'error') {
           remoteText = remoteDetail === '' ? t('remoteError') : t('remoteErrorDetail', { detail: remoteDetail })
+          remoteClass = 'gb-error'
+        }
+        if (dirtyKnown !== true && remoteState === 'error' && remoteDetail !== '') {
+          // The Host flags a failed local read as `remoteState: 'error'` and
+          // parks the reason in `remoteDetail`; keep it visible next to the
+          // unknown dirty count instead of leaving the row unexplained.
+          remoteText = t('remoteErrorDetail', { detail: remoteDetail })
           remoteClass = 'gb-error'
         }
         return {
@@ -1859,10 +1978,20 @@ window.__ModuleLoader__.load({
         name: 'conversation.session.header.utilities',
         id: 'git-board.header',
         locale: NS,
-        inject: (arg) => ({
-          sessionId: sessionIdOf(arg),
-          open: () => store.open(sessionIdOf(arg)),
-        }),
+        inject: (arg) => {
+          // One trace per page: whether the seat's `inject` gets the SessionId
+          // string or an object is still unconfirmed on a real host (spec §10).
+          if (seatArgLogged !== true) {
+            seatArgLogged = true
+            if (typeof console !== 'undefined' && typeof console.debug === 'function') {
+              console.debug('[git-board] seat arg', typeof arg)
+            }
+          }
+          return {
+            sessionId: sessionIdOf(arg),
+            open: () => store.open(sessionIdOf(arg)),
+          }
+        },
       }, HeaderButton)), 'git-board: session header button')
     }
 
@@ -1875,11 +2004,14 @@ window.__ModuleLoader__.load({
     exports.pure = {
       PAYLOAD_PREFIX,
       COMMAND_NAME,
+      SNAPSHOT_LINE,
       WINDOWS,
       DEFAULT_WINDOW,
+      GLOBAL_SESSION_KEY,
       firstText,
       nameWithoutSlash,
       sessionIdOf,
+      sessionKeyOf,
       commandInfoOf,
       isBoardCommand,
       normalizeSnapshot,
@@ -1888,6 +2020,7 @@ window.__ModuleLoader__.load({
       extractCommandPayload,
       parseCommandResult,
       reasonTextOf,
+      isUnsupportedOutcome,
       aheadBehindOf,
       commandLineOf,
       checkLine,
