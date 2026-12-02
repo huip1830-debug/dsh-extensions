@@ -4,6 +4,7 @@
 import { test } from 'node:test'
 import assert from 'node:assert'
 import { mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { createRequire } from 'node:module'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 
@@ -18,6 +19,66 @@ import {
   buildRecentWork,
 } from './lib/model.mjs'
 import { readRegistry, writeRegistry } from './lib/store.mjs'
+
+// --- client.js pure helpers ------------------------------------------------
+//
+// client.js is a hand-written lazy-CJS registration script: at load time it
+// calls `window.__ModuleLoader__.load({ id, factory })` and gets `react` /
+// `react-dom` from the loader's seed table. In Node we stand up the same shape
+// as a stub, hand the factory a `createRequire`-backed require with minimal
+// React seeds, and keep the exports object the factory returns. A load failure
+// must fail the run loudly instead of silently skipping the pure-helper cases.
+const nodeRequire = createRequire(import.meta.url)
+
+const ReactStub = {
+  createElement(type, props, ...children) {
+    return { type, props: props === null || props === undefined ? {} : props, children }
+  },
+  Fragment: Symbol('React.Fragment'),
+  useEffect() {},
+  useRef(value) {
+    return { current: value }
+  },
+  useState(initial) {
+    return [typeof initial === 'function' ? initial() : initial, () => {}]
+  },
+}
+const ReactDOMStub = {
+  createPortal(element) {
+    return element
+  },
+}
+
+let clientExports
+try {
+  globalThis.window = {
+    __ModuleLoader__: {
+      load(definition) {
+        if (definition === null || typeof definition !== 'object' || typeof definition.factory !== 'function') {
+          throw new TypeError('client.js called __ModuleLoader__.load without a factory')
+        }
+        clientExports = definition.factory((specifier) => {
+          if (specifier === 'react') return ReactStub
+          if (specifier === 'react-dom') return ReactDOMStub
+          return nodeRequire(specifier)
+        })
+      },
+    },
+  }
+  await import('./client.js')
+} catch (error) {
+  console.log('FAIL load plugins/git-board/client.js')
+  console.log(error && error.stack ? error.stack : String(error))
+  throw error
+} finally {
+  delete globalThis.window
+}
+
+if (clientExports === null || typeof clientExports !== 'object'
+  || clientExports.pure === null || typeof clientExports.pure !== 'object') {
+  throw new Error('plugins/git-board/client.js did not expose exports.pure; pure-helper regressions cannot run')
+}
+const pure = clientExports.pure
 
 const DAY_MS = 86400000
 const TZ_CN = 480
@@ -364,6 +425,56 @@ check('store round-trips atomically, tolerates bad JSON and reports write failur
   } finally {
     rmSync(dir, { recursive: true, force: true })
   }
+})
+
+// 9. client.js pure helpers ------------------------------------------------
+
+check('SNAPSHOT_LINE is the /git-board snapshot data entry', () => {
+  assert.equal(pure.SNAPSHOT_LINE, '/git-board snapshot')
+})
+
+check('sessionKeyOf keeps a real session id and returns undefined for missing ids', () => {
+  // New semantics (client.js:395-397): a missing SessionId no longer collapses
+  // into a page-wide global bucket; each seat without a key skips the
+  // session-scoped maps instead.
+  assert.equal(pure.sessionKeyOf('s1'), 's1')
+  assert.equal(pure.sessionKeyOf(undefined), undefined)
+  assert.equal(pure.sessionKeyOf(''), undefined)
+})
+
+check('isUnsupportedOutcome separates an absent command from ordinary failures', () => {
+  assert.equal(pure.isUnsupportedOutcome({ reason: 'unsupported' }), true)
+  assert.equal(pure.isUnsupportedOutcome({ reason: 'no-service' }), false)
+  assert.equal(pure.isUnsupportedOutcome({ reason: 'unknown-command' }), true)
+  assert.equal(pure.isUnsupportedOutcome({ detail: 'unknown command: x' }), true)
+})
+
+check('syncCommandsOf previews --autostash only when autostash is enabled', () => {
+  const project = { id: '/p', name: 'p', branch: 'main', upstream: 'origin/main' }
+  const noStash = pure.syncCommandsOf(project, false)
+  assert.equal(noStash.fetch, 'git fetch origin --prune')
+  assert.equal(noStash.pull, 'git pull --rebase origin main')
+  assert.doesNotMatch(noStash.pull, /--autostash/)
+  const stash = pure.syncCommandsOf(project, true)
+  assert.equal(stash.fetch, 'git fetch origin --prune')
+  assert.equal(stash.pull, 'git pull --rebase --autostash origin main')
+  assert.match(stash.pull, /--autostash/)
+})
+
+check('normalizeSnapshot passes autoCheck and sync through', () => {
+  const normalized = pure.normalizeSnapshot({
+    projects: [],
+    autoCheck: false,
+    sync: { enabled: false, autostash: true },
+  })
+  assert.deepEqual(normalized.projects, [])
+  assert.equal(normalized.autoCheck, false)
+  assert.deepEqual(normalized.sync, { enabled: false, autostash: true })
+  // Absent fields stay absent instead of being invented.
+  const bare = pure.normalizeSnapshot({ recent: {} })
+  assert.equal(bare.autoCheck, undefined)
+  assert.equal(bare.sync, undefined)
+  assert.equal(pure.normalizeSnapshot(null), undefined)
 })
 
 // 汇总 ---------------------------------------------------------------------

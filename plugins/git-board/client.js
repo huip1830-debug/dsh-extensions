@@ -89,10 +89,11 @@ window.__ModuleLoader__.load({
 
     /**
      * Session-scoped client memory, alive for the whole page (module) lifetime.
-     * Keys are SessionIds; a seat that cannot resolve one collapses into
-     * `GLOBAL_SESSION_KEY` so the same one-shot rules still hold.
+     * Keys are SessionIds. A seat that cannot name its Session gets `undefined`
+     * from `sessionKeyOf`, and every reader/writer below skips an `undefined`
+     * key: that seat then checks on each open and uses the default window,
+     * instead of sharing one page-wide bucket with every other seat.
      */
-    const GLOBAL_SESSION_KEY = '__global__'
     const autoCheckedSessions = new Map()
     const windowDaysBySession = new Map()
 
@@ -384,14 +385,15 @@ window.__ModuleLoader__.load({
     }
 
     /**
-     * Stable key for the session-scoped client memory. A missing SessionId
-     * collapses into one shared bucket, so auto-check and the window chip still
-     * behave when the seat cannot name its session.
+     * Stable key for the session-scoped client memory. `undefined` means the
+     * seat cannot name its Session; callers must then skip the map entirely
+     * (check on every open, default window) rather than funnel every
+     * session-less seat into one shared bucket.
      * @param value - a SessionId or anything `sessionIdOf` accepts.
+     * @returns the SessionId, or `undefined` when it cannot be resolved.
      */
     function sessionKeyOf(value) {
-      const sessionId = sessionIdOf(value)
-      return sessionId === undefined ? GLOBAL_SESSION_KEY : sessionId
+      return sessionIdOf(value)
     }
 
     /**
@@ -581,7 +583,7 @@ window.__ModuleLoader__.load({
         ? outcome.detail
         : undefined
       if (outcome === null || typeof outcome !== 'object') return translate('errorUnknown')
-      if (outcome.reason === 'unsupported') return translate('errorUnsupported')
+      if (outcome.reason === 'no-service' || outcome.reason === 'unsupported') return translate('errorUnsupported')
       if (outcome.reason === 'no-session') return translate('errorNoSession')
       if (outcome.reason === 'no-prefix' || outcome.reason === 'payload') return translate('errorNoPayload')
       if (outcome.reason === 'parse') return translate('errorParse', { detail: detail === undefined ? translate('errorUnknown') : detail })
@@ -594,13 +596,16 @@ window.__ModuleLoader__.load({
 
     /**
      * True when a failed outcome says the command itself is absent / not
-     * registered, as opposed to a git or payload failure. The header icon is
-     * hidden (for the rest of the page life) on this class of failure.
+     * registered, as opposed to a missing client service or a git/payload
+     * failure. Only this class of failure hides the header icon.
      * @param outcome - `{ ok:false, reason, detail?, code? }`.
      */
     function isUnsupportedOutcome(outcome) {
       if (outcome === null || typeof outcome !== 'object') return false
-      if (outcome.reason === 'unsupported') return true
+      // No `remote.commands` on this client is a client-side gap (reason
+      // `no-service`), not a missing command: it shows the error banner but
+      // must never latch the icon off.
+      if (outcome.reason === 'no-service') return false
       for (const value of [outcome.detail, outcome.code, outcome.reason]) {
         if (typeof value === 'string' && UNSUPPORTED_ERROR.test(value)) return true
       }
@@ -689,9 +694,10 @@ window.__ModuleLoader__.load({
 
     function createBoardStore() {
       let state = { open: false, sessionId: undefined }
-      // Module-wide flag: once the Host says `/git-board` is unknown, the
-      // header icon stays hidden for the rest of the page life instead of
-      // reopening into the same error.
+      // Module-wide latch: set when the Host says `/git-board` is unknown, so
+      // the header icon stays hidden instead of reopening into the same error.
+      // `reset()` clears it, so a transient answer can never hide the icon for
+      // the whole page life: dispose/re-apply brings the button back.
       let unsupported = false
       let runner = undefined
       const listeners = new Set()
@@ -735,14 +741,18 @@ window.__ModuleLoader__.load({
         },
         reset() {
           const wasOpen = state.open === true
+          const wasUnsupported = unsupported === true
           state = { open: false, sessionId: undefined }
-          if (wasOpen) emit()
+          // Clearing the latch is part of the reset contract: a disposed or
+          // re-applied plugin must be able to show its header icon again.
+          unsupported = false
+          if (wasOpen || wasUnsupported) emit()
         },
         setRunner(fn) {
           runner = typeof fn === 'function' ? fn : undefined
         },
         run(line, sessionId) {
-          if (typeof runner !== 'function') return Promise.resolve({ ok: false, reason: 'unsupported' })
+          if (typeof runner !== 'function') return Promise.resolve({ ok: false, reason: 'no-service' })
           try {
             return Promise.resolve(runner(line, sessionId))
           } catch (error) {
@@ -1188,7 +1198,7 @@ window.__ModuleLoader__.load({
       // A re-opened dialog starts on the window the user last picked for this
       // session; the payload's `recent.windowDays` is only the fallback.
       const [windowDays, setWindowDays] = useState(() => {
-        const remembered = windowDaysBySession.get(sessionKey)
+        const remembered = sessionKey === undefined ? undefined : windowDaysBySession.get(sessionKey)
         return WINDOWS.indexOf(remembered) >= 0 ? remembered : DEFAULT_WINDOW
       })
       const [windowBusy, setWindowBusy] = useState(false)
@@ -1196,6 +1206,7 @@ window.__ModuleLoader__.load({
 
       /** The window remembered for this session, if it is still a valid chip. */
       const rememberedWindowDays = () => {
+        if (sessionKey === undefined) return undefined
         const value = windowDaysBySession.get(sessionKey)
         return WINDOWS.indexOf(value) >= 0 ? value : undefined
       }
@@ -1210,7 +1221,7 @@ window.__ModuleLoader__.load({
           const incoming = data.recent.windowDays
           const remembered = rememberedWindowDays()
           if (remembered === undefined) {
-            windowDaysBySession.set(sessionKey, incoming)
+            if (sessionKey !== undefined) windowDaysBySession.set(sessionKey, incoming)
             setWindowDays(incoming)
           } else if (remembered === incoming) {
             setWindowDays(incoming)
@@ -1295,10 +1306,12 @@ window.__ModuleLoader__.load({
        */
       const maybeAutoCheck = (data) => {
         if (data === null || typeof data !== 'object' || data.autoCheck !== true) return
-        if (autoCheckedSessions.get(sessionKey) === true) return
+        // No SessionId -> no bucket: check on every open, never mark it done
+        // for some page-wide pseudo-session that other seats would inherit.
+        if (sessionKey !== undefined && autoCheckedSessions.get(sessionKey) === true) return
         const rows = Array.isArray(data.projects) ? data.projects : []
         if (rows.length === 0) return
-        autoCheckedSessions.set(sessionKey, true)
+        if (sessionKey !== undefined) autoCheckedSessions.set(sessionKey, true)
         runAutoCheck(rows)
       }
 
@@ -1615,13 +1628,15 @@ window.__ModuleLoader__.load({
         const previousWindow = windowDays
         const previousRemembered = rememberedWindowDays()
         // Remember the choice for this session as soon as it is made; a failed
-        // request rolls both the chip and the memory back.
-        windowDaysBySession.set(sessionKey, days)
+        // request rolls both the chip and the memory back. A session-less seat
+        // keeps no memory at all, so nothing leaks to another session.
+        if (sessionKey !== undefined) windowDaysBySession.set(sessionKey, days)
         setWindowBusy(true)
         setNotice(null)
         setWindowDays(days)
         const rollbackWindow = () => {
           setWindowDays(previousWindow)
+          if (sessionKey === undefined) return
           if (previousRemembered === undefined) windowDaysBySession.delete(sessionKey)
           else windowDaysBySession.set(sessionKey, previousRemembered)
         }
@@ -1929,7 +1944,10 @@ window.__ModuleLoader__.load({
           commands = undefined
         }
         if (commands === undefined || commands === null || typeof commands.execute !== 'function') {
-          return { ok: false, reason: 'unsupported' }
+          // A client with no command surface is not a missing command: report
+          // `no-service`, which shows the error banner without latching the
+          // header icon off.
+          return { ok: false, reason: 'no-service' }
         }
         let result
         try {
@@ -1957,7 +1975,9 @@ window.__ModuleLoader__.load({
       ctx.effect(() => locale.register(NS, { zh, en }), 'git-board: dictionaries')
 
       // The dialog reaches the command face through the store; the runner is
-      // dropped and the open state reset when this plugin is disposed.
+      // dropped and the open state reset when this plugin is disposed. The
+      // reset also clears the unsupported latch, so a re-applied plugin can
+      // show its header icon again without a page refresh.
       store.setRunner((line, sessionId) => runCommand(ctx, line, sessionId))
       ctx.effect(() => () => {
         store.setRunner(undefined)
@@ -2007,7 +2027,6 @@ window.__ModuleLoader__.load({
       SNAPSHOT_LINE,
       WINDOWS,
       DEFAULT_WINDOW,
-      GLOBAL_SESSION_KEY,
       firstText,
       nameWithoutSlash,
       sessionIdOf,

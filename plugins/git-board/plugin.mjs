@@ -891,7 +891,7 @@ function createHandler(config, registry) {
         const settings = makeSettings(now, false, config.recentWindowDays)
         const { rows } = await readAllProjects(registry.entries, config, settings)
         const behind = rows.filter((row) => typeof row.behind === 'number' && row.behind > 0).length
-        return successText(`git-board：${rows.length} 个项目，${behind} 个落后（面板由客户端打开）`)
+        return successText(`git-board：${rows.length} 个项目，${behind} 个落后（基于上次 fetch；面板由客户端打开）`)
       }
 
       // snapshot：完整载荷（本地字段，无网络），供客户端一次取全。
@@ -956,7 +956,7 @@ function createHandler(config, registry) {
         if (!written.ok) return errorOutcome(`移除失败（注册表写入失败）：${written.reason}`)
         const settings = makeSettings(now, false, config.recentWindowDays)
         const { rows } = await readAllProjects(registry.entries, config, settings)
-        return success({ projects: rows, ...contract() })
+        return success({ projects: rows, registryUpdatedAt: registry.updatedAt, ...contract() })
       }
 
       return errorOutcome(USAGE)

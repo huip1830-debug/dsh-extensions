@@ -172,7 +172,7 @@ dsh plugin --profile desktop add "https://github.com/huip1830-debug/dsh-extensio
 - **大仓库 `status` 可能超过 5s**：本地只读命令超时取 `max(probeTimeoutMs, 5000)`ms；超时那一行标记本地读取失败并带原因，其它项目照常，不阻塞弹层。
 - **同步遇冲突只回滚本次同步的 rebase**：冲突时只在「同步前没有、同步后出现」rebase 的情况下执行 `git rebase --abort`；`--autostash` 的改动弹回冲突时不强推，改动留在 `git stash` 里，需手动 `git stash pop`。
 - **同步前已有 rebase 时插件直接拒绝**：`git rev-parse --git-path rebase-merge` / `rebase-apply` 探测到进行中（或探测结果不可信）就返回错误、不 fetch、不动你正在进行的 rebase；先自己 `git rebase --continue` 或 `--abort` 再同步。
-- **未提交列读不到时显示 `—`**：`status` 读取失败时 `dirty` 为 `null`，显示 `—` 而不是 `0`，失败原因同时写进「远端」列；这时该行的检查 / 同步也会被跳过。
+- **未提交列读不到时显示 `—`**：`status` 读取失败时 `dirty` 为 `null`，显示 `—` 而不是 `0`，失败原因同时写进「远端」列；这时该行的检查会被跳过（保留本地读取失败的诊断，不猜分支）。同步不走这行本地读取结果，而是按同步前的只读探测自行判定：分支、upstream、rebase 前置都通过才继续，否则直接拒绝。
 - **窗口选择按会话记住**：同一会话关闭再开会回到上次的 `7 / 14 / 30`，首次打开用 `recentWindowDays`；换会话回到默认。
 - **`enabled: false` 只关 Host 半区**：命令、采集、注册表都不再工作；图标仍在，直到首次命令失败（宿主没注册命令）后自动隐藏，本页内不再出现。
 - **只读业务代码**：唯一写操作是用户确认后的 `fetch` + `pull --rebase`，不 push、不 commit、不自动解冲突。

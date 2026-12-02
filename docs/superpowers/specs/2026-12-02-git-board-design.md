@@ -245,7 +245,8 @@ type RecentWork = {
 按 `references/user-actions.md` 的模式：**同一份 Host 服务方法，两个调用方**。
 
 1. 会话命令 `/git-board`（`ctx.inject(['commands'])` 注册，本仓库已有先例）：
-   - `/git-board` 无参 → 返回「项目状态 + 近期工作」完整快照（本地字段，无网络）；
+   - `/git-board` 无参 → 只回一行文本回执（`N 个项目，M 个落后`），不返回完整快照；
+   - `/git-board snapshot` → 返回「项目状态 + 近期工作」完整快照（本地字段，无网络；客户端取数入口）；
    - `/git-board recent <7|14|30>` → 只重算近期工作（图表与时间线）；
    - `/git-board check [path]` → 检查一个或全部；
    - `/git-board sync <path>` → 同步单个项目；
@@ -268,7 +269,7 @@ type RecentWork = {
 | 网络超时 / DNS 失败 | `error: timeout`，保留上一次 `checkedAt`，不误判为 fresh |
 | detached HEAD | 显示 `detached`，检查与同步按钮禁用，提示先切分支 |
 | 无 upstream | 落后/领先显示 `—`，同步禁用 |
-| 同步冲突 | 立即 `git rebase --abort` 恢复同步前状态，报告冲突文件清单与两条出路（手动解 / 建 worktree） |
+| 同步冲突 | 同步前已有 rebase 时直接拒绝、不 fetch，绝不动用户正在进行的 rebase；冲突时只回滚本次同步新造出的 rebase（同步前没有、同步后出现才 `git rebase --abort`），报告冲突文件清单与两条出路（手动解 / 建 worktree） |
 | autostash 弹回失败 | 中止并报告；不强制覆盖工作区 |
 | 仓库正在被其它操作占用（index.lock） | 报告 `error: busy`，让用户稍后重试 |
 
