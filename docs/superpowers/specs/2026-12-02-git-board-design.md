@@ -44,7 +44,7 @@
 |---|---|
 | 主要目标 | 跨设备忘记拉最新 |
 | 多会话同工作区并行 | 用户已有派工纪律，本插件不重复设计 |
-| 次要需求 | 近期提交/近期项目统计，整合进同一面板 |
+| 次要需求 | 近期工作统计（最近在忙哪些项目、提交量），与同步状态同屏展示，含图表 |
 | 面板能力 | 只读总览 + 手动检查 + 一键同步 + 打开即检查（三者全要） |
 | 面板位置 | 模态弹层：标题栏图标 / `/git-board` 打开，覆盖对话区、关闭即消失 |
 | 项目清单来源 | 自动采集会话 cwd（插件自维护注册表），支持手动忽略 |
@@ -53,9 +53,11 @@
 
 **做**：
 
-- 模态弹层：项目表 + 最近提交时间线两个页签；
+- 模态弹层：左侧项目状态表（同步），右侧近期工作（图表 + 时间线）；宽屏两栏、窄屏堆叠；
+- 近期工作：窗口 7/14/30 天，按项目统计提交数、最后活动时间、活跃天数，配每日提交柱状图、
+  项目排行横条与按天时间线；
 - 项目注册表：从 `agent/created` 采集会话 cwd，只收 git 仓库，持久化，可忽略；
-- 本地读取（无网络）：分支、dirty、ahead/behind、最近提交；
+- 本地读取（无网络）：分支、dirty、ahead/behind、最近提交、窗口内提交统计；
 - 远端检查（用户触发）：`ls-remote` 比对 SHA，判定本地认知是否过期；
 - 一键同步（用户确认后）：`fetch` + `pull --rebase --autostash`，冲突即中止并报告。
 
@@ -99,14 +101,33 @@
 焦点陷阱、Esc、滚动锁定、与宿主快捷键的冲突都得自己处理。宿主文档要求不加载宿主 UI 基元包、
 照其源码抄样式与行为。S1 验不通时的回落顺序：主面板页面（参考 Schedule 的 Automation tasks 页）→ `conversation.input.dock` 一行摘要 + 弹层。
 
-### 3.2 弹层内容
+### 3.2 弹层内容：两栏同屏（A）
 
-两个页签：
+宽屏（≥ 900px）左 60% / 右 40%；窄屏上下堆叠。**不做页签**，打开就能同时看到两件事。
 
-| 页签 | 内容 |
+**左栏 —— 项目状态**（回答「谁落后了」）
+
+| 列 | 内容 |
 |---|---|
-| 项目 | 每行一个项目：名称、分支、未提交数、落后/领先、最近一条提交、状态与操作 |
-| 最近提交 | 跨项目聚合的时间线：时间、项目、作者、标题（回答「近期在开发哪些项目」） |
+| 项目 | 目录名 + 路径悬停提示 |
+| 分支 | 分支名；detached 显示 `detached` |
+| 未提交 | dirty 条目数 |
+| 落后/领先 | `↓N ↑M`（基于上次 fetch）；未知显示 `—` |
+| 远端 | `未知 / 检查中 / 已同步 / 落后 / 失败(原因)` |
+| 操作 | 检查 / 同步 / 忽略 |
+
+**右栏 —— 近期工作**（回答「最近在忙什么」）
+
+| 区块 | 内容 |
+|---|---|
+| 头部 | 窗口切换 `7 / 14 / 30 天`；汇总：提交数合计、活跃项目数 |
+| 每日柱状图 | 按天一根柱，高度 = 当天提交数（跨项目合计）；悬停显示当天日期与提交数 |
+| 项目排行 | 横向条，长度 = 窗口内提交数；右侧标最后活动时间（`3 天前`） |
+| 时间线 | 按天分组，每项：`HH:mm 项目 标题`；默认展开最近 3 天，其余折叠 |
+
+图表约束：**手绘 SVG，不引第三方图表库**（本仓库 client 半区无构建、无运行时依赖）；
+颜色只用主题 token `--dsw-alias-*`，同色系深浅用 `fill-opacity`（必要时 `color-mix()`）派生，
+不写字面色值；深色模式下不得出现低对比读不出的柱体。数据全部来自本地 `git log`，**零网络**。
 
 ### 3.3 交互
 
@@ -117,7 +138,9 @@
 3. **单行检查**：重新 `ls-remote`，覆盖该行状态。
 4. **单行同步**：弹层内二次确认列出将执行的命令与目标分支，确认后执行；执行中禁用该行按钮。
 5. **忽略项目**：从注册表移除，不删除磁盘内容。
-6. **关闭方式**：Esc、点遮罩、右上角关闭按钮；关闭不丢已加载数据，下次打开直接显示。
+6. **切换窗口**：`7 / 14 / 30 天` 重读本地 `git log`（零网络），图表与排行即时重算；
+   窗口选择在会话内记住。
+7. **关闭方式**：Esc、点遮罩、右上角关闭按钮；关闭不丢已加载数据，下次打开直接显示。
 
 ### 3.4 状态机
 
@@ -155,9 +178,30 @@ type ProjectRow = {
 }
 
 type CommitEntry = { projectId: string; projectName: string; sha: string; subject: string; author: string; date: string }
+
+type DayBucket = { date: string; total: number; byProject: Record<string, number> }
+
+type ProjectActivity = {
+  projectId: string
+  name: string
+  commits: number          // 窗口内提交数（--no-merges）
+  activeDays: number       // 窗口内有提交的天数
+  lastCommitAt: string | null
+}
+
+type RecentWork = {
+  windowDays: 7 | 14 | 30
+  since: string            // ISO，窗口起点（本地零点）
+  days: DayBucket[]        // 按日期升序，无提交的日期也补 0，保证柱状图连续
+  projects: ProjectActivity[]  // 按 commits 降序
+  totalCommits: number
+  activeProjects: number
+  timeline: CommitEntry[]  // 按时间降序，最多 maxCommitsPerProject × 项目数
+}
 ```
 
-`date` 统一用 `git log --date=iso-strict` 的 ISO 字符串，客户端按本地时区渲染。
+`date` 统一用 `git log --date=iso-strict` 的 ISO 字符串；按天分桶用**本地时区**，跨时区的
+作者时间必须先转换再落桶，测试要固定 `TZ` 断言。
 
 ## 5. Host 半区
 
@@ -186,7 +230,8 @@ type CommitEntry = { projectId: string; projectName: string; sha: string; subjec
 | 分支、detached | `git rev-parse --abbrev-ref HEAD`（返回 `HEAD` 即 detached） |
 | 状态与上游 | `git status --porcelain=v2 --branch` |
 | 上游名 | `git rev-parse --abbrev-ref --symbolic-full-name @{u}` |
-| 最近提交 | `git log -n <N> --date=iso-strict --pretty=format:%H%x09%an%x09%ad%x09%s` |
+| 最近提交（每项目） | `git log -n <N> --date=iso-strict --pretty=format:%H%x09%an%x09%ad%x09%s` |
+| 窗口内提交（图表与时间线） | `git log --since=<ISO> --no-merges --date=iso-strict --pretty=format:%H%x09%an%x09%ad%x09%s` |
 | 远端检查 | `git ls-remote --heads <remote> <branch>` |
 | 同步（唯一写操作） | `git fetch <remote> --prune` 后 `git pull --rebase --autostash <remote> <branch>` |
 
@@ -197,7 +242,8 @@ type CommitEntry = { projectId: string; projectName: string; sha: string; subjec
 按 `references/user-actions.md` 的模式：**同一份 Host 服务方法，两个调用方**。
 
 1. 会话命令 `/git-board`（`ctx.inject(['commands'])` 注册，本仓库已有先例）：
-   - `/git-board` 无参 → 返回注册表快照（本地字段，无网络）；
+   - `/git-board` 无参 → 返回「项目状态 + 近期工作」完整快照（本地字段，无网络）；
+   - `/git-board recent <7|14|30>` → 只重算近期工作（图表与时间线）；
    - `/git-board check [path]` → 检查一个或全部；
    - `/git-board sync <path>` → 同步单个项目；
    - `/git-board ignore <path>` → 从注册表移除。
@@ -227,11 +273,13 @@ type CommitEntry = { projectId: string; projectName: string; sha: string; subjec
 | 时机 | 成本 |
 |---|---|
 | 平时（面板未打开） | 0：无定时器、无轮询、无网络 |
-| 首次打开弹层 | 本地渲染 33–60ms/项目；若 `autoCheckOnOpen`，最多 `maxProjects` 次 `ls-remote`，4 并发、每个 2s 超时 |
+| 首次打开弹层 | 本地渲染 33–60ms/项目；近期工作再跑一遍 `git log --since`（本地，ms 级）；若 `autoCheckOnOpen`，最多 `maxProjects` 次 `ls-remote`，4 并发、每个 2s 超时 |
+| 切换窗口 / 刷新图表 | 只读本地 `git log`，零网络 |
 | 单行检查 / 同步 | 一次往返（2s 量级）+ fetch 的少量对象写 |
 | 系统提示词 | 0：不注入任何文本 |
 
-12 个项目、4 并发、网络正常时，打开面板约 6 秒内全部出结果，期间不阻塞任何会话。
+12 个项目、4 并发、网络正常时，打开弹层约 6 秒内全部出结果，期间不阻塞任何会话；
+左侧项目状态与右侧图表在首个本地结果到达时即渲染，不等网络。
 
 ## 8. 配置项
 
@@ -245,6 +293,7 @@ type CommitEntry = { projectId: string; projectName: string; sha: string; subjec
 | `probeTimeoutMs` | `2000` | 单次 `ls-remote` 超时 |
 | `probeConcurrency` | `4` | 并发检查数 |
 | `maxCommitsPerProject` | `5` | 时间线取每个项目最近 N 条 |
+| `recentWindowDays` | `14` | 近期工作默认窗口（7 / 14 / 30），窗口在会话内可切 |
 | `sync.enabled` | `true` | 是否允许同步按钮；关掉后面板只读 |
 | `sync.autostash` | `true` | 同步时是否带 `--autostash` |
 | `log` | `false` | 诊断日志，落系统临时目录 |
@@ -252,10 +301,13 @@ type CommitEntry = { projectId: string; projectName: string; sha: string; subjec
 ## 9. 测试
 
 - 纯逻辑抽到 `lib/`：`parseStatusV2`、`parseLsRemote`、`parseLog`、`decideRemoteState`、
-  `aggregateTimeline`、`normalizeProject`；
+  `normalizeProject`、`bucketByDay`（本地时区分桶）、`projectActivity`（排行与活跃天数）、
+  `buildRecentWork`（窗口切与补零）；
 - `test.mjs` 用 `node:test` + `node:assert`，注入假的 git 输出，离线运行、不启 DSH；
 - 必测边界：detached、无 upstream、空输出、被裁剪的行、超时/ENOENT 的降级、
   时间线跨项目排序、注册表剪枝与原子写失败；
+- 图表与时间线必测：窗口内无提交（柱状全 0 不崩溃）、跨时区提交落桶正确、
+  `--no-merges` 过滤生效、窗口切换后排行重排序、同一天多项目提交的合计与分组一致；
 - 新行为先加回归用例（沿用本仓库惯例）。
 
 ## 10. 风险与 spike（阻塞实施）
@@ -276,7 +328,8 @@ S1/S2/S3 全部在写正式实现之前完成；任一不通，先向我报告�
 | P1 | 注册表 + 本地读取 + 命令入口 + 弹层壳（静态渲染，无网络） | 图标/命令能打开弹层，Esc 与遮罩能关，对话区不被替换 |
 | P2 | `ls-remote` 检查 + 打开即检查 | 落后项目显示 `stale`，断网显示 `error` 且不挂起 |
 | P3 | 同步按钮 + 确认弹窗 + 冲突中止 | 脏工作区可同步；冲突后 `rebase --abort` 恢复原状 |
-| P4 | 最近提交时间线 + 忽略 + locale 双语 + README | 两个视图可用，中英文完整 |
+| P4 | 近期工作：窗口切换 + 每日柱状图 + 项目排行 + 时间线（手绘 SVG） | 图表随窗口重算，零网络；跨时区落桶正确 |
+| P5 | 忽略 + locale 双语 + README + 守卫清理 | 中英文完整；`node test.mjs` 全绿 |
 
 ## 12. 回滚
 
