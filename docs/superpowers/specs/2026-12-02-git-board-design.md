@@ -1,0 +1,254 @@
+# git-board：开工前项目检查台（右栏面板）
+
+> 日期：2026-12-02。状态：设计与用户逐项确认，待用户审阅本稿。
+> 一句话：DSH 右栏常驻一张「最近项目」表，打开就看到谁落后远端、最近提交是什么；
+> 检查与同步都由用户手动触发，插件不做任何自动探测、不注入提示词、不拦工具调用。
+
+## 1. 背景
+
+### 1.1 真实痛点
+
+用户有多台开发设备、一个工作区常开多个会话。切换设备后忘记拉最新版本，写完再提交时
+才发现基线是旧的，处理冲突耗时长且容易解错。次要需求是「近期主要在开发哪些项目」的统计。
+
+### 1.2 为什么不做自动闸门（已否决）
+
+前三轮方案都被用户以具体理由否决，记录在此以免回退：
+
+| 候选方案 | 否决理由 |
+|---|---|
+| 每个会话开始自动探测 | 新会话可能只是提问；一天十几个会话就是十几次网络请求 |
+| 首次写文件时懒探测 | 用户判断「首次写」与「每会话」频率实际等价，开发会话几乎都会写 |
+| 后台定时 fetch | 写盘、后台常驻，低配机器会卡 |
+| 纯本地判定（只读 `.git`） | 无价值：对端已推送时本地不 fetch 就察觉不到 |
+| 首写拦截 / 提示词注入 | 打断工作流；用户明确不想被拦 |
+
+用户补充的关键约束：**「我不太可能同时开两台设备进行开发」**——远端在一次开工期间发生
+变化的概率很低，因此实时守门员的收益远小于打扰成本；正确形态是「启动 DSH 时主动看一眼」。
+
+### 1.3 成本实测（本机，2026-12-02）
+
+| 探测方式 | 实测 | 磁盘 | 能回答 |
+|---|---|---|---|
+| `git status --porcelain=v2 --branch` | 33–60ms | 只读 | 本地 ahead/behind（基于上次 fetch）、dirty、upstream |
+| `git ls-remote --heads origin main` | 1.8s / 7.1s / 2.0s | 零写 | 远端分支 SHA 是否变化（一次 HTTP 往返，不下载对象） |
+| `git fetch` | 同上 + 少量对象写 | 少量 | 完整落后提交数 |
+
+结论：网络成本是到远端的往返，与仓库大小无关；因此**探测必须由用户动作触发**，且用
+`ls-remote` 而非 `fetch`，把磁盘写入归零。
+
+### 1.4 已确认的产品决策
+
+| 问题 | 决策 |
+|---|---|
+| 主要目标 | 跨设备忘记拉最新 |
+| 多会话同工作区并行 | 用户已有派工纪律，本插件不重复设计 |
+| 次要需求 | 近期提交/近期项目统计，整合进同一面板 |
+| 面板能力 | 只读总览 + 手动检查 + 一键同步 + 打开即检查（三者全要） |
+| 面板位置 | 右栏常驻面板 |
+| 项目清单来源 | 自动采集会话 cwd（插件自维护注册表），支持手动忽略 |
+
+## 2. 范围
+
+**做**：
+
+- 右栏面板：项目表 + 最近提交时间线两个视图；
+- 项目注册表：从 `agent/created` 采集会话 cwd，只收 git 仓库，持久化，可忽略；
+- 本地读取（无网络）：分支、dirty、ahead/behind、最近提交；
+- 远端检查（用户触发）：`ls-remote` 比对 SHA，判定本地认知是否过期；
+- 一键同步（用户确认后）：`fetch` + `pull --rebase --autostash`，冲突即中止并报告。
+
+**不做**：
+
+- 自动探测、定时器、后台轮询；
+- 系统提示词注入、写入守卫、任何工具拦截；
+- 自动 commit / push / 建分支；
+- 自动解决冲突（禁止 `-X ours|theirs`）；
+- 跨设备状态同步（插件只读 git，不引入第二份真相）。
+
+## 3. 形态与交互
+
+### 3.1 位置
+
+首选**右栏常驻面板**（与官方 sidebar 的终端/文件/浏览器面板同列）。宿主若没有可注册的
+右栏面板入口，回落到 `conversation.input.dock`（本仓库 dispatch dock 已验证可用），
+交互不变、只是位置在下。归属由 §10 的 spike 决定，实现时只写一份组件、两个挂载点。
+
+### 3.2 视图
+
+| 视图 | 内容 |
+|---|---|
+| 项目 | 每行一个项目：名称、分支、未提交数、落后/领先、最近一条提交、状态与操作 |
+| 最近提交 | 跨项目聚合的时间线：时间、项目、作者、标题（回答「近期在开发哪些项目」） |
+
+### 3.3 交互
+
+1. **打开面板**：先用本地数据渲染（毫秒级），随后按 `autoCheckOnOpen`（默认开）并发检查，
+   并发数 4、单个超时 2s；检查中该行显示 `检查中`，不阻塞其它行。
+2. **单行检查**：重新 `ls-remote`，覆盖该行状态。
+3. **单行同步**：弹窗列出将执行的命令与目标分支，确认后执行；执行中禁用该行按钮。
+4. **忽略项目**：从注册表移除，不删除磁盘内容。
+
+### 3.4 状态机
+
+```
+unknown ──检查──> pending ──成功──> fresh | stale
+   ^                  │
+   └──── 失败 ────────┴──> error(带原因)
+```
+
+`stale` 判定：`ls-remote` 返回的分支 SHA ≠ 本地 `refs/remotes/<remote>/<branch>`。
+两者相等即 `fresh`。本地无该 ref 时直接 `stale`（从未 fetch 过）。
+
+同步完成后该行重算本地状态，并置 `fresh`。
+
+## 4. 数据模型
+
+```ts
+type RemoteState = 'unknown' | 'pending' | 'fresh' | 'stale' | 'error'
+
+type ProjectRow = {
+  id: string                 // 规范化绝对路径，主键
+  name: string               // 目录名
+  path: string
+  branch: string | null      // detached 时 null
+  detached: boolean
+  upstream: string | null    // 例 'origin/main'；无 upstream 时 null
+  dirty: number              // status --porcelain=v2 的条目数
+  ahead: number | null       // 上次 fetch 时的领先数
+  behind: number | null      // 上次 fetch 时的落后数
+  remoteState: RemoteState
+  remoteDetail?: string      // error 的原因 / stale 的旧→新 SHA 摘要
+  checkedAt: number | null   // 上一次检查完成时间（epoch ms）
+  lastCommit: { sha: string; subject: string; author: string; date: string } | null
+  recentCommits: Array<{ sha: string; subject: string; author: string; date: string }>
+}
+
+type CommitEntry = { projectId: string; projectName: string; sha: string; subject: string; author: string; date: string }
+```
+
+`date` 统一用 `git log --date=iso-strict` 的 ISO 字符串，客户端按本地时区渲染。
+
+## 5. Host 半区
+
+### 5.1 项目注册表
+
+- 来源：`ctx.on('agent/created', ...)` 读 `agent.session.cwd`（零网络、零 git 调用）；
+- 过滤：`<cwd>/.git` 存在（文件或目录均算，兼容 worktree/submodule），否则不入表；
+- 归一化：`realpath` 后作为 `id`，去重；保留 `lastSeenAt`；
+- 上限与剪枝：保最多 `maxProjects`（默认 12）条，按 `lastSeenAt` 倒序；超过
+  `retentionDays`（默认 30）未出现的条目丢弃；
+- 持久化：`<tmpdir>/git-board/registry.json`，原子写（临时文件 + rename）；
+  读坏文件按空表处理并留诊断日志，**绝不写用户项目目录**。
+
+### 5.2 git 执行
+
+- `execFile('git', args, { cwd, timeout, windowsHide: true, maxBuffer })`，不经 shell；
+- 环境净化：`GIT_TERMINAL_PROMPT=0`、`GIT_ASKPASS` 置空、`GIT_OPTIONAL_LOCKS=0`、
+  `LC_ALL=C`（保证解析稳定）；不继承用户自定义的 `GIT_*` 交互变量；
+- 所有调用 fail-open：非零退出、超时、ENOENT（未装 git）都转成结构化错误，不抛给宿主。
+
+### 5.3 命令清单
+
+| 用途 | 命令 |
+|---|---|
+| 仓库根 | `git rev-parse --show-toplevel` |
+| 分支、detached | `git rev-parse --abbrev-ref HEAD`（返回 `HEAD` 即 detached） |
+| 状态与上游 | `git status --porcelain=v2 --branch` |
+| 上游名 | `git rev-parse --abbrev-ref --symbolic-full-name @{u}` |
+| 最近提交 | `git log -n <N> --date=iso-strict --pretty=format:%H%x09%an%x09%ad%x09%s` |
+| 远端检查 | `git ls-remote --heads <remote> <branch>` |
+| 同步（唯一写操作） | `git fetch <remote> --prune` 后 `git pull --rebase --autostash <remote> <branch>` |
+
+`<remote>` 从 `upstream` 解析（`origin/main` → `origin`），缺省 `origin`。
+
+### 5.4 对客户端暴露的入口
+
+按 `references/user-actions.md` 的模式：**同一份 Host 服务方法，两个调用方**。
+
+1. 会话命令 `/git-board`（`ctx.inject(['commands'])` 注册，本仓库已有先例）：
+   - `/git-board` 无参 → 返回注册表快照（本地字段，无网络）；
+   - `/git-board check [path]` → 检查一个或全部；
+   - `/git-board sync <path>` → 同步单个项目；
+   - `/git-board ignore <path>` → 从注册表移除。
+2. 面板通过 `ctx.remote.commands.execute(sessionId, line, [])` 调用同一命令（dispatch dock 就是这么切档位的）。
+3. 后续可加 agent 工具 `git_board`（与命令共用方法），本期不做，避免扩大工具面。
+
+**待 spike 验证**：命令返回值能否携带结构化 JSON。若只能返回文本，降级为
+「Host 把快照写成 JSON 文件到插件目录，客户端读取」，契约不变、只换传输。
+
+## 6. 失败面与安全
+
+| 场景 | 行为 |
+|---|---|
+| 未安装 git / 非 git 目录 | 该行不出现或标记 `error: no-git`，面板其余部分照常 |
+| 私有仓库需要认证 | `GIT_TERMINAL_PROMPT=0` + 超时 → `error: auth`，永不挂起进程 |
+| 网络超时 / DNS 失败 | `error: timeout`，保留上一次 `checkedAt`，不误判为 fresh |
+| detached HEAD | 显示 `detached`，检查与同步按钮禁用，提示先切分支 |
+| 无 upstream | 落后/领先显示 `—`，同步禁用 |
+| 同步冲突 | 立即 `git rebase --abort` 恢复同步前状态，报告冲突文件清单与两条出路（手动解 / 建 worktree） |
+| autostash 弹回失败 | 中止并报告；不强制覆盖工作区 |
+| 仓库正在被其它操作占用（index.lock） | 报告 `error: busy`，让用户稍后重试 |
+
+硬边界：插件**只读**业务代码；唯一的写操作是用户确认后的 `fetch` + `pull --rebase`，且不含 push。
+
+## 7. 成本
+
+| 时机 | 成本 |
+|---|---|
+| 平时（面板未打开） | 0：无定时器、无轮询、无网络 |
+| 打开面板 | 本地渲染 33–60ms/项目；若 `autoCheckOnOpen`，最多 `maxProjects` 次 `ls-remote`，4 并发、每个 2s 超时 |
+| 单行检查 / 同步 | 一次往返（2s 量级）+ fetch 的少量对象写 |
+| 系统提示词 | 0：不注入任何文本 |
+
+12 个项目、4 并发、网络正常时，打开面板约 6 秒内全部出结果，期间不阻塞任何会话。
+
+## 8. 配置项
+
+| 键 | 默认 | 说明 |
+|---|---|---|
+| `enabled` | `true` | 总开关；关闭即不注册命令、不采集 cwd |
+| `maxProjects` | `12` | 注册表上限，也是「打开即检查」的上限 |
+| `retentionDays` | `30` | 超过该天数未出现的项目自动剪枝 |
+| `autoCheckOnOpen` | `true` | 打开面板时并发检查；关掉则只显示本地状态 |
+| `probeTimeoutMs` | `2000` | 单次 `ls-remote` 超时 |
+| `probeConcurrency` | `4` | 并发检查数 |
+| `maxCommitsPerProject` | `5` | 时间线取每个项目最近 N 条 |
+| `sync.enabled` | `true` | 是否允许同步按钮；关掉后面板只读 |
+| `sync.autostash` | `true` | 同步时是否带 `--autostash` |
+| `log` | `false` | 诊断日志，落系统临时目录 |
+
+## 9. 测试
+
+- 纯逻辑抽到 `lib/`：`parseStatusV2`、`parseLsRemote`、`parseLog`、`decideRemoteState`、
+  `aggregateTimeline`、`normalizeProject`；
+- `test.mjs` 用 `node:test` + `node:assert`，注入假的 git 输出，离线运行、不启 DSH；
+- 必测边界：detached、无 upstream、空输出、被裁剪的行、超时/ENOENT 的降级、
+  时间线跨项目排序、注册表剪枝与原子写失败；
+- 新行为先加回归用例（沿用本仓库惯例）。
+
+## 10. 风险与 spike（阻塞实施）
+
+| # | 未验证项 | 验证方式 | 验不通的退路 |
+|---|---|---|---|
+| S1 | 右栏面板是否有可注册入口，注册 API 是什么 | 写 30 行探查插件，读 `dsh-client-ui-sidebar-right` / `dsh-client-ui-entry-customization` 的实际契约 | 回落 `conversation.input.dock` |
+| S2 | 会话命令能否把结构化 JSON 带回客户端 | 探查插件注册一个返回对象的命令，客户端打印收到的值 | 改为「快照 JSON 文件 + 客户端读取」 |
+| S3 | Host 插件能否 `execFile('git')` | 探查插件在 `agent/created` 里跑 `git --version` 并落日志 | 无退路：不能执行 git 则本插件不成立，回到「纯 git 配置方案」 |
+
+S1/S2/S3 全部在写正式实现之前完成；任一不通，先向我报告再决定范围。
+
+## 11. 交付分阶段
+
+| 阶段 | 内容 | 验收 |
+|---|---|---|
+| P0 | spike S1–S3 | 三项结论写回本文件 §10 |
+| P1 | 注册表 + 本地读取 + 命令入口 + 项目表（无网络） | 面板能列出最近项目与本地状态 |
+| P2 | `ls-remote` 检查 + 打开即检查 | 落后项目显示 `stale`，断网显示 `error` 且不挂起 |
+| P3 | 同步按钮 + 确认弹窗 + 冲突中止 | 脏工作区可同步；冲突后 `rebase --abort` 恢复原状 |
+| P4 | 最近提交时间线 + 忽略 + locale 双语 + README | 两个视图可用，中英文完整 |
+
+## 12. 回滚
+
+- 面板位置不对：切到 dock 挂载点，组件不变；
+- 同步太危险：`sync.enabled: false`，面板退回只读；
+- 完全不要了：停用插件 → 注册表与快照留在系统临时目录，删除即干净，用户项目无残留。
