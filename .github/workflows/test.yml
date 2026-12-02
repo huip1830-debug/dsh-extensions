@@ -16,6 +16,7 @@ jobs:
           - subagent-model-pin
           - dispatch-protocol
           - pending-sessions
+          - git-board
     steps:
       - uses: actions/checkout@v4
 

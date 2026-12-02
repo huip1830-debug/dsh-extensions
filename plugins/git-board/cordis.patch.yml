@@ -1,0 +1,24 @@
+# Bundle layer: applied when the profile selects this package (dsh.profile.bundles).
+# Override any value from the profile's own cordis.patch.yml with the same id;
+# config is replaced wholesale, not deep-merged.
+#
+# Every default here is stock-usable: no machine-specific provider, path or user name.
+# The registry lives under the OS temp dir, paths are collected from session cwds, and
+# git is resolved from PATH at call time. When git is missing (or a cwd is not a repo)
+# the plugin fails open: it degrades to an empty/partial board and never blocks DSH startup.
+- insert:
+    - id: git-board
+      name: git-board
+      config:
+        enabled: true
+        maxProjects: 12
+        retentionDays: 30
+        autoCheckOnOpen: true
+        probeTimeoutMs: 2000
+        probeConcurrency: 4
+        maxCommitsPerProject: 5
+        recentWindowDays: 14
+        sync:
+          enabled: true
+          autostash: true
+        log: false

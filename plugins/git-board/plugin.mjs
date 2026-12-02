@@ -1,0 +1,972 @@
+// git-board — Host 半区：项目注册表 + 本地 git 读取 + 远端检查 + 同步 + `/git-board` 命令。
+//
+// 设计稿：docs/superpowers/specs/2026-12-02-git-board-design.md §4（数据模型）、§5（Host
+// 半区）、§6（失败面）、§8（配置项）；批间契约：docs/superpowers/plans/2026-12-02-git-board-plan.md §1。
+//
+// 边界（新产品原则的落点，逐条可对照）：
+//   - 零自动探测：没有定时器轮询、没有网络；`agent/created` 只读 `session.cwd` 与
+//     `<cwd>/.git` 是否存在，不跑 git、不发请求。唯一常驻的定时器是注册表 1 秒写防抖，
+//     随插件卸载清理。
+//   - 只读业务代码：唯一写操作是用户显式 `/git-board sync <path>` 的
+//     `fetch <remote> --prune` + `pull --rebase [--autostash]`；不 push、不 commit、
+//     不用 `-X ours|theirs` 自动解冲突。
+//   - fail-open：未装 git、超时、非零退出、注册表坏文件、命令服务缺席都转成结构化降级，
+//     绝不把异常抛给宿主回合。所有 handler 全程 try/catch。
+//   - 不写用户项目：注册表与诊断日志只在 `<tmpdir>/git-board/`。
+//
+// 纯逻辑在 `lib/`（parse / model / store，已有离线回归），本文件只做 IO 与编排。
+
+import { execFile } from 'node:child_process'
+import { appendFileSync, existsSync, mkdirSync, realpathSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { basename, join, resolve } from 'node:path'
+
+import { parseLog, parseLsRemote, parseStatusV2, parseUpstream } from './lib/parse.mjs'
+import {
+  bucketByDay,
+  buildRecentWork,
+  decideRemoteState,
+  normalizeProject,
+  pruneRegistry,
+} from './lib/model.mjs'
+import { readRegistry, writeRegistry } from './lib/store.mjs'
+
+export const name = 'git-board'
+export const inject = []
+
+// ---------------------------------------------------------------------------
+// 常量与契约
+
+/** 命令返回文本通道的版本前缀（spike S2）：前缀后必须是纯 JSON，不拼任何其它字符。 */
+const PAYLOAD_PREFIX = '@@git-board:1@@'
+
+/** 非法参数的唯一回执（设计稿 §5.4）。 */
+const USAGE = '用法：/git-board [recent <7|14|30>|check [path]|sync <path>|ignore <path>]'
+
+/** 近期工作窗口只允许这三档（设计稿 §4、§8）。 */
+const WINDOWS = [7, 14, 30]
+
+/** git 输出缓冲上限：4MB（设计稿 §5.2）。 */
+const MAX_BUFFER = 4 * 1024 * 1024
+
+/** 环境净化要删除的交互变量：不让 git 打开编辑器 / pager 挂住宿主进程。 */
+const GIT_ENV_DROP = ['GIT_EDITOR', 'GIT_PAGER', 'GIT_SEQUENCE_EDITOR']
+
+/**
+ * 本地只读命令（status/log/rev-parse）的超时下限。
+ * `probeTimeoutMs` 的语义是单次 `ls-remote`（设计稿 §8），本地大仓库的 `status` 可能
+ * 明显更慢，因此取二者较大值，避免把「仓库大」误报成「超时」。
+ */
+const LOCAL_TIMEOUT_FLOOR_MS = 5000
+
+/** fetch/pull 的超时下限：一次真实网络往返 + 对象下载通常远超 2s。 */
+const SYNC_TIMEOUT_FLOOR_MS = 30000
+
+/** 注册表写防抖（设计稿 §5.1：1 秒）。 */
+const REGISTRY_WRITE_DELAY_MS = 1000
+
+/** 配置默认值（设计稿 §8），逐字对应，缺字段回退这里。 */
+const DEFAULTS = Object.freeze({
+  enabled: true,
+  maxProjects: 12,
+  retentionDays: 30,
+  autoCheckOnOpen: true,
+  probeTimeoutMs: 2000,
+  probeConcurrency: 4,
+  maxCommitsPerProject: 5,
+  recentWindowDays: 14,
+  sync: Object.freeze({ enabled: true, autostash: true }),
+  log: false,
+})
+
+// ---------------------------------------------------------------------------
+// 配置解析：任何非法输入都不抛，未知字段忽略
+
+function isPlainObject(value) {
+  return value !== null && typeof value === 'object' && !Array.isArray(value)
+}
+
+function boolOf(value, fallback) {
+  return typeof value === 'boolean' ? value : fallback
+}
+
+/** 整数解析：非有限数字回退默认；有限数字取整并夹在 [min, max]。 */
+function intOf(value, fallback, min, max) {
+  if (typeof value !== 'number' || !Number.isFinite(value)) return fallback
+  const floored = Math.floor(value)
+  if (floored < min) return min
+  if (floored > max) return max
+  return floored
+}
+
+function windowOf(value, fallback) {
+  return WINDOWS.includes(value) ? value : fallback
+}
+
+/**
+ * 解析插件配置：缺字段回退默认、未知字段忽略、非法类型回退默认，绝不抛。
+ * @param {unknown} rawConfig
+ * @returns {object} 已归一化的配置
+ */
+function resolveConfig(rawConfig) {
+  const raw = isPlainObject(rawConfig) ? rawConfig : {}
+  const sync = isPlainObject(raw.sync) ? raw.sync : {}
+  return {
+    enabled: boolOf(raw.enabled, DEFAULTS.enabled),
+    // 0 是合法档位（注册表清空），但不能为负；上限只是防呆。
+    maxProjects: intOf(raw.maxProjects, DEFAULTS.maxProjects, 0, 1000),
+    retentionDays: intOf(raw.retentionDays, DEFAULTS.retentionDays, 0, 36500),
+    autoCheckOnOpen: boolOf(raw.autoCheckOnOpen, DEFAULTS.autoCheckOnOpen),
+    probeTimeoutMs: intOf(raw.probeTimeoutMs, DEFAULTS.probeTimeoutMs, 100, 600000),
+    probeConcurrency: intOf(raw.probeConcurrency, DEFAULTS.probeConcurrency, 1, 64),
+    maxCommitsPerProject: intOf(raw.maxCommitsPerProject, DEFAULTS.maxCommitsPerProject, 1, 200),
+    recentWindowDays: windowOf(raw.recentWindowDays, DEFAULTS.recentWindowDays),
+    sync: {
+      enabled: boolOf(sync.enabled, DEFAULTS.sync.enabled),
+      autostash: boolOf(sync.autostash, DEFAULTS.sync.autostash),
+    },
+    log: boolOf(raw.log, DEFAULTS.log),
+  }
+}
+
+// ---------------------------------------------------------------------------
+// 小工具
+
+function messageOf(error) {
+  if (error === null || error === undefined) return 'unknown'
+  if (typeof error === 'string') return error
+  if (typeof error.message === 'string' && error.message !== '') return error.message
+  return String(error)
+}
+
+function shortSha(sha) {
+  return typeof sha === 'string' ? sha.slice(0, 7) : String(sha ?? '')
+}
+
+/** 从 upstream（`origin/main`）取 remote，缺省 `origin`（设计稿 §5.3）。 */
+function remoteOf(upstream) {
+  if (typeof upstream !== 'string' || upstream === '') return 'origin'
+  const at = upstream.indexOf('/')
+  return at > 0 ? upstream.slice(0, at) : upstream
+}
+
+/** 从 upstream 取远端分支名（`origin/feature/x` → `feature/x`）。 */
+function upstreamBranchOf(upstream) {
+  if (typeof upstream !== 'string') return ''
+  const at = upstream.indexOf('/')
+  return at >= 0 ? upstream.slice(at + 1) : ''
+}
+
+/** 比较用的路径键：去掉尾部分隔符；Windows 大小写不敏感。 */
+function pathKey(value) {
+  const text = typeof value === 'string' ? value : ''
+  const trimmed = text.replace(/[\\/]+$/, '')
+  return process.platform === 'win32' ? trimmed.toLowerCase() : trimmed
+}
+
+/** `recent <n>` 的窗口起点：本地零点换算成 ISO（与 buildRecentWork 的 since 同口径）。 */
+function windowSinceIso(windowDays, now, tzOffsetMinutes) {
+  const days = bucketByDay([], { windowDays, now, tzOffsetMinutes })
+  if (!Array.isArray(days) || days.length === 0) return new Date(now).toISOString()
+  const [year, month, day] = String(days[0].date).split('-').map(Number)
+  return new Date(Date.UTC(year, month - 1, day) - tzOffsetMinutes * 60000).toISOString()
+}
+
+/** 以固定并发跑一组任务；任何单任务异常丢弃该结果，不影响其它项目。 */
+async function mapLimit(items, limit, task) {
+  const list = Array.isArray(items) ? items : []
+  const size = Number.isFinite(limit) && limit > 0 ? Math.floor(limit) : 1
+  const results = new Array(list.length)
+  let cursor = 0
+  const worker = async () => {
+    for (;;) {
+      const index = cursor
+      cursor += 1
+      if (index >= list.length) return
+      try {
+        results[index] = await task(list[index], index)
+      } catch {
+        results[index] = undefined
+      }
+    }
+  }
+  const workers = []
+  for (let index = 0; index < Math.min(size, list.length); index += 1) workers.push(worker())
+  await Promise.all(workers)
+  return results
+}
+
+// ---------------------------------------------------------------------------
+// git 执行（设计要求 3）：execFile + 环境净化 + 一切错误转 { ok:false, reason }
+
+/** 净化后的环境：禁交互提示、稳定 locale，并去掉用户自定义的编辑器/pager 变量。 */
+function gitEnv() {
+  const env = { ...process.env }
+  env.GIT_TERMINAL_PROMPT = '0'
+  env.GIT_ASKPASS = ''
+  env.GIT_OPTIONAL_LOCKS = '0'
+  env.LC_ALL = 'C'
+  for (const key of GIT_ENV_DROP) delete env[key]
+  return env
+}
+
+/** 把 execFile 的错误转成结构化失败（可读 reason + message）。 */
+function gitFailure(error, stderr) {
+  const code = error !== null && typeof error === 'object' && typeof error.code === 'string' ? error.code : ''
+  const stderrText = typeof stderr === 'string' && stderr.trim() !== ''
+    ? stderr.trim()
+    : (error !== null && typeof error === 'object' && typeof error.stderr === 'string' ? error.stderr.trim() : '')
+  const firstLine = stderrText.split(/\r?\n/).map((line) => line.trim()).find((line) => line !== '')
+
+  if (code === 'ENOENT') {
+    return { ok: false, reason: 'no-git', message: '未安装 git 或 git 不在 PATH 中' }
+  }
+  if (code === 'ERR_CHILD_PROCESS_STDIO_MAXBUFFER') {
+    return { ok: false, reason: 'max-buffer', message: 'git 输出超过 4MB 缓冲区' }
+  }
+  if ((error !== null && typeof error === 'object' && (error.killed === true || Boolean(error.signal))) || code === 'ETIMEDOUT') {
+    return { ok: false, reason: 'timeout', message: 'git 命令超时（网络慢或仓库过大）' }
+  }
+  if (/index\.lock/.test(stderrText)) {
+    return { ok: false, reason: 'busy', message: `仓库正被其它 git 操作占用${firstLine === undefined ? '' : `：${firstLine}`}` }
+  }
+  if (/Authentication failed|could not read Username|terminal prompts disabled|Permission denied \(publickey\)|Host key verification failed/i.test(stderrText)) {
+    return { ok: false, reason: 'auth', message: `需要认证${firstLine === undefined ? '' : `：${firstLine}`}` }
+  }
+  const fallback = firstLine !== undefined
+    ? firstLine
+    : (error !== null && typeof error === 'object' && typeof error.message === 'string' ? error.message : String(error))
+  return { ok: false, reason: 'exit', message: fallback }
+}
+
+/**
+ * 执行一次 git：不经 shell、不弹窗、有限超时与缓冲。
+ * @param {string[]} args
+ * @param {{cwd: string, timeout: number}} options
+ * @returns {Promise<{ok: true, stdout: string, stderr: string} | {ok: false, reason: string, message: string}>}
+ */
+function runGit(args, { cwd, timeout }) {
+  return new Promise((done) => {
+    let settled = false
+    const finish = (value) => {
+      if (settled) return
+      settled = true
+      done(value)
+    }
+    try {
+      execFile(
+        'git',
+        args,
+        {
+          cwd,
+          timeout,
+          windowsHide: true,
+          maxBuffer: MAX_BUFFER,
+          env: gitEnv(),
+        },
+        (error, stdout, stderr) => {
+          const out = typeof stdout === 'string' ? stdout : String(stdout ?? '')
+          const err = typeof stderr === 'string' ? stderr : ''
+          if (error === null || error === undefined) {
+            finish({ ok: true, stdout: out, stderr: err })
+            return
+          }
+          finish(gitFailure(error, err))
+        },
+      )
+    } catch (error) {
+      finish(gitFailure(error, ''))
+    }
+  })
+}
+
+// ---------------------------------------------------------------------------
+// 快照（设计要求 4）：每项目一次并发读取，组装 ProjectRow 与窗口内 CommitEntry
+
+function toCommit(parsed) {
+  return {
+    sha: parsed.sha,
+    subject: parsed.subject,
+    author: parsed.author,
+    date: parsed.date,
+  }
+}
+
+/** 该项目的空行（读取失败时的降级形态，字段仍严格照 §4）。 */
+function emptyRow(entry) {
+  return {
+    id: entry.id,
+    name: entry.name !== '' ? entry.name : basename(entry.path || ''),
+    path: entry.path,
+    branch: null,
+    detached: false,
+    upstream: null,
+    dirty: 0,
+    ahead: null,
+    behind: null,
+    remoteState: 'unknown',
+    checkedAt: null,
+    lastCommit: null,
+    recentCommits: [],
+  }
+}
+
+/**
+ * 读一个项目的本地状态。
+ * @returns {Promise<{row: object, commits: Array<object>}>}
+ */
+async function readProject(entry, settings) {
+  const row = emptyRow(entry)
+  const commits = []
+  const cwd = entry.path
+  const timeout = settings.localTimeoutMs
+  const maxCommits = settings.maxCommitsPerProject
+  try {
+    // rev-parse --show-toplevel：worktree / 子目录会话都以仓库根为准。
+    const [topResult, branchResult, statusResult, upstreamResult] = await Promise.all([
+      runGit(['rev-parse', '--show-toplevel'], { cwd, timeout }),
+      runGit(['rev-parse', '--abbrev-ref', 'HEAD'], { cwd, timeout }),
+      runGit(['status', '--porcelain=v2', '--branch'], { cwd, timeout }),
+      runGit(['rev-parse', '--abbrev-ref', '--symbolic-full-name', '@{u}'], { cwd, timeout }),
+    ])
+
+    if (topResult.ok && topResult.stdout.trim() !== '') {
+      row.path = topResult.stdout.trim()
+      row.name = basename(row.path) || row.name
+    }
+
+    const status = statusResult.ok
+      ? parseStatusV2(statusResult.stdout)
+      : { branch: null, detached: false, upstream: null, ahead: null, behind: null, dirty: 0 }
+    const branchName = branchResult.ok ? branchResult.stdout.trim() : ''
+    // detached 的两种信号：`rev-parse` 返回 HEAD，或 status 头写 (detached)。
+    const detached = status.detached === true || branchName === 'HEAD'
+    row.detached = detached
+    row.branch = detached
+      ? null
+      : (branchName !== '' ? branchName : (typeof status.branch === 'string' ? status.branch : null))
+    row.dirty = typeof status.dirty === 'number' ? status.dirty : 0
+    // 无 upstream（命令失败）即 null；ahead/behind 只在有 upstream 时有意义。
+    row.upstream = upstreamResult.ok ? parseUpstream(upstreamResult.stdout) : null
+    row.ahead = row.upstream === null ? null : (typeof status.ahead === 'number' ? status.ahead : null)
+    row.behind = row.upstream === null ? null : (typeof status.behind === 'number' ? status.behind : null)
+
+    const logResult = await runGit(
+      ['log', '-n', String(maxCommits), '--date=iso-strict', '--pretty=format:%H%x09%an%x09%ad%x09%s'],
+      { cwd, timeout },
+    )
+    if (logResult.ok) {
+      row.recentCommits = parseLog(logResult.stdout).slice(0, maxCommits).map(toCommit)
+      row.lastCommit = row.recentCommits.length > 0 ? row.recentCommits[0] : null
+    }
+
+    if (typeof settings.sinceIso === 'string' && settings.sinceIso !== '') {
+      const windowResult = await runGit(
+        ['log', `--since=${settings.sinceIso}`, '--no-merges', '--date=iso-strict', '--pretty=format:%H%x09%an%x09%ad%x09%s'],
+        { cwd, timeout },
+      )
+      if (windowResult.ok) {
+        for (const parsed of parseLog(windowResult.stdout)) {
+          commits.push({
+            projectId: row.id,
+            projectName: row.name,
+            sha: parsed.sha,
+            subject: parsed.subject,
+            author: parsed.author,
+            date: parsed.date,
+          })
+        }
+      }
+    }
+  } catch (error) {
+    // 理论上到不了这里（runGit 不抛）；兜底仍返回降级行，不拖垮整份快照。
+    settings.log(`read project failed (${row.id}): ${messageOf(error)}`)
+  }
+  return { row, commits }
+}
+
+/**
+ * 读全部注册项目：最多 maxProjects 个、并发 probeConcurrency。
+ * @returns {Promise<{rows: Array<object>, commits: Array<object>}>}
+ */
+async function readAllProjects(entries, config, settings) {
+  const limited = entries.slice(0, Math.max(0, config.maxProjects))
+  const results = await mapLimit(limited, config.probeConcurrency, (entry) => readProject(entry, settings))
+  const rows = []
+  const commits = []
+  for (const result of results) {
+    if (result === null || result === undefined) continue
+    rows.push(result.row)
+    for (const commit of result.commits) commits.push(commit)
+  }
+  return { rows, commits }
+}
+
+/** `recent <n>` 只读窗口内的 `git log`（零网络），不重读 status/HEAD。 */
+async function readWindowCommits(entries, sinceIso, settings) {
+  const limited = entries.slice(0, Math.max(0, settings.maxProjects))
+  const results = await mapLimit(limited, settings.probeConcurrency, async (entry) => {
+    const result = await runGit(
+      ['log', `--since=${sinceIso}`, '--no-merges', '--date=iso-strict', '--pretty=format:%H%x09%an%x09%ad%x09%s'],
+      { cwd: entry.path, timeout: settings.localTimeoutMs },
+    )
+    if (!result.ok) {
+      settings.log(`window log failed (${entry.id}): ${result.reason} ${result.message}`)
+      return []
+    }
+    const name = entry.name !== '' ? entry.name : basename(entry.path || '')
+    return parseLog(result.stdout).map((parsed) => ({
+      projectId: entry.id,
+      projectName: name,
+      sha: parsed.sha,
+      subject: parsed.subject,
+      author: parsed.author,
+      date: parsed.date,
+    }))
+  })
+  const commits = []
+  for (const result of results) {
+    if (!Array.isArray(result)) continue
+    for (const commit of result) commits.push(commit)
+  }
+  return commits
+}
+
+/** 组装 RecentWork（字段见 §4；时间线上限 = maxCommitsPerProject × 项目数）。 */
+function recentWorkOf(commits, entries, windowDays, now, config) {
+  const tzOffsetMinutes = -new Date().getTimezoneOffset()
+  const maxTimeline = config.maxCommitsPerProject * Math.max(1, entries.length)
+  return buildRecentWork({
+    commits,
+    projects: entries,
+    windowDays,
+    now,
+    tzOffsetMinutes,
+    maxTimeline,
+  })
+}
+
+// ---------------------------------------------------------------------------
+// 远端检查（设计要求 5）：ls-remote 与本地跟踪 ref 比对
+
+/**
+ * 检查单个项目的远端状态，原地更新 remoteState / remoteDetail / checkedAt。
+ * 任何失败都置 `error` 并带可读原因；不抛。
+ */
+async function probeRemote(row, config, settings) {
+  try {
+    if (row.detached === true || typeof row.branch !== 'string' || row.branch === '') {
+      row.remoteState = 'error'
+      row.remoteDetail = '当前处于 detached HEAD 或无分支，请先切到分支再检查'
+      row.checkedAt = Date.now()
+      return
+    }
+    const remote = remoteOf(row.upstream)
+    // 有 upstream 时用它声明的远端分支；否则退回同名本地分支。
+    const branch = upstreamBranchOf(row.upstream) !== '' ? upstreamBranchOf(row.upstream) : row.branch
+
+    const remoteResult = await runGit(
+      ['ls-remote', '--heads', remote, branch],
+      { cwd: row.path, timeout: config.probeTimeoutMs },
+    )
+    if (!remoteResult.ok) {
+      row.remoteState = 'error'
+      row.remoteDetail = remoteResult.message
+      row.checkedAt = Date.now()
+      settings.log(`ls-remote failed (${row.id}): ${remoteResult.reason} ${remoteResult.message}`)
+      return
+    }
+
+    const remoteSha = parseLsRemote(remoteResult.stdout)
+    const localResult = await runGit(
+      ['rev-parse', `refs/remotes/${remote}/${branch}`],
+      { cwd: row.path, timeout: settings.localTimeoutMs },
+    )
+    const localShaRaw = localResult.ok ? localResult.stdout.trim() : ''
+    const localSha = localShaRaw !== '' ? localShaRaw : null
+
+    let state = decideRemoteState({ remoteSha, localSha })
+    let detail
+    if (remoteSha === null) {
+      // 远端没有这个分支：不是「未知」，而是这次检查没有可比的远端（§6 失败面）。
+      state = 'error'
+      detail = `远端 ${remote} 上没有分支 ${branch}`
+    } else if (localSha === null) {
+      // 设计稿 §3.4：本地无该 ref 时直接 stale（从未 fetch 过）。
+      state = 'stale'
+      detail = `本地无 ${remote}/${branch} 跟踪分支（从未 fetch）`
+    } else if (state === 'stale') {
+      detail = `本地 ${shortSha(localSha)} → 远端 ${shortSha(remoteSha)}`
+    }
+
+    row.remoteState = state
+    if (detail !== undefined) row.remoteDetail = detail
+    else delete row.remoteDetail
+    row.checkedAt = Date.now()
+  } catch (error) {
+    row.remoteState = 'error'
+    row.remoteDetail = messageOf(error)
+    row.checkedAt = Date.now()
+    settings.log(`probe failed (${row.id}): ${messageOf(error)}`)
+  }
+}
+
+/** 并发检查指定的若干行（默认全部），原地更新后返回同一数组。 */
+async function applyRemoteChecks(rows, config, settings) {
+  await mapLimit(rows, config.probeConcurrency, (row) => probeRemote(row, config, settings))
+  return rows
+}
+
+// ---------------------------------------------------------------------------
+// 同步（设计要求 6）：唯一写操作；失败/冲突立即 rebase --abort
+
+/** 冲突类失败的可读补充（设计稿 §6：报冲突并给两条出路）。 */
+function conflictHint(message) {
+  if (!/CONFLICT|Automatic merge failed|needs merge|Resolve all conflicts|unmerged/i.test(String(message))) return ''
+  return '（冲突：已执行 git rebase --abort 恢复同步前状态；可手动解决后重试，或在单独的 worktree 中处理）'
+}
+
+/** 忽略 abort 自身的错误：恢复失败不改变「同步失败」这个结论。 */
+async function abortRebase(cwd, timeout, log) {
+  try {
+    const result = await runGit(['rebase', '--abort'], { cwd, timeout })
+    if (!result.ok) log(`rebase --abort failed (${cwd}): ${result.reason} ${result.message}`)
+  } catch (error) {
+    log(`rebase --abort threw (${cwd}): ${messageOf(error)}`)
+  }
+}
+
+/**
+ * 同步单个项目：`fetch <remote> --prune` 再 `pull --rebase [--autostash] <remote> <branch>`。
+ * 失败或冲突立即 `git rebase --abort`，返回 `{ kind:'error', text }`。
+ */
+async function syncProject(entry, config, settings) {
+  const cwd = entry.path
+  const localTimeout = settings.localTimeoutMs
+  const syncTimeout = Math.max(config.probeTimeoutMs, SYNC_TIMEOUT_FLOOR_MS)
+  const name = entry.name !== '' ? entry.name : basename(cwd)
+
+  try {
+    const branchResult = await runGit(['rev-parse', '--abbrev-ref', 'HEAD'], { cwd, timeout: localTimeout })
+    if (!branchResult.ok) {
+      return errorOutcome(`无法读取当前分支：${branchResult.message}`)
+    }
+    const branch = branchResult.stdout.trim()
+    if (branch === '' || branch === 'HEAD') {
+      return errorOutcome('当前处于 detached HEAD，请先切到分支再同步')
+    }
+    const upstreamResult = await runGit(
+      ['rev-parse', '--abbrev-ref', '--symbolic-full-name', '@{u}'],
+      { cwd, timeout: localTimeout },
+    )
+    const upstream = upstreamResult.ok ? parseUpstream(upstreamResult.stdout) : null
+    if (upstream === null) {
+      return errorOutcome('当前分支没有 upstream，无法同步（先 git push -u <remote> <branch>）')
+    }
+    const remote = remoteOf(upstream)
+    const remoteBranch = upstreamBranchOf(upstream) !== '' ? upstreamBranchOf(upstream) : branch
+
+    const fetchResult = await runGit(['fetch', remote, '--prune'], { cwd, timeout: syncTimeout })
+    if (!fetchResult.ok) {
+      await abortRebase(cwd, localTimeout, settings.log)
+      return errorOutcome(`fetch 失败：${fetchResult.message}`)
+    }
+
+    const pullArgs = ['pull', '--rebase']
+    if (config.sync.autostash) pullArgs.push('--autostash')
+    pullArgs.push(remote, remoteBranch)
+    const pullResult = await runGit(pullArgs, { cwd, timeout: syncTimeout })
+    if (!pullResult.ok) {
+      await abortRebase(cwd, localTimeout, settings.log)
+      return errorOutcome(`同步失败：${pullResult.message}${conflictHint(pullResult.message)}`)
+    }
+    // `--autostash` 的弹回失败不一定改退出码：git 会在 rebase 成功后尝试 stash apply，
+    // 冲突时只打印 "Applying autostash resulted in conflicts."（设计稿 §6：中止并报告，
+    // 不强制覆盖工作区；改动仍安全地留在 stash 里）。
+    const pullOutput = `${pullResult.stdout}\n${pullResult.stderr}`
+    if (config.sync.autostash && /Applying autostash resulted in conflicts/i.test(pullOutput)) {
+      await abortRebase(cwd, localTimeout, settings.log)
+      return errorOutcome(
+        '同步失败：rebase 已结束，但 --autostash 的改动弹回时冲突；改动仍在 git stash 中，'
+        + '请手动 git stash pop 解决（不强制覆盖工作区）',
+      )
+    }
+
+    const autostashText = config.sync.autostash ? ' --autostash' : ''
+    return successText(`已同步 ${name}：fetch ${remote} --prune，pull --rebase${autostashText} ${remote}/${remoteBranch}`)
+  } catch (error) {
+    await abortRebase(cwd, localTimeout, settings.log)
+    return errorOutcome(`同步失败：${messageOf(error)}`)
+  }
+}
+
+// ---------------------------------------------------------------------------
+// 返回通道（设计要求 8）
+
+/** 成功：文本通道是版本前缀 + 纯 JSON（plan §1 的 data 通道见文件末注释）。 */
+function success(data) {
+  try {
+    return { kind: 'success', text: PAYLOAD_PREFIX + JSON.stringify(data) }
+  } catch (error) {
+    return errorOutcome(`结果序列化失败：${messageOf(error)}`)
+  }
+}
+
+/** 仅文本回执（sync 的返回值形态）。 */
+function successText(text) {
+  return { kind: 'success', text: String(text) }
+}
+
+function errorOutcome(text) {
+  return { kind: 'error', text: String(text) }
+}
+
+// ---------------------------------------------------------------------------
+// 注册表（设计要求 2）：tmpdir 持久化、1 秒写防抖、随插件卸载清理
+
+function createRegistry(config, log) {
+  const file = join(tmpdir(), 'git-board', 'registry.json')
+
+  let entries = []
+  let updatedAt = Date.now()
+  let timer = null
+
+  try {
+    const loaded = readRegistry(file)
+    if (loaded.length > 0) {
+      entries = pruneRegistry(loaded, {
+        now: Date.now(),
+        maxProjects: config.maxProjects,
+        retentionDays: config.retentionDays,
+      })
+      updatedAt = Date.now()
+    }
+  } catch (error) {
+    log(`registry load failed: ${messageOf(error)}`)
+    entries = []
+  }
+
+  function flush() {
+    if (timer !== null) {
+      clearTimeout(timer)
+      timer = null
+    }
+    const written = writeRegistry(file, entries)
+    if (written.ok) updatedAt = Date.now()
+    else log(`registry write failed: ${written.reason}`)
+    return written
+  }
+
+  function scheduleWrite() {
+    if (timer !== null) clearTimeout(timer)
+    try {
+      timer = setTimeout(() => {
+        timer = null
+        flush()
+      }, REGISTRY_WRITE_DELAY_MS)
+      // 不因待写盘而拖住宿主进程退出（Node 允许定时器 unref）。
+      if (timer !== null && typeof timer.unref === 'function') timer.unref()
+    } catch (error) {
+      log(`registry timer failed: ${messageOf(error)}`)
+      flush()
+    }
+  }
+
+  function prune(now) {
+    entries = pruneRegistry(entries, {
+      now,
+      maxProjects: config.maxProjects,
+      retentionDays: config.retentionDays,
+    })
+  }
+
+  /** 合并同 id 的项目：id 相同即更新 lastSeenAt（设计稿 §5.1）。 */
+  function upsert(entry) {
+    const index = entries.findIndex((existing) => existing.id === entry.id)
+    if (index >= 0) entries[index] = { ...entries[index], ...entry }
+    else entries.push(entry)
+    prune(Date.now())
+    scheduleWrite()
+  }
+
+  function remove(id) {
+    entries = entries.filter((entry) => entry.id !== id)
+    return flush()
+  }
+
+  /** 卸载：清掉待触发的定时器，并落盘未写的变更（绝不把异常抛给宿主）。 */
+  function dispose() {
+    try {
+      if (timer !== null) flush()
+    } catch (error) {
+      log(`registry dispose failed: ${messageOf(error)}`)
+    }
+  }
+
+  return {
+    get entries() { return entries },
+    get updatedAt() { return updatedAt },
+    upsert,
+    remove,
+    dispose,
+  }
+}
+
+// ---------------------------------------------------------------------------
+// 命令（设计要求 7）
+
+/** 把 `rawInput` 拆成动词 + 剩余参数（保留路径里的空格）。 */
+function splitCommand(text) {
+  const trimmed = typeof text === 'string' ? text.trim() : ''
+  if (trimmed === '') return { verb: '', rest: '' }
+  const at = trimmed.search(/\s/)
+  if (at < 0) return { verb: trimmed.toLowerCase(), rest: '' }
+  return { verb: trimmed.slice(0, at).toLowerCase(), rest: trimmed.slice(at + 1).trim() }
+}
+
+/** 会话 cwd（可选）：相对路径参数以它为基准。 */
+function sessionCwd(agent) {
+  const session = agent !== null && typeof agent === 'object' ? agent.session : undefined
+  const cwd = session !== null && typeof session === 'object' ? session.cwd : undefined
+  return typeof cwd === 'string' && cwd !== '' ? cwd : process.cwd()
+}
+
+/** 绝对化路径参数；失败时原样返回（后续按未命中处理）。 */
+function resolvePathArg(rawArg, cwd) {
+  const text = typeof rawArg === 'string' ? rawArg.trim() : ''
+  if (text === '') return null
+  try {
+    return resolve(cwd, text)
+  } catch {
+    return text
+  }
+}
+
+function findEntry(entries, targetPath) {
+  if (typeof targetPath !== 'string' || targetPath === '') return undefined
+  const wanted = pathKey(targetPath)
+  return entries.find((entry) => pathKey(entry.path) === wanted || pathKey(entry.id) === wanted)
+}
+
+/**
+ * 构造 `/git-board` handler。全程 try/catch：任何异常都变成 `{ kind:'error' }`，
+ * 命令失败不影响宿主回合（设计要求 8）。
+ */
+function createHandler(config, registry) {
+  // 客户端契约投影：纯配置读取，零 IO、零 git 调用（空参必须纯本地快速返回）。
+  // 首次打开弹层时据此决定是否自动检查远端、同步确认框是否展示 --autostash。
+  const contract = () => ({
+    autoCheck: config.autoCheckOnOpen === true,
+    sync: { enabled: config.sync.enabled === true, autostash: config.sync.autostash === true },
+  })
+
+  const makeSettings = (now, withCommits, windowDays) => {
+    const tzOffsetMinutes = -new Date().getTimezoneOffset()
+    return {
+      localTimeoutMs: Math.max(config.probeTimeoutMs, LOCAL_TIMEOUT_FLOOR_MS),
+      maxCommitsPerProject: config.maxCommitsPerProject,
+      maxProjects: config.maxProjects,
+      probeConcurrency: config.probeConcurrency,
+      sinceIso: withCommits ? windowSinceIso(windowDays, now, tzOffsetMinutes) : '',
+      log: makeLogger(config),
+    }
+  }
+
+  return async function handler(input) {
+    try {
+      const payload = input !== null && typeof input === 'object' ? input : {}
+      if (payload.rawInput !== undefined && typeof payload.rawInput !== 'string') {
+        return errorOutcome(USAGE)
+      }
+      const { verb, rest } = splitCommand(payload.rawInput)
+      const cwd = sessionCwd(payload.agent)
+      const now = Date.now()
+
+      // 无参：完整快照（本地字段，无网络）。
+      if (verb === '') {
+        const settings = makeSettings(now, true, config.recentWindowDays)
+        const { rows, commits } = await readAllProjects(registry.entries, config, settings)
+        const data = {
+          projects: rows,
+          recent: recentWorkOf(commits, registry.entries, config.recentWindowDays, now, config),
+          registryUpdatedAt: registry.updatedAt,
+        }
+        return success({ ...data, ...contract() })
+      }
+
+      // recent <7|14|30>：只重算近期工作（零网络）。
+      if (verb === 'recent') {
+        if (!/^\d+$/.test(rest)) return errorOutcome(USAGE)
+        const windowDays = Number(rest)
+        if (!WINDOWS.includes(windowDays)) return errorOutcome(USAGE)
+        const settings = makeSettings(now, true, windowDays)
+        const commits = await readWindowCommits(registry.entries, settings.sinceIso, settings)
+        return success({
+          recent: recentWorkOf(commits, registry.entries, windowDays, now, config),
+          registryUpdatedAt: registry.updatedAt,
+          ...contract(),
+        })
+      }
+
+      // check [path]：检查一个或全部，返回检查后的 projects。
+      if (verb === 'check') {
+        const settings = makeSettings(now, false, config.recentWindowDays)
+        const { rows } = await readAllProjects(registry.entries, config, settings)
+        let targets = rows
+        if (rest !== '') {
+          const target = resolvePathArg(rest, cwd)
+          const entry = findEntry(registry.entries, target)
+          if (entry === undefined) return errorOutcome(`未在注册表中找到项目：${rest}`)
+          targets = rows.filter((row) => row.id === entry.id)
+        }
+        await applyRemoteChecks(targets, config, settings)
+        return success({ projects: rows, registryUpdatedAt: registry.updatedAt, ...contract() })
+      }
+
+      // sync <path>：唯一写操作，只返回文本。
+      if (verb === 'sync') {
+        if (rest === '') return errorOutcome(USAGE)
+        if (config.sync.enabled === false) return errorOutcome('同步已关闭（sync.enabled=false），当前只读')
+        const target = resolvePathArg(rest, cwd)
+        const entry = findEntry(registry.entries, target)
+        if (entry === undefined) return errorOutcome(`未在注册表中找到项目：${rest}`)
+        const settings = makeSettings(now, false, config.recentWindowDays)
+        return await syncProject(entry, config, settings)
+      }
+
+      // ignore <path>：从注册表移除（不动磁盘），返回移除后的 projects。
+      if (verb === 'ignore') {
+        if (rest === '') return errorOutcome(USAGE)
+        const target = resolvePathArg(rest, cwd)
+        const entry = findEntry(registry.entries, target)
+        if (entry === undefined) return errorOutcome(`未在注册表中找到项目：${rest}`)
+        const written = registry.remove(entry.id)
+        if (!written.ok) return errorOutcome(`移除失败（注册表写入失败）：${written.reason}`)
+        const settings = makeSettings(now, false, config.recentWindowDays)
+        const { rows } = await readAllProjects(registry.entries, config, settings)
+        return success({ projects: rows, ...contract() })
+      }
+
+      return errorOutcome(USAGE)
+    } catch (error) {
+      return errorOutcome(`git-board 执行失败：${messageOf(error)}`)
+    }
+  }
+}
+
+/** 诊断日志：默认关闭；开启后只写 `<tmpdir>/git-board/diag.log`，绝不抛。 */
+function makeLogger(config) {
+  const file = join(tmpdir(), 'git-board', 'diag.log')
+  return function log(message) {
+    if (config.log !== true) return
+    try {
+      mkdirSync(join(tmpdir(), 'git-board'), { recursive: true })
+      appendFileSync(file, `${new Date().toISOString()} ${String(message)}\n`, 'utf8')
+    } catch {
+      // 日志失败不影响任何行为。
+    }
+  }
+}
+
+/** 注册 `/git-board`：可选服务注入，宿主没有 commands 服务时静默跳过（设计要求 9）。 */
+function registerCommand(ctx, handler) {
+  if (typeof ctx?.inject !== 'function') return
+  try {
+    ctx.inject(['commands'], (cctx) => {
+      try {
+        const register = () => cctx.commands.register({
+          name: 'git-board',
+          description: '查看项目同步状态与近期工作，触发远端检查或同步',
+          input: { hint: '[recent <7|14|30>|check [path]|sync <path>|ignore <path>]' },
+          handler,
+        })
+        if (typeof cctx.effect === 'function') return cctx.effect(register)
+        return register()
+      } catch {
+        return undefined
+      }
+    })
+  } catch {
+    // 宿主拒绝可选注入（缺 commands 服务）：命令能力缺席，其余机制照常。
+  }
+}
+
+// ---------------------------------------------------------------------------
+// 插件入口
+
+export function apply(ctx, rawConfig) {
+  let config
+  try {
+    config = resolveConfig(rawConfig)
+  } catch {
+    config = resolveConfig(undefined)
+  }
+
+  // enabled=false：完全不注册监听、不采集 cwd、不注册命令（设计稿 §8）。
+  if (config.enabled === false) return
+
+  const log = makeLogger(config)
+  let registry
+  try {
+    registry = createRegistry(config, log)
+  } catch (error) {
+    log(`registry init failed: ${messageOf(error)}`)
+    registry = createRegistry(config, () => {})
+  }
+
+  // 注册表写入定时器随插件卸载清理（设计要求 2）。
+  try {
+    if (typeof ctx?.effect === 'function') {
+      ctx.effect(() => () => {
+        try {
+          registry.dispose()
+        } catch (error) {
+          log(`registry dispose failed: ${messageOf(error)}`)
+        }
+      })
+    }
+  } catch (error) {
+    log(`effect registration failed: ${messageOf(error)}`)
+  }
+
+  // agent/created：零网络、零 git 调用，只判断 `<cwd>/.git` 是否存在（设计稿 §5.1）。
+  try {
+    if (typeof ctx?.on === 'function') {
+      ctx.on('agent/created', (payload) => {
+        try {
+          const agent = payload !== null && typeof payload === 'object' ? payload.agent : undefined
+          const session = agent !== null && typeof agent === 'object' ? agent.session : undefined
+          const cwd = session !== null && typeof session === 'object' ? session.cwd : undefined
+          if (typeof cwd !== 'string' || cwd.trim() === '') return
+          const projectPath = resolve(cwd)
+          if (!existsSync(join(projectPath, '.git'))) return
+          let realpath = null
+          try {
+            realpath = realpathSync(projectPath)
+          } catch {
+            realpath = null
+          }
+          const entry = normalizeProject({ path: projectPath, realpath, seenAt: Date.now() })
+          if (typeof entry.id !== 'string' || entry.id === '') return
+          registry.upsert(entry)
+        } catch (error) {
+          log(`agent/created failed: ${messageOf(error)}`)
+        }
+      })
+    }
+  } catch (error) {
+    log(`agent/created registration failed: ${messageOf(error)}`)
+  }
+
+  try {
+    registerCommand(ctx, createHandler(config, registry))
+  } catch (error) {
+    log(`command registration failed: ${messageOf(error)}`)
+  }
+}
+
+// 契约说明（plan §1 两条通道）：本轮返回 `{ kind:'success', text: '@@git-board:1@@' + JSON }`。
+// spike S2 记录 `remote.commands.execute` 的 result 是 strict schema（只承认
+// kind/text/sourceEventSeq），因此不额外追加 `data` 字段；客户端的
+// `extractCommandPayload` 在 `data` 缺席时回落到文本通道（client.js:415-424），
+// 前缀后是纯 JSON，客户端 `parsePayloadText` 可直接解析。
