@@ -148,6 +148,7 @@ window.__ModuleLoader__.load({
       remoteStale: '落后',
       remoteError: '失败',
       remoteErrorDetail: '失败（{detail}）',
+      remoteNone: '无远端',
       check: '检查',
       checking: '检查中…',
       sync: '同步',
@@ -161,6 +162,7 @@ window.__ModuleLoader__.load({
       recentFailed: '近期工作加载失败：{detail}',
       detachedHint: '当前处于 detached HEAD，请先切到分支再检查或同步',
       noUpstreamHint: '没有 upstream，无法比较远端或同步',
+      noRemoteHint: '该仓库没有配置远端（git remote 为空），无需检查或同步',
       syncDisabledHint: 'git-board 配置里已关闭同步（sync.enabled = false）',
       confirmTitle: '确认同步 {name}？',
       confirmIntro: '将执行以下命令：',
@@ -177,6 +179,7 @@ window.__ModuleLoader__.load({
       rankValue: '{commits} · {ago}',
       timelineTitle: '时间线',
       timelineRow: '{time} · {project} · {subject}',
+      timelineDayCount: '{count} 个提交',
       timelineExpandAll: '展开全部',
       timelineCollapse: '收起',
       relativeJustNow: '刚刚',
@@ -232,6 +235,8 @@ window.__ModuleLoader__.load({
       recentFailed: 'Recent work failed to load: {detail}',
       detachedHint: 'Detached HEAD: switch to a branch before checking or syncing',
       noUpstreamHint: 'No upstream: cannot compare with the remote or sync',
+      noRemoteHint: 'This repository has no remote configured (git remote is empty)',
+      remoteNone: 'No remote',
       syncDisabledHint: 'Sync is disabled in the git-board config (sync.enabled = false)',
       confirmTitle: 'Sync {name}?',
       confirmIntro: 'These commands will run:',
@@ -248,6 +253,7 @@ window.__ModuleLoader__.load({
       rankValue: '{commits} · {ago}',
       timelineTitle: 'Timeline',
       timelineRow: '{time} · {project} · {subject}',
+      timelineDayCount: '{count} commits',
       timelineExpandAll: 'Show all days',
       timelineCollapse: 'Collapse',
       relativeJustNow: 'just now',
@@ -305,6 +311,7 @@ window.__ModuleLoader__.load({
       '.gb-table th{position:sticky;top:0;z-index:1;padding:6px 8px;text-align:left;font-weight:500;white-space:nowrap;color:var(--dsw-alias-label-tertiary);background:var(--dsw-alias-bg-layer-2);border-bottom:1px solid var(--dsw-alias-border-l2)}',
       '.gb-table td{padding:6px 8px;vertical-align:middle;border-bottom:1px solid var(--dsw-alias-border-l2)}',
       '.gb-table tr:last-child td{border-bottom:0}',
+      '.gb-table tbody tr:hover td{background:var(--dsw-alias-bg-layer-2)}',
       '.gb-name{display:block;font-weight:500;color:var(--dsw-alias-label-primary);overflow:hidden;text-overflow:ellipsis;white-space:nowrap;max-width:320px}',
       '.gb-path{display:block;max-width:320px;color:var(--dsw-alias-label-tertiary);font-size:11px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}',
       '.gb-mono{font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;font-size:11px}',
@@ -337,7 +344,8 @@ window.__ModuleLoader__.load({
       '.gb-chart{display:flex;flex-direction:column;align-items:center;justify-content:center;gap:8px;flex:1;min-height:160px;padding:12px;border:1px dashed var(--dsw-alias-border-l3);border-radius:var(--dsw-radius-md);color:var(--dsw-alias-label-tertiary);font-size:12px;text-align:center}',
       '.gb-recentBody{display:flex;flex-direction:column;gap:14px;min-height:0;padding-bottom:4px}',
       '.gb-block{display:flex;flex-direction:column;gap:6px;min-width:0}',
-      '.gb-blockTitle{font-weight:600;font-size:11px;color:var(--dsw-alias-label-tertiary)}',
+      '.gb-blockTitle{display:flex;align-items:center;gap:6px;font-weight:600;font-size:11px;color:var(--dsw-alias-label-tertiary)}',
+      '.gb-blockTitle::before{content:"";flex:none;width:3px;height:10px;border-radius:2px;background:var(--dsw-alias-brand-primary)}',
       '.gb-chartDaily{display:flex;flex-direction:column;gap:4px;color:var(--dsw-alias-brand-primary)}',
       '.gb-chartDaily svg{display:block;width:100%;height:120px}',
       '.gb-chartAxis{display:flex;justify-content:space-between;gap:8px;color:var(--dsw-alias-label-tertiary);font-size:11px;font-variant-numeric:tabular-nums}',
@@ -347,12 +355,25 @@ window.__ModuleLoader__.load({
       '.gb-rankTrack{height:6px;border-radius:var(--dsw-radius-xs);background:var(--dsw-alias-bg-layer-3);overflow:hidden}',
       '.gb-rankBar{height:100%;border-radius:var(--dsw-radius-xs);background:var(--dsw-alias-brand-primary)}',
       '.gb-rankValue{color:var(--dsw-alias-label-tertiary);font-size:11px;font-variant-numeric:tabular-nums;white-space:nowrap}',
-      '.gb-timeline{display:flex;flex-direction:column;gap:8px;min-width:0}',
+      // 时间线：按天分组 + 左侧时间槽 + 竖向轨道与节点 + 项目胶囊；悬停整行提亮。
+      '.gb-timeline{display:flex;flex-direction:column;gap:10px;min-width:0}',
       '.gb-tlDay{display:flex;flex-direction:column;gap:2px;min-width:0}',
-      '.gb-tlDayHead{padding:2px 0;border-bottom:1px solid var(--dsw-alias-border-l2);color:var(--dsw-alias-label-secondary);font-size:11px;font-weight:600;font-variant-numeric:tabular-nums}',
-      '.gb-tlRow{display:block;padding:1px 0;color:var(--dsw-alias-label-secondary);font-size:12px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}',
-      '.gb-tlToggle{align-self:flex-start;margin-top:2px;padding:2px 0;border:0;background:0 0;color:var(--dsw-alias-brand-primary);font:inherit;font-size:12px;cursor:pointer}',
-      '.gb-tlToggle:hover{color:var(--dsw-alias-label-primary)}',
+      '.gb-tlDayHead{display:flex;align-items:center;gap:8px;padding:2px 0;border-bottom:1px solid var(--dsw-alias-border-l2);color:var(--dsw-alias-label-secondary);font-size:11px;font-weight:600;font-variant-numeric:tabular-nums}',
+      '.gb-tlDayLabel{letter-spacing:.02em}',
+      '.gb-tlDayCount{margin-left:auto;padding:0 6px;border-radius:999px;background:var(--dsw-alias-bg-layer-3);color:var(--dsw-alias-label-tertiary);font-size:10px;font-weight:500;line-height:16px}',
+      '.gb-tlList{position:relative;margin:0;padding:2px 0;list-style:none;display:flex;flex-direction:column;gap:1px;min-width:0}',
+      '.gb-tlList::before{content:"";position:absolute;left:62px;top:9px;bottom:9px;width:1px;background:var(--dsw-alias-border-l2)}',
+      '.gb-tlItem{display:grid;grid-template-columns:42px 12px minmax(0,1fr);align-items:center;gap:8px;padding:3px 6px;border-radius:var(--dsw-radius-sm);min-width:0}',
+      '.gb-tlItem:hover{background:var(--dsw-alias-bg-layer-2)}',
+      '.gb-tlTime{color:var(--dsw-alias-label-tertiary);font-size:11px;font-variant-numeric:tabular-nums;text-align:right}',
+      '.gb-tlDot{justify-self:center;width:7px;height:7px;border-radius:50%;background:var(--dsw-alias-brand-primary);box-shadow:0 0 0 3px var(--dsw-alias-bg-layer-1)}',
+      '.gb-tlItem:hover .gb-tlDot{box-shadow:0 0 0 3px var(--dsw-alias-bg-layer-2)}',
+      '.gb-tlBody{display:flex;align-items:baseline;gap:8px;min-width:0}',
+      '.gb-tlProject{flex:none;max-width:40%;padding:0 6px;border-radius:var(--dsw-radius-xs);background:var(--dsw-alias-bg-layer-3);color:var(--dsw-alias-label-secondary);font-size:11px;line-height:17px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}',
+      '.gb-tlSubject{flex:1;min-width:0;color:var(--dsw-alias-label-secondary);font-size:12px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}',
+      '.gb-tlItem:hover .gb-tlSubject{color:var(--dsw-alias-label-primary)}',
+      '.gb-tlToggle{align-self:flex-start;margin-top:2px;display:inline-flex;align-items:center;gap:4px;padding:3px 8px;border:1px solid var(--dsw-alias-border-l2);border-radius:var(--dsw-radius-sm);background:var(--dsw-alias-bg-layer-2);color:var(--dsw-alias-label-secondary);font:inherit;font-size:11px;cursor:pointer}',
+      '.gb-tlToggle:hover{background:var(--dsw-alias-interactive-bg-hover);color:var(--dsw-alias-label-primary)}',
       '.gb-tlToggle:focus-visible{outline:2px solid var(--dsw-alias-brand-primary);outline-offset:1px}',
     ].join('\n')
 
@@ -1044,15 +1065,22 @@ window.__ModuleLoader__.load({
         key: 'gb-tl-day-' + group.key,
         className: 'gb-tlDay',
       },
-        h('div', { className: 'gb-tlDayHead' }, group.key),
-        group.rows.map((row, index) => {
+        h('div', { className: 'gb-tlDayHead' },
+          h('span', { className: 'gb-tlDayLabel' }, group.key),
+          h('span', { className: 'gb-tlDayCount' }, t('timelineDayCount', { count: group.rows.length }))),
+        h('ol', { className: 'gb-tlList' }, group.rows.map((row, index) => {
           const text = t('timelineRow', { time: row.time, project: row.project, subject: row.subject })
-          return h('div', {
+          return h('li', {
             key: 'gb-tl-row-' + group.key + '-' + index,
-            className: 'gb-tlRow',
+            className: 'gb-tlItem',
             title: text,
-          }, text)
-        })))
+          },
+            h('span', { className: 'gb-tlTime' }, row.time),
+            h('span', { className: 'gb-tlDot', 'aria-hidden': 'true' }),
+            h('span', { className: 'gb-tlBody' },
+              h('span', { className: 'gb-tlProject' }, row.project),
+              h('span', { className: 'gb-tlSubject' }, row.subject)))
+        }))))
       if (groups.length > 3) {
         children.push(h('button', {
           key: 'gb-tl-toggle',
@@ -1697,9 +1725,17 @@ window.__ModuleLoader__.load({
           : ''
         let remoteText = t('remoteUnknown')
         let remoteClass = 'gb-muted'
+        // `remotes` 缺失（旧宿主载荷）按「有远端」处理，避免误禁用检查按钮。
+        const remotes = project !== null && typeof project === 'object' && Array.isArray(project.remotes)
+          ? project.remotes
+          : null
+        const hasRemote = remotes === null ? true : remotes.length > 0
         if (remoteState === 'pending') {
           remoteText = t('remotePending')
           remoteClass = 'gb-warn'
+        } else if (remoteState === 'none' || hasRemote === false) {
+          remoteText = t('remoteNone')
+          remoteClass = 'gb-muted'
         } else if (remoteState === 'fresh') {
           remoteText = t('remoteFresh')
           remoteClass = 'gb-ok'
@@ -1720,6 +1756,7 @@ window.__ModuleLoader__.load({
         return {
           detached,
           upstream,
+          hasRemote,
           branchText,
           dirty,
           aheadBehindText: aheadBehind === undefined
@@ -1741,12 +1778,16 @@ window.__ModuleLoader__.load({
           const text = rowText(project)
           const rowAction = busy[id]
           const disabled = rowAction !== undefined
-          const checkDisabled = disabled || text.detached
-          const syncDisabled = disabled || text.detached || text.upstream === undefined || syncSettings.enabled === false
+          const checkDisabled = disabled || text.detached || text.hasRemote === false
+          const syncDisabled = disabled || text.detached || text.upstream === undefined || text.hasRemote === false || syncSettings.enabled === false
           const syncTitle = syncSettings.enabled === false
             ? t('syncDisabledHint')
-            : text.detached ? t('detachedHint') : text.upstream === undefined ? t('noUpstreamHint') : undefined
-          const checkTitle = text.detached ? t('detachedHint') : undefined
+            : text.hasRemote === false
+              ? t('noRemoteHint')
+              : text.detached ? t('detachedHint') : text.upstream === undefined ? t('noUpstreamHint') : undefined
+          const checkTitle = text.hasRemote === false
+            ? t('noRemoteHint')
+            : text.detached ? t('detachedHint') : undefined
           const rows = [
             h('tr', {
               key: 'gb-row-' + id,

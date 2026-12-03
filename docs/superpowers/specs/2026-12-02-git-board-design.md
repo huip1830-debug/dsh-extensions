@@ -162,7 +162,7 @@ unknown ──检查──> pending ──成功──> fresh | stale
 ## 4. 数据模型
 
 ```ts
-type RemoteState = 'unknown' | 'pending' | 'fresh' | 'stale' | 'error'
+type RemoteState = 'unknown' | 'pending' | 'fresh' | 'stale' | 'none' | 'error'
 
 type ProjectRow = {
   id: string                 // 规范化绝对路径，主键
@@ -171,6 +171,7 @@ type ProjectRow = {
   branch: string | null      // detached 时 null
   detached: boolean
   upstream: string | null    // 例 'origin/main'；无 upstream 时 null
+  remotes: string[]          // git remote 的名字列表；空数组 = 本地仓库（状态 none）
   dirty: number | null       // status --porcelain=v2 的条目数；本地读取失败时 null（不是 0）
   ahead: number | null       // 上次 fetch 时的领先数
   behind: number | null      // 上次 fetch 时的落后数
@@ -247,7 +248,7 @@ type RecentWork = {
 | 远端检查 | `git ls-remote --heads <remote> <branch>` |
 | 同步（唯一写操作） | `git fetch <remote> --prune` 后 `git pull --rebase --autostash <remote> <branch>` |
 
-`<remote>` 从 `upstream` 解析（`origin/main` → `origin`），缺省 `origin`。
+`<remote>` 的选择：先 `git remote` 列出远端名，upstream 声明的远端存在就用它，否则 `origin`，再否则第一个；列表为空表示这是本地仓库，状态直接 `none`（界面「无远端」），不联网、不算失败。`ls-remote` 超时按 `probeTimeoutMs` 上限（默认 8000ms，自建 git 服务实测 2.6s），超时文案带上限值与配置项。
 
 ### 5.4 对客户端暴露的入口
 
@@ -289,23 +290,23 @@ type RecentWork = {
 | 时机 | 成本 |
 |---|---|
 | 平时（面板未打开） | 0：无定时器、无轮询、无网络 |
-| 首次打开弹层 | 本地渲染 33–60ms/项目；近期工作再跑一遍 `git log --since`（本地，ms 级）；若 `autoCheckOnOpen`，最多 `maxProjects` 次 `ls-remote`，4 并发、每个 2s 超时 |
+| 首次打开弹层 | 本地渲染 33–60ms/项目；近期工作再跑一遍 `git log --since`（本地，ms 级）；若 `autoCheckOnOpen`，最多 `maxProjects` 次 `ls-remote`，4 并发、每个 8s 超时上限（正常远端亚秒级返回） |
 | 切换窗口 / 刷新图表 | 只读本地 `git log`，零网络 |
-| 单行检查 / 同步 | 一次往返（2s 量级）+ fetch 的少量对象写 |
+| 单行检查 / 同步 | 一次往返（正常亚秒到数秒）+ fetch 的少量对象写 |
 | 系统提示词 | 0：不注入任何文本 |
 
-12 个项目、4 并发、网络正常时，打开弹层约 6 秒内全部出结果，期间不阻塞任何会话；
-左侧项目状态与右侧图表在首个本地结果到达时即渲染，不等网络。
+网络正常时，打开弹层后远端状态通常在 1–2 秒内全部回来；个别慢或不可达的远端各自计入 8s 上限，
+期间不阻塞任何会话；左侧项目状态与右侧图表在首个本地结果到达时即渲染，不等网络。
 
 ## 8. 配置项
 
 | 键 | 默认 | 说明 |
 |---|---|---|
 | `enabled` | `true` | 总开关；关闭即不注册命令、不采集 cwd |
-| `maxProjects` | `12` | 注册表上限，也是「打开即检查」的上限 |
+| `maxProjects` | `50` | 注册表上限，也是「打开即检查」的上限 |
 | `retentionDays` | `30` | 超过该天数未出现的项目自动剪枝 |
 | `autoCheckOnOpen` | `true` | 首次打开弹层时并发检查；关掉则只显示本地状态 |
-| `probeTimeoutMs` | `2000` | 单次 `ls-remote` 超时 |
+| `probeTimeoutMs` | `8000` | 单次 `ls-remote` 超时（自建 git 服务实测 2.6s） |
 | `probeConcurrency` | `4` | 并发检查数 |
 | `maxCommitsPerProject` | `5` | 时间线取每个项目最近 N 条 |
 | `recentWindowDays` | `14` | 近期工作默认窗口（7 / 14 / 30），窗口在会话内可切 |

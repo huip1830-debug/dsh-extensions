@@ -30,6 +30,7 @@ import {
   buildRecentWork,
   decideRemoteState,
   normalizeProject,
+  pickRemote,
   pruneRegistry,
   sessionCwdOf,
 } from './lib/model.mjs'
@@ -87,7 +88,10 @@ const DEFAULTS = Object.freeze({
   maxProjects: 50,
   retentionDays: 30,
   autoCheckOnOpen: true,
-  probeTimeoutMs: 2000,
+  // `ls-remote` 是唯一一次真实网络往返。默认给 8s：自建 git 服务/CDN 冷启动常超过 2s
+  // （本机实测一个自建仓库 2.6s），2s 会把「慢」误报成「失败」。远端彻底不可达时按
+  // 该值超时，`probeConcurrency` 并发兜底。
+  probeTimeoutMs: 8000,
   probeConcurrency: 4,
   maxCommitsPerProject: 5,
   recentWindowDays: 14,
@@ -323,6 +327,9 @@ function emptyRow(entry) {
     branch: null,
     detached: false,
     upstream: null,
+    // `git remote` 的名字列表；空数组 = 这个仓库没有配置任何远端（本地仓库），
+    // 此时远端检查与同步都没有意义，状态直接是 `none`，不冒充失败。
+    remotes: [],
     dirty: null,
     ahead: null,
     behind: null,
@@ -356,11 +363,12 @@ async function readProject(entry, settings) {
   const maxCommits = settings.maxCommitsPerProject
   try {
     // rev-parse --show-toplevel：worktree / 子目录会话都以仓库根为准。
-    const [topResult, branchResult, statusResult, upstreamResult] = await Promise.all([
+    const [topResult, branchResult, statusResult, upstreamResult, remotesResult] = await Promise.all([
       runGit(['rev-parse', '--show-toplevel'], { cwd, timeout }),
       runGit(['rev-parse', '--abbrev-ref', 'HEAD'], { cwd, timeout }),
       runGit(['status', '--porcelain=v2', '--branch'], { cwd, timeout }),
       runGit(['rev-parse', '--abbrev-ref', '--symbolic-full-name', '@{u}'], { cwd, timeout }),
+      runGit(['remote'], { cwd, timeout }),
     ])
 
     if (topResult.ok && topResult.stdout.trim() !== '') {
@@ -394,6 +402,15 @@ async function readProject(entry, settings) {
     row.upstream = upstreamResult.ok ? parseUpstream(upstreamResult.stdout) : null
     row.ahead = row.upstream === null ? null : (typeof status.ahead === 'number' ? status.ahead : null)
     row.behind = row.upstream === null ? null : (typeof status.behind === 'number' ? status.behind : null)
+    // `git remote` 读取失败的仓库按「无远端」处理：不猜一个不存在的 origin 去联网。
+    row.remotes = remotesResult.ok
+      ? remotesResult.stdout.split(/\r?\n/).map((line) => line.trim()).filter((line) => line !== '')
+      : []
+    if (row.remotes.length === 0) {
+      // 本地仓库（从未配置远端）：这是正常状态，不是失败；检查/同步都无从谈起。
+      row.remoteState = 'none'
+      delete row.remoteDetail
+    }
 
     const logResult = await runGit(
       ['log', '-n', String(maxCommits), '--date=iso-strict', '--pretty=format:%H%x09%an%x09%ad%x09%s'],
@@ -502,6 +519,13 @@ async function probeRemote(row, config, settings) {
     // 本地读取已失败：没有可信的 branch / upstream 基准，保留原诊断，不覆盖成
     // 「请先切到分支」这种误导性结论。
     if (row.remoteState === 'error') return
+    // 没有配置任何远端（本地仓库）：状态就是 `none`，不打网络、不算失败。
+    if (row.remoteState === 'none' || (Array.isArray(row.remotes) && row.remotes.length === 0)) {
+      row.remoteState = 'none'
+      row.checkedAt = null
+      delete row.remoteDetail
+      return
+    }
     // detached 只可能由 `rev-parse --abbrev-ref HEAD` 成功且返回 HEAD 得到。
     if (row.detached === true) {
       row.remoteState = 'error'
@@ -517,7 +541,13 @@ async function probeRemote(row, config, settings) {
       settings.log(`probe skipped (${row.id}): no branch`)
       return
     }
-    const remote = remoteOf(row.upstream)
+    const remote = pickRemote(row.remotes, remoteOf(row.upstream))
+    if (remote === '') {
+      row.remoteState = 'none'
+      row.checkedAt = null
+      delete row.remoteDetail
+      return
+    }
     // 有 upstream 时用它声明的远端分支；否则退回同名本地分支。
     const branch = upstreamBranchOf(row.upstream) !== '' ? upstreamBranchOf(row.upstream) : row.branch
 
@@ -527,7 +557,10 @@ async function probeRemote(row, config, settings) {
     )
     if (!remoteResult.ok) {
       row.remoteState = 'error'
-      row.remoteDetail = remoteResult.message
+      // 超时是「慢」，不是「坏」：把上限写进提示，用户知道该调哪个配置项。
+      row.remoteDetail = remoteResult.reason === 'timeout'
+        ? `超时（${config.probeTimeoutMs}ms）：网络慢或仓库过大，可调大配置里的 probeTimeoutMs`
+        : remoteResult.message
       row.checkedAt = Date.now()
       settings.log(`ls-remote failed (${row.id}): ${remoteResult.reason} ${remoteResult.message}`)
       return
@@ -658,6 +691,13 @@ async function syncProject(entry, config, settings) {
     )
     const upstream = upstreamResult.ok ? parseUpstream(upstreamResult.stdout) : null
     if (upstream === null) {
+      const remotesResult = await runGit(['remote'], { cwd, timeout: localTimeout })
+      const remotes = remotesResult.ok
+        ? remotesResult.stdout.split(/\r?\n/).map((line) => line.trim()).filter((line) => line !== '')
+        : []
+      if (remotes.length === 0) {
+        return errorOutcome('当前仓库没有配置远端（git remote 为空），无法同步')
+      }
       return errorOutcome('当前分支没有 upstream，无法同步（先 git push -u <remote> <branch>）')
     }
     const remote = remoteOf(upstream)

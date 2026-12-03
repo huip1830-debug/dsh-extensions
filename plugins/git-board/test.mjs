@@ -12,6 +12,7 @@ import { parseStatusV2, parseLsRemote, parseLog, parseUpstream } from './lib/par
 import {
   decideRemoteState,
   normalizeProject,
+  pickRemote,
   pruneRegistry,
   dayKey,
   bucketByDay,
@@ -658,8 +659,31 @@ check('opening the panel rescans workspaces added after startup', async () => {
   })
 })
 
-// 11. 客户端入口与弹层尺寸 ------------------------------------------------
+// 11. 远端选择与本地化同步 ------------------------------------------------
 
+check('pickRemote prefers the upstream remote, then origin, then the first remote', () => {
+  assert.equal(pickRemote(['upstream', 'origin'], 'upstream'), 'upstream')
+  assert.equal(pickRemote(['upstream', 'origin'], 'missing'), 'origin')
+  assert.equal(pickRemote(['a', 'b'], 'missing'), 'a')
+  assert.equal(pickRemote(['a'], ''), 'a')
+  // 空列表是「没有远端」：绝不硬编码 origin 去联网（本地仓库的失败来源）。
+  assert.equal(pickRemote([], 'origin'), '')
+  assert.equal(pickRemote(undefined, 'origin'), '')
+  assert.equal(pickRemote('origin', 'origin'), '')
+})
+
+check('locale/*.json mirrors the inline dictionaries key by key', () => {
+  for (const lang of ['zh', 'en']) {
+    const file = JSON.parse(readFileSync(new URL(`./locale/${lang}.json`, import.meta.url), 'utf8'))
+    const inline = clientExports.dictionaries[lang]
+    assert.deepEqual(Object.keys(file.ui).sort(), Object.keys(inline).sort(), `${lang}: key sets differ`)
+    for (const [key, value] of Object.entries(inline)) {
+      assert.equal(file.ui[key], value, `${lang}.${key}`)
+    }
+  }
+})
+
+// 12. 客户端入口与弹层尺寸 ------------------------------------------------
 check('client registers the board icon in the session header and the blank-session hero row', () => {
   const registered = []
   const fakeCtx = {

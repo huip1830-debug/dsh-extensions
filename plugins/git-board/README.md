@@ -93,8 +93,8 @@ dsh plugin --profile desktop add "https://github.com/huip1830-debug/dsh-extensio
 | 分支 | 分支名；detached HEAD 显示 `detached` |
 | 未提交 | `git status --porcelain=v2` 的 dirty 条目数；读取失败显示 `—`，原因同时写进「远端」列 |
 | 落后 / 领先 | `↓N ↑M`，基于上次 fetch；无 upstream 显示 `—` |
-| 远端 | `未知 / 检查中 / 已同步 / 落后 / 失败（原因）`；本地读取失败也算失败并带原因 |
-| 操作 | 检查 / 同步 / 忽略；detached 禁用检查与同步，无 upstream 禁用同步 |
+| 远端 | `未知 / 检查中 / 已同步 / 落后 / 无远端 / 失败（原因）`；`git remote` 为空的本地仓库显示 `无远端`（不是失败），本地读取失败也算失败并带原因 |
+| 操作 | 检查 / 同步 / 忽略；detached 禁用检查与同步，无远端或本地读取失败禁用检查，无 upstream 禁用同步 |
 
 **右栏 —— 近期工作**：
 
@@ -103,11 +103,11 @@ dsh plugin --profile desktop add "https://github.com/huip1830-debug/dsh-extensio
 | 头部 | 窗口 `7 / 14 / 30 天` 切换 + 汇总（提交数合计、活跃项目数） |
 | 每日柱状图 | 按本地时区一天一根柱，高度 = 当天提交数；悬停显示日期与次数；窗口内无提交时显示「窗口内没有提交」 |
 | 项目排行 | 前 5 个项目横条，长度 = 窗口内提交数，右侧标最后活动时间 |
-| 时间线 | 按本地日期分组：`HH:mm · 项目 · 标题`；默认只展开最近 3 天，可「展开全部」 |
+| 时间线 | 按本地日期分组，每天：日期 + 条数徽标，下面是竖向轨道节点行：`HH:mm` 时间槽、项目胶囊、提交标题；默认只展开最近 3 天，可「展开全部」 |
 
 窗口切换只调 `/git-board recent <天>`，读本地 `git log`，零网络；窗口选择按会话记住，同一会话关闭再开保留上次选择，首次打开用 `recentWindowDays`。
 
-**打开即检查**：每次打开弹层，客户端先执行 `/git-board snapshot` 渲染本地状态（毫秒级、零网络），随后按 `autoCheckOnOpen`（默认 `true`）自动执行一次 `/git-board check`——但**每个会话只自动检查一次**：客户端按会话记一次性标记，关闭再开、重试、重渲染都不会再次触发；若首次打开时注册表还是空的，这次不检查也不算用掉额度，等有项目后的下一次打开才触发。检查最多覆盖 `maxProjects` 个项目，`probeConcurrency` 默认 4 并发、`probeTimeoutMs` 默认 2s 超时，期间各行显示「检查中」。`autoCheckOnOpen: false` 时只显示本地状态；自动检查失败只多一行提示，本地表格照常可用。要再查远端请点该行「检查」或执行 `/git-board check`。
+**打开即检查**：每次打开弹层，客户端先执行 `/git-board snapshot` 渲染本地状态（毫秒级、零网络），随后按 `autoCheckOnOpen`（默认 `true`）自动执行一次 `/git-board check`——但**每个会话只自动检查一次**：客户端按会话记一次性标记，关闭再开、重试、重渲染都不会再次触发；若首次打开时注册表还是空的，这次不检查也不算用掉额度，等有项目后的下一次打开才触发。检查最多覆盖 `maxProjects` 个项目，`probeConcurrency` 默认 4 并发、`probeTimeoutMs` 默认 8s 超时，期间各行显示「检查中」；`git remote` 为空的本地仓库直接显示「无远端」、不参与检查。`autoCheckOnOpen: false` 时只显示本地状态；自动检查失败只多一行提示，本地表格照常可用。要再查远端请点该行「检查」或执行 `/git-board check`。
 
 ## 配置
 
@@ -117,7 +117,7 @@ dsh plugin --profile desktop add "https://github.com/huip1830-debug/dsh-extensio
 | `maxProjects` | `50` | 注册表上限，也是读取与检查的项目上限；默认要装得下「所有工作区」（取值夹在 0–1000，`0` 等于清空注册表） |
 | `retentionDays` | `30` | 超过该天数未出现的项目自动剪枝（取值夹在 0–36500） |
 | `autoCheckOnOpen` | `true` | 每个会话首次打开弹层时自动对最多 `maxProjects` 个项目并发检查远端；`false` 时只显示本地状态 |
-| `probeTimeoutMs` | `2000` | 单次 `ls-remote` 超时（夹在 100–600000）；本地只读命令取它与 5000ms 的较大值，同步命令至少 30s |
+| `probeTimeoutMs` | `8000` | 单次 `ls-remote` 超时（夹在 100–600000）；自建 git 服务冷启动常超过 2s，默认给 8s；本地只读命令取它与 5000ms 的较大值，同步命令至少 30s |
 | `probeConcurrency` | `4` | 并发检查数与本地读取并发数（夹在 1–64） |
 | `maxCommitsPerProject` | `5` | 每项目保留的最近提交数（夹在 1–200）；时间线上限 = 该值 × 项目数 |
 | `recentWindowDays` | `14` | 近期工作的默认窗口，只接受 7 / 14 / 30 |
@@ -136,7 +136,7 @@ dsh plugin --profile desktop add "https://github.com/huip1830-debug/dsh-extensio
     maxProjects: 50
     retentionDays: 30
     autoCheckOnOpen: false
-    probeTimeoutMs: 2000
+    probeTimeoutMs: 8000
     probeConcurrency: 4
     maxCommitsPerProject: 5
     recentWindowDays: 14
@@ -166,7 +166,7 @@ dsh plugin --profile desktop add "https://github.com/huip1830-debug/dsh-extensio
 | 机制 | 位置 |
 |---|---|
 | 项目注册表 | `plugin.mjs#createRegistry`，写 `<系统临时目录>/git-board/registry.json`，1 秒防抖的原子写 |
-| 远端检查 | `plugin.mjs#probeRemote`，`ls-remote` 与本地 `refs/remotes/<remote>/<branch>` 比对 |
+| 远端检查 | `plugin.mjs#probeRemote`，`pickRemote` 选远端（upstream → origin → 第一个），`ls-remote` 与本地 `refs/remotes/<remote>/<branch>` 比对；`git remote` 为空则状态 `none`、不联网 |
 | 本地读取失败 | `plugin.mjs#localFailureDetail`，toplevel / HEAD / status 任一失败即标记 `error`，`dirty` 保持 `null`，不冒充 `0` |
 | 同步 | `plugin.mjs#syncProject`，同步前用 `detectRebase` 探测已有 rebase：有就拒绝；只 abort 本次同步新造出的 rebase |
 | 环境净化 | `plugin.mjs#gitEnv`，禁交互提示、稳定 locale，并剔除 `GIT_DIR` / `GIT_WORK_TREE` 等指错仓库的变量（保留 `GIT_SSH*`） |
@@ -189,6 +189,8 @@ dsh plugin --profile desktop add "https://github.com/huip1830-debug/dsh-extensio
 - **弹层是自绘的**：宿主没有公开的 Modal 基元，`dsh-client-ui-primitives` 未随安装分发。Esc 在 `capture` 阶段 `stopPropagation` 后关闭，否则会命中宿主的「Esc Esc 停止当前回合」；遮罩点击、焦点陷阱、body 滚动锁都是自写。
 - **私有仓库认证失败会显示 `失败（原因）`**：`GIT_TERMINAL_PROMPT=0` 加超时，不会挂起进程。需要凭据请先在该仓库手动 `git fetch` 配好凭据助手。
 - **大仓库 `status` 可能超过 5s**：本地只读命令超时取 `max(probeTimeoutMs, 5000)`ms；超时那一行标记本地读取失败并带原因，其它项目照常，不阻塞弹层。
+- **自建 git 服务可能 2s 以上才回 `ls-remote`**：本机实测一个自建服务耗时 2.6s，2s 上限会把「慢」误报成「失败」，所以默认 `probeTimeoutMs` 是 8000ms。远端仍超时时「远端」列写 `超时（8000ms）：网络慢或仓库过大，可调大配置里的 probeTimeoutMs`，按失败展示、可点「检查」重试。
+- **本地仓库（没有配置远端）显示「无远端」**：`git remote` 为空时不猜 `origin`、不联网、不算失败，检查与同步按钮禁用；以前这里会报 `fatal: 'origin' does not appear to be a git repository`。
 - **同步遇冲突只回滚本次同步的 rebase**：冲突时只在「同步前没有、同步后出现」rebase 的情况下执行 `git rebase --abort`；`--autostash` 的改动弹回冲突时不强推，改动留在 `git stash` 里，需手动 `git stash pop`。
 - **同步前已有 rebase 时插件直接拒绝**：`git rev-parse --git-path rebase-merge` / `rebase-apply` 探测到进行中（或探测结果不可信）就返回错误、不 fetch、不动你正在进行的 rebase；先自己 `git rebase --continue` 或 `--abort` 再同步。
 - **未提交列读不到时显示 `—`**：`status` 读取失败时 `dirty` 为 `null`，显示 `—` 而不是 `0`，失败原因同时写进「远端」列；这时该行的检查会被跳过（保留本地读取失败的诊断，不猜分支）。同步不走这行本地读取结果，而是按同步前的只读探测自行判定：分支、upstream、rebase 前置都通过才继续，否则直接拒绝。
@@ -223,6 +225,7 @@ dsh plugin --profile desktop add "https://github.com/huip1830-debug/dsh-extensio
 
 | 版本 | 要点 |
 |---|---|
+| `0.5.0` | 远端判定修正：先 `git remote` 发现远端（upstream → origin → 第一个），没有远端的本地仓库显示「无远端」并禁用检查/同步，不再误报 `'origin' does not appear to be a git repository`；`probeTimeoutMs` 默认 2000 → 8000（自建 git 服务实测 2.6s，2s 会误报超时），超时提示带上限值与配置项。时间线改为按天分组 + 时间槽 + 轨道节点 + 项目胶囊，区块标题加色条、表格行加悬停底色。 |
 | `0.4.0` | 弹层自适应放大（`min(1680px, 96vw)` × `min(1080px, 90vh)`，原来最大 1100×720）；空白新会话新增入口：同一图标注册到 `conversation.hero.options`，因为宿主在空白会话隐藏整条标题栏 `conversation.session.header.utilities` 不渲染。两处均会话作用域、互斥挂载。 |
 | `0.3.0` | 采集口径改为「所有工作区」：插件启动时扫一遍 DSH 工作区列表（`workspaceRegistry.list()`），每条 `/git-board` 命令再扫一遍并补采会话 cwd；每项只做 `<目录>/.git` 存在性判断，不遍历目录树。`maxProjects` 默认 12 → 50（默认装得下全部工作区）。工作区服务缺席时退化为会话采集。 |
 | `0.2.0` | 修复采集：会话 cwd 改读 `session.header.cwd`（宿主 0.2.x 的 `Session` 顶层没有 `cwd`，0.1.0 因此从未采到任何项目），旧宿主回退 `session.cwd`；`workingDirectory` 服务可用时以会话当前目录为准。打开面板即补采当前会话所在仓库。新增离线回归覆盖 `agent/created` 与 `snapshot` 两条采集路径。 |

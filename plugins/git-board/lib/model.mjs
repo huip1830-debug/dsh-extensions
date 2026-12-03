@@ -90,6 +90,22 @@ export function sessionCwdOf(agent) {
 }
 
 /**
+ * 选一个检查用的远端：upstream 声明的远端优先（存在才取），否则 `origin`，
+ * 再否则列表里的第一个。空列表返回空串——调用方据此判定「无远端」，
+ * 绝不硬编码一个不存在的 `origin` 去联网。
+ * @param {unknown} remotes - `git remote` 的名字列表
+ * @param {string} [preferred] - upstream 的远端名
+ * @returns {string}
+ */
+export function pickRemote(remotes, preferred = '') {
+  const list = Array.isArray(remotes) ? remotes : []
+  if (list.length === 0) return ''
+  if (typeof preferred === 'string' && preferred !== '' && list.includes(preferred)) return preferred
+  if (list.includes('origin')) return 'origin'
+  return typeof list[0] === 'string' ? list[0] : ''
+}
+
+/**
  * 注册表剪枝：按 id 去重保留 lastSeenAt 最新，丢弃超期条目，按 lastSeenAt 降序截断。
  * 纯函数：不修改入参。
  * @param {Array<object>} entries

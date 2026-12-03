@@ -14,7 +14,7 @@
         maxProjects: 50
         retentionDays: 30
         autoCheckOnOpen: true
-        probeTimeoutMs: 2000
+        probeTimeoutMs: 8000
         probeConcurrency: 4
         maxCommitsPerProject: 5
         recentWindowDays: 14
