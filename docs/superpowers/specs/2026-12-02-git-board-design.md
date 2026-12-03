@@ -46,7 +46,7 @@
 | 多会话同工作区并行 | 用户已有派工纪律，本插件不重复设计 |
 | 次要需求 | 近期工作统计（最近在忙哪些项目、提交量），与同步状态同屏展示，含图表 |
 | 面板能力 | 只读总览 + 手动检查 + 一键同步 + 打开即检查（三者全要） |
-| 面板位置 | 模态弹层：标题栏图标 / `/git-board` 打开，覆盖对话区、关闭即消失 |
+| 面板位置 | 模态弹层：标题栏图标（空白会话换成 New Session 行图标）/ `/git-board` 打开，覆盖对话区、关闭即消失 |
 | 项目清单来源 | 自动采集会话 cwd（插件自维护注册表），支持手动忽略 |
 
 ## 2. 范围
@@ -56,7 +56,7 @@
 - 模态弹层：左侧项目状态表（同步），右侧近期工作（图表 + 时间线）；宽屏两栏、窄屏堆叠；
 - 近期工作：窗口 7/14/30 天，按项目统计提交数、最后活动时间、活跃天数，配每日提交柱状图、
   项目排行横条与按天时间线；
-- 项目注册表：从 `agent/created` 采集会话 cwd，只收 git 仓库，持久化，可忽略；
+- 项目注册表：从 `agent/created` 与每条 `/git-board` 命令采集会话 cwd，只收 git 仓库，持久化，可忽略；
 - 本地读取（无网络）：分支、dirty、ahead/behind、最近提交、窗口内提交统计；
 - 远端检查（用户触发）：`ls-remote` 比对 SHA，判定本地认知是否过期；
 - 一键同步（用户确认后）：`fetch` + `pull --rebase --autostash`，冲突即中止并报告。
@@ -76,14 +76,15 @@
 插件在客户端自绘一个**模态弹层**：打开时盖在对话区之上，关闭后不留任何 DOM、不占宽度、
 不新增常驻浮层；聊天区不被替换，Esc / 点遮罩 / 右上角关闭即回到原对话。
 
-入口两个，互为补充：
+入口三个，效果相同：
 
 | 入口 | 说明 |
 |---|---|
 | 会话标题栏的图标按钮 | 一次点击打开；注册到 `conversation.session.header.utilities`（`corner` 已被右栏展开按钮独占，仅作备份） |
+| 空白新会话的图标按钮 | 宿主在空白会话用 `hideChrome` 隐藏整条标题栏，`utilities` 不渲染；同一组件再注册到 `conversation.hero.options`（`list` + `scope: 'session'`，只在 hero 阶段渲染），两个座位互斥、不会同时出现 |
 | `/git-board` 斜杠命令 | 无图标依赖；客户端监听 `command/executed` 后打开弹层，命令本身只返回文本回执 |
 
-弹层尺寸建议：宽度 `min(1100px, 92vw)`，高度 `min(720px, 84vh)`，内容区自行滚动；主题走
+弹层尺寸：宽度 `min(1680px, 96vw)`，高度 `min(1080px, 90vh)`，随窗口自适应，内容区自行滚动；主题走
 `--dsw-alias-*` token，不写字面色值。
 
 **为什么是这个形态**（三选二的不可能三角：不替换聊天区 / 空间够大 / 零常驻）：
@@ -210,8 +211,16 @@ type RecentWork = {
 
 ### 5.1 项目注册表
 
-- 来源：`ctx.on('agent/created', ...)` 读 `agent.session.cwd`（零网络、零 git 调用）；
-- 过滤：`<cwd>/.git` 存在（文件或目录均算，兼容 worktree/submodule），否则不入表；
+- 来源（三个显式时机，都是 `<目录>/.git` 存在性判断，不遍历目录树、不跑 git）：
+  1. 插件启动：`ctx.inject(['workspaceRegistry'])` 就绪后扫一遍 `workspaceRegistry.list()`，
+     每个 `Workspace.path` 进 `collectDirectory`；
+  2. 每条 `/git-board` 命令：先重扫工作区列表，再补采调用方会话目录；
+  3. `agent/created`：只采新会话目录。
+- 会话 cwd 取自 `session.header.cwd`：宿主 0.2.x 的 `Session` 顶层没有 `cwd`，
+  原始目录在 `dsh-session` 的 `SessionHeader.cwd`；旧宿主回退 `session.cwd`。
+  宿主注册了 `workingDirectory` 服务时，以 `workingDirectory.get(session)` 的当前
+  目录为准（会话内切换过目录也能跟上）。
+- 过滤：`<dir>/.git` 存在（文件或目录均算，兼容 worktree/submodule），否则不入表；
 - 归一化：`realpath` 后作为 `id`，去重；保留 `lastSeenAt`；
 - 上限与剪枝：保最多 `maxProjects`（默认 12）条，按 `lastSeenAt` 倒序；超过
   `retentionDays`（默认 30）未出现的条目丢弃；

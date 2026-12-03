@@ -3,7 +3,7 @@
 
 import { test } from 'node:test'
 import assert from 'node:assert'
-import { mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { createRequire } from 'node:module'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -17,8 +17,10 @@ import {
   bucketByDay,
   projectActivity,
   buildRecentWork,
+  sessionCwdOf,
 } from './lib/model.mjs'
 import { readRegistry, writeRegistry } from './lib/store.mjs'
+import { apply } from './plugin.mjs'
 
 // --- client.js pure helpers ------------------------------------------------
 //
@@ -475,6 +477,217 @@ check('normalizeSnapshot passes autoCheck and sync through', () => {
   assert.equal(bare.autoCheck, undefined)
   assert.equal(bare.sync, undefined)
   assert.equal(pure.normalizeSnapshot(null), undefined)
+})
+
+// 10. Host 采集：会话 cwd → 注册表 -----------------------------------------
+//
+// 宿主 0.2.x 的 Session 把原始目录放在 `session.header.cwd`（顶层没有 `cwd`）。
+// 0.1.0 只读 `agent.session.cwd`，于是永远采不到项目；这一节就是那条回归。
+
+function fakeCtx(workspaces = []) {
+  const listeners = new Map()
+  const cleanups = []
+  const commands = []
+  const workspaceList = () => workspaces
+  const ctx = {
+    on(name, listener) {
+      listeners.set(name, listener)
+      return () => listeners.delete(name)
+    },
+    effect(fn) {
+      const dispose = fn()
+      if (typeof dispose === 'function') cleanups.push(dispose)
+      return () => {}
+    },
+    inject(names, callback) {
+      if (Array.isArray(names) && names.includes('commands')) {
+        callback({
+          commands: {
+            register(definition) {
+              commands.push(definition)
+              return () => {}
+            },
+          },
+          effect(fn) {
+            return fn === undefined ? undefined : fn()
+          },
+        })
+      }
+      if (Array.isArray(names) && names.includes('workspaceRegistry')) {
+        callback({ workspaceRegistry: { list: workspaceList } })
+      }
+      // `workingDirectory` 缺席：正好覆盖「只读会话头」的降级路径。
+      return () => {}
+    },
+  }
+  return {
+    ctx,
+    commands,
+    emit(name, payload) {
+      const listener = listeners.get(name)
+      if (typeof listener === 'function') listener(payload)
+    },
+    dispose() {
+      for (const cleanup of cleanups.splice(0)) cleanup()
+    },
+  }
+}
+
+/** 把 tmpdir 指到一次性目录，让注册表落进测试沙箱；结束时恢复环境变量。 */
+async function inSandbox(fn) {
+  const root = mkdtempSync(join(tmpdir(), 'git-board-case-'))
+  const saved = { TEMP: process.env.TEMP, TMP: process.env.TMP, TMPDIR: process.env.TMPDIR }
+  for (const key of Object.keys(saved)) process.env[key] = root
+  try {
+    return await fn(root)
+  } finally {
+    for (const [key, value] of Object.entries(saved)) {
+      if (value === undefined) delete process.env[key]
+      else process.env[key] = value
+    }
+    rmSync(root, { recursive: true, force: true })
+  }
+}
+
+function makeRepo(root, name) {
+  const dir = join(root, name)
+  mkdirSync(join(dir, '.git'), { recursive: true })
+  return dir
+}
+
+check('sessionCwdOf reads session.header.cwd before the legacy session.cwd', () => {
+  assert.equal(sessionCwdOf({ session: { header: { cwd: '/repo' }, cwd: '/legacy' } }), '/repo')
+  assert.equal(sessionCwdOf({ session: { cwd: '/legacy' } }), '/legacy')
+  assert.equal(sessionCwdOf({ session: { header: {} } }), '')
+  assert.equal(sessionCwdOf({ session: null }), '')
+  assert.equal(sessionCwdOf({}), '')
+  assert.equal(sessionCwdOf(undefined), '')
+})
+
+check('agent/created collects the repo recorded at session.header.cwd', async () => {
+  await inSandbox(async (root) => {
+    const repo = makeRepo(root, 'repo')
+    const app = fakeCtx()
+    apply(app.ctx, { log: false })
+    app.emit('agent/created', { agent: { session: { header: { cwd: repo } } }, source: 'startup' })
+    app.dispose()
+    const registry = readRegistry(join(root, 'git-board', 'registry.json'))
+    assert.equal(registry.length, 1)
+    assert.equal(registry[0].path, repo)
+  })
+})
+
+check('agent/created accepts the legacy session.cwd and skips non-repos', async () => {
+  await inSandbox(async (root) => {
+    const legacy = makeRepo(root, 'legacy-repo')
+    const plain = join(root, 'plain')
+    mkdirSync(plain, { recursive: true })
+    const app = fakeCtx()
+    apply(app.ctx, { log: false })
+    app.emit('agent/created', { agent: { session: { cwd: legacy } }, source: 'startup' })
+    app.emit('agent/created', { agent: { session: { header: { cwd: plain } } }, source: 'startup' })
+    app.emit('agent/created', { agent: { session: {} }, source: 'startup' })
+    app.emit('agent/created', {})
+    app.dispose()
+    const registry = readRegistry(join(root, 'git-board', 'registry.json'))
+    assert.deepEqual(registry.map((entry) => entry.path), [legacy])
+  })
+})
+
+check('the snapshot command collects the calling session repo without agent/created', async () => {
+  await inSandbox(async (root) => {
+    const repo = makeRepo(root, 'opened-later')
+    const app = fakeCtx()
+    apply(app.ctx, { log: false })
+    const definition = app.commands[0]
+    assert.equal(definition.name, 'git-board')
+    const outcome = await definition.handler({
+      rawInput: ' snapshot',
+      agent: { session: { header: { cwd: repo } } },
+    })
+    assert.equal(outcome.kind, 'success')
+    assert.ok(outcome.text.startsWith('@@git-board:1@@'))
+    const payload = JSON.parse(outcome.text.slice('@@git-board:1@@'.length))
+    assert.equal(payload.projects.length, 1)
+    assert.equal(payload.projects[0].path, repo)
+    app.dispose()
+    const registry = readRegistry(join(root, 'git-board', 'registry.json'))
+    assert.equal(registry.length, 1)
+    assert.equal(registry[0].path, repo)
+    assert.equal(existsSync(join(repo, '.git')), true)
+  })
+})
+
+check('the startup scan collects every git workspace from workspaceRegistry', async () => {
+  await inSandbox(async (root) => {
+    const repoA = makeRepo(root, 'ws-a')
+    const repoB = makeRepo(root, 'ws-b')
+    const plain = join(root, 'ws-plain')
+    mkdirSync(plain, { recursive: true })
+    const app = fakeCtx([
+      { path: repoA },
+      { path: repoB },
+      { path: plain },
+      { path: join(root, 'missing') },
+      null,
+      {},
+    ])
+    apply(app.ctx, { log: false })
+    app.dispose()
+    const registry = readRegistry(join(root, 'git-board', 'registry.json'))
+    assert.deepEqual(registry.map((entry) => entry.path).sort(), [repoA, repoB].sort())
+  })
+})
+
+check('opening the panel rescans workspaces added after startup', async () => {
+  await inSandbox(async (root) => {
+    const repoA = makeRepo(root, 'ws-a')
+    const repoB = makeRepo(root, 'ws-b')
+    const workspaces = [{ path: repoA }]
+    const app = fakeCtx(workspaces)
+    apply(app.ctx, { log: false })
+    workspaces.push({ path: repoB })
+    const definition = app.commands[0]
+    const outcome = await definition.handler({ rawInput: ' snapshot', agent: { session: {} } })
+    assert.equal(outcome.kind, 'success')
+    const payload = JSON.parse(outcome.text.slice('@@git-board:1@@'.length))
+    assert.deepEqual(payload.projects.map((row) => row.path).sort(), [repoA, repoB].sort())
+    app.dispose()
+    const registry = readRegistry(join(root, 'git-board', 'registry.json'))
+    assert.deepEqual(registry.map((entry) => entry.path).sort(), [repoA, repoB].sort())
+  })
+})
+
+// 11. 客户端入口与弹层尺寸 ------------------------------------------------
+
+check('client registers the board icon in the session header and the blank-session hero row', () => {
+  const registered = []
+  const fakeCtx = {
+    slots: {
+      inject(name, factory) {
+        return factory()
+      },
+      register(definition) {
+        registered.push(definition.name)
+        return () => {}
+      },
+    },
+    locale: { register() { return () => {} } },
+    effect(callback) { return callback() },
+    on() { return () => {} },
+  }
+  clientExports.apply(fakeCtx)
+  // A blank Session hides the header chrome (host `hideChrome`), so the header
+  // seat disappears there; the hero row is the only seat rendered in that state.
+  assert.deepEqual(registered, ['conversation.session.header.utilities', 'conversation.hero.options'])
+})
+
+check('the board panel sizes itself against the viewport instead of a fixed box', () => {
+  const lines = clientExports.pure.DIALOG_CSS.split('\n')
+  const panel = lines.find((line) => line.startsWith('.gb-panel{'))
+  assert.ok(panel !== undefined, 'DIALOG_CSS must carry a .gb-panel rule')
+  assert.match(panel, /width:min\(1680px,96vw\)/)
+  assert.match(panel, /height:min\(1080px,90vh\)/)
 })
 
 // 汇总 ---------------------------------------------------------------------

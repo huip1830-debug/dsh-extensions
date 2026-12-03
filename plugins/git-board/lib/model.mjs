@@ -72,6 +72,24 @@ export function normalizeProject({ path = '', realpath = null, seenAt = 0 } = {}
 }
 
 /**
+ * 会话工作目录：宿主 0.2.x 的 `Session` 不暴露顶层 `cwd`，原始项目目录在
+ * `session.header.cwd`（dsh-session `SessionHeader.cwd`）；旧宿主可能只有顶层
+ * `session.cwd`，两种形状都读。读不到时返回空串，调用方按「无 cwd」跳过。
+ * 纯函数：不读磁盘、不碰命令。
+ * @param {{session?: {header?: {cwd?: string}, cwd?: string}}} agent
+ * @returns {string}
+ */
+export function sessionCwdOf(agent) {
+  const session = agent !== null && typeof agent === 'object' ? agent.session : undefined
+  if (session === null || typeof session !== 'object') return ''
+  const header = session.header
+  const fromHeader = header !== null && typeof header === 'object' ? header.cwd : undefined
+  if (typeof fromHeader === 'string' && fromHeader.trim() !== '') return fromHeader
+  const legacy = session.cwd
+  return typeof legacy === 'string' && legacy.trim() !== '' ? legacy : ''
+}
+
+/**
  * 注册表剪枝：按 id 去重保留 lastSeenAt 最新，丢弃超期条目，按 lastSeenAt 降序截断。
  * 纯函数：不修改入参。
  * @param {Array<object>} entries

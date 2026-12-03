@@ -11,7 +11,7 @@
       name: git-board
       config:
         enabled: true
-        maxProjects: 12
+        maxProjects: 50
         retentionDays: 30
         autoCheckOnOpen: true
         probeTimeoutMs: 2000

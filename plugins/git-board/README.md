@@ -1,22 +1,22 @@
 # git-board
 
-会话标题栏图标或 `/git-board` 打开一个模态弹层：列出从会话 cwd 采集到的 git 项目，一眼看清谁落后远端、有多少未提交改动、最近在忙什么。弹层先本地渲染（毫秒级），再按 `autoCheckOnOpen` 在每个会话首次打开时自动检查一轮远端；同步只在你点击并确认后发生。
+会话标题栏图标或 `/git-board` 打开一个模态弹层：列出 DSH 里所有 git 工作区，一眼看清谁落后远端、有多少未提交改动、最近在忙什么。项目清单来自**工作区列表**（插件启动时扫一遍，之后每次打开面板再扫一遍），加上新会话的 cwd——只做 `<目录>/.git` 存在性判断，不遍历目录树、不跑 git。弹层先本地渲染（毫秒级），再按 `autoCheckOnOpen` 在每个会话首次打开时自动检查一轮远端；同步只在你点击并确认后发生。
 
-插件**不做自动探测、不拦工具调用、不加常驻浮层、不注入系统提示词**。关掉弹层后不留任何 DOM、不占宽度，聊天区不被替换。
+插件**不做后台轮询、不拦工具调用、不加常驻浮层、不注入系统提示词**。关掉弹层后不留任何 DOM、不占宽度，聊天区不被替换。
 
 ## 适用场景
 
 | 场景 | 帮在哪 |
 |---|---|
 | 跨设备切换后忘了拉最新 | 开工前扫一眼左栏，先看清谁落后，再决定同步 |
-| 一个工作区常开多个会话 | 最近碰过的仓库自动进清单，不用记路径，也不用挨个 `git status` |
+| 工作区很多、记不住谁有改动 | 所有 git 工作区一次列全，不用挨个 `git status` |
 | 想看近期在忙哪些项目 | 7 / 14 / 30 天提交量、项目排行与时间线同屏，数据全部来自本地 `git log` |
 
 **不值得开**：单仓库单人、几乎不切设备、只要看 `git status` 的场景——终端更快，插件只多一层点击。
 
 明确**不做**的事：
 
-- 不自动探测、不定时轮询；新会话只读 `session.cwd` 判断 `<cwd>/.git` 是否存在，不跑 git、不联网——联网只发生在每个会话首次打开弹层后的自动检查，以及点击检查 / 同步时；
+- 不后台轮询、不遍历目录树、不读会话历史文件：只在两个显式时机刷新清单——插件启动时和每次 `/git-board` 命令；每次刷新只对「工作区列表里的每个目录」和「调用方会话目录」各做一次 `<目录>/.git` 是否存在判断，不跑 git、不联网。联网只发生在每个会话首次打开弹层后的自动检查，以及点击检查 / 同步时；
 - 不拦工具调用、不注入系统提示词、不做写入守卫；
 - 不自动 commit、不自动 push、不自动解决冲突；
 - 不加常驻浮层，不动聊天区布局。
@@ -40,20 +40,33 @@ dsh plugin --profile desktop add "https://github.com/huip1830-debug/dsh-extensio
 1. 装：上面的 GUI 或 CLI 任选其一。
 2. 启用：插件页确认 `git-board` 处于启用状态。
 3. 重启：完全退出 DSH 再启动（profile 层插件不支持热加载）；浏览器端产物还要刷新页面。
-4. 新会话：新开一个会话，插件从它的 cwd 开始采集仓库；旧会话不追溯。
+4. 新会话：插件启动时已经扫过一遍工作区列表，所以不必等新会话——打开面板就能看到所有 git 工作区；新会话的 cwd 也会被补采。
 
 升级 = 同一条地址重新安装，或 `dsh plugin --profile desktop update git-board`；卸载 = 插件页移除，或 `dsh plugin --profile desktop remove git-board`；回滚见「回滚」一节。
 
 ## 用法
 
-两个入口：
+入口三个，效果相同：
 
-| 入口 | 行为 |
-|---|---|
-| 会话标题栏图标 | 只打开弹层；弹层挂载后由客户端执行 `/git-board snapshot` 取完整快照并渲染，再按 `autoCheckOnOpen` 自动检查一轮远端 |
-| `/git-board` 斜杠命令 | 宿主执行命令后只回一行文本回执，客户端监听 `command/executed` 后再打开同一个弹层；客户端是观察者，不取消命令 |
+| 入口 | 出现时机 | 行为 |
+|---|---|---|
+| 会话标题栏图标（右上角，`...` 菜单左侧） | 会话已经有内容 | 只打开弹层；弹层挂载后由客户端执行 `/git-board snapshot` 取完整快照并渲染，再按 `autoCheckOnOpen` 自动检查一轮远端 |
+| 空白新会话的图标（New Session 行，工作区/预设控件右侧） | 刚建的会话还没有第一条消息 | 同上；宿主在空白会话会隐藏整条标题栏，标题栏图标此时不渲染，这一处是它的替补 |
+| `/git-board` 斜杠命令 | 任意会话 | 宿主执行命令后只回一行文本回执，客户端监听 `command/executed` 后再打开同一个弹层；客户端是观察者，不取消命令 |
+
+两个图标是同一个组件、同一个会话作用域，宿主按会话状态二选一渲染，不会同时出现。
 
 无参 `/git-board` 不做完整快照：它只回一行「N 个项目，M 个落后」的回执（为此会读一遍本地状态，零网络）。数据通道是内部子命令 `/git-board snapshot`，由弹层自己调用，一般不用手敲。弹层每次打开都会重新执行一次 `snapshot`，所以用命令触发的检查 / 同步结果不会回填到弹层；要看就地更新的远端状态，请在弹层里点按钮。
+
+**采集时机**：三个显式时机，都只做 `<目录>/.git` 存在性判断（零网络、零 git 调用、不遍历目录树）：
+
+| 时机 | 采什么 |
+|---|---|
+| 插件启动（`workspaceRegistry` 就绪后） | DSH 工作区列表里的每个目录（`workspaceRegistry.list()`，内存投影，不触盘） |
+| 每条 `/git-board` 命令（含弹层内部调用的 `snapshot`） | 先重扫一遍工作区列表，再补采调用方会话目录 |
+| `agent/created` | 新会话的 cwd |
+
+所以新装插件后不必等新会话：重启 DSH 后打开一次面板，所有 git 工作区就在清单里。会话 cwd 取自 `session.header.cwd`（宿主 0.2.x 的 Session 顶层没有 `cwd` 字段），旧宿主回退 `session.cwd`；会话内用 `working_directory` 切过目录时以当前目录为准。
 
 子命令：
 
@@ -70,7 +83,7 @@ dsh plugin --profile desktop add "https://github.com/huip1830-debug/dsh-extensio
 
 ## 界面
 
-打开后是一个自绘模态弹层：宽屏左 60% 右 40%，窄屏（< 900px）上下堆叠；Esc、点遮罩、右上角关闭按钮都能关。
+打开后是一个自绘模态弹层：宽度 `min(1680px, 96vw)`、高度 `min(1080px, 90vh)`，随窗口自适应；宽屏左 60% 右 40%，窄屏（< 900px）上下堆叠。Esc、点遮罩、右上角关闭按钮都能关。
 
 **左栏 —— 项目状态**：
 
@@ -100,8 +113,8 @@ dsh plugin --profile desktop add "https://github.com/huip1830-debug/dsh-extensio
 
 | 键 | 默认 | 含义 |
 |---|---|---|
-| `enabled` | `true` | Host 总开关；`false` 时不注册命令、不采集 cwd、不建注册表。浏览器半区不读这个配置：图标先照常渲染，首次命令失败（宿主没注册命令）后自动隐藏 |
-| `maxProjects` | `12` | 注册表上限，也是读取与检查的项目上限；`0` 等于清空注册表（取值夹在 0–1000） |
+| `enabled` | `true` | Host 总开关；`false` 时不注册命令、不扫工作区、不采集 cwd、不建注册表。浏览器半区不读这个配置：图标先照常渲染，首次命令失败（宿主没注册命令）后自动隐藏 |
+| `maxProjects` | `50` | 注册表上限，也是读取与检查的项目上限；默认要装得下「所有工作区」（取值夹在 0–1000，`0` 等于清空注册表） |
 | `retentionDays` | `30` | 超过该天数未出现的项目自动剪枝（取值夹在 0–36500） |
 | `autoCheckOnOpen` | `true` | 每个会话首次打开弹层时自动对最多 `maxProjects` 个项目并发检查远端；`false` 时只显示本地状态 |
 | `probeTimeoutMs` | `2000` | 单次 `ls-remote` 超时（夹在 100–600000）；本地只读命令取它与 5000ms 的较大值，同步命令至少 30s |
@@ -120,7 +133,7 @@ dsh plugin --profile desktop add "https://github.com/huip1830-debug/dsh-extensio
 - id: git-board
   config:
     enabled: true
-    maxProjects: 12
+    maxProjects: 50
     retentionDays: 30
     autoCheckOnOpen: false
     probeTimeoutMs: 2000
@@ -138,7 +151,8 @@ dsh plugin --profile desktop add "https://github.com/huip1830-debug/dsh-extensio
 | 时机 | 成本 |
 |---|---|
 | 平时（弹层未打开） | 0：无轮询、无网络、不注入系统提示词；只有采集后注册表写入有 1 秒防抖定时器，写完即止，随插件卸载清理 |
-| 打开弹层（本地渲染） | 每个已采集项目跑 `status` / `log` 等只读本地 git，实测 33–60ms/项目，并发 `probeConcurrency`；零网络 |
+| 插件启动 | 读一次 DSH 工作区列表（内存投影，不触盘）并对每个工作区目录做一次 `existsSync`：本机 25 个工作区实测 0.9ms |
+| 打开弹层（本地渲染） | 先重扫一次工作区列表（同上，工作区数 × 一次 `existsSync`），再对每个已采集项目跑 `status` / `log` 等只读本地 git，实测 33–60ms/项目，并发 `probeConcurrency`；零网络 |
 | 首次打开（自动检查，`autoCheckOnOpen` 开启时） | 自动执行一次 `/git-board check`：先重读一遍本地状态，再对最多 `maxProjects` 个项目并发 `ls-remote`；网络量同「点检查」；每个会话只发生一次 |
 | 同一会话关闭再开 | 只重跑本地渲染，必要时补一次 `recent` 重算；不重复自动检查（首次打开时注册表为空的情况除外），通常零网络 |
 | 点「检查」 | 每项目一次 `ls-remote`（一次 HTTP 往返，不下载对象），`probeConcurrency` 并发、`probeTimeoutMs` 超时 |
@@ -159,14 +173,19 @@ dsh plugin --profile desktop add "https://github.com/huip1830-debug/dsh-extensio
 | 配置默认值 | `plugin.mjs#DEFAULTS` |
 | 本地解析 | `lib/parse.mjs#parseStatusV2` |
 | 近期工作 | `lib/model.mjs#buildRecentWork` |
+| 采集（单目录） | `plugin.mjs#collectDirectory`，判断 `<目录>/.git` 是否存在并把条目归一化入表；工作区扫描与会话补采都走这里 |
+| 工作区扫描 | `plugin.mjs#scanWorkspaces`，读 `workspaceRegistry.list()`（内存投影）并对每个 `workspace.path` 做一次 `collectDirectory`；插件启动与每条命令各跑一次 |
+| 会话补采 | `plugin.mjs#collectProject`，`agent/created` 与每条命令共用：读会话 cwd 后交给 `collectDirectory` |
+| 会话 cwd | `lib/model.mjs#sessionCwdOf`，先 `session.header.cwd`（宿主 0.2.x），回退旧宿主的 `session.cwd`；宿主有 `workingDirectory` 服务时以会话当前目录为准 |
 | 弹层 | `client.js#BoardDialog`，`createPortal` 自绘 + 焦点陷阱 + body 滚动锁 |
 | 数据通道 | `client.js#SNAPSHOT_LINE` 调 `/git-board snapshot`；`plugin.mjs#success` 只在 `text` 里返回 `@@git-board:1@@` + JSON，无参回执走 `plugin.mjs#successText` |
 
-采集发生在 `agent/created`：只读 `agent.session.cwd` 与 `<cwd>/.git` 是否存在，不跑 git、不发请求。注册表只写系统临时目录，绝不写用户项目。
+采集发生在三个显式时机：插件启动（工作区列表 `workspaceRegistry.list()`）、每一条 `/git-board` 命令（打开面板 / 检查 / 同步）、`agent/created`（新会话）。三处都只做 `<目录>/.git` 存在性判断，不跑 git、不发请求、不遍历目录树。注册表只写系统临时目录，绝不写用户项目。
 
 ## 已知坑
 
 - **弹层整体挂在标题栏座位 `conversation.session.header.utilities` 里**：宿主改座位名、inject 形状或渲染位置后，图标与弹层可能一起失效（命令仍执行并返回回执）。升级 DSH 后新会话冒烟一次。
+- **空白会话没有标题栏**：宿主在会话还没有第一条消息时用 `hideChrome` 隐藏整条标题栏，`conversation.session.header.utilities` 根本不渲染；所以同一组件还注册到 `conversation.hero.options`（空白会话的 New Session 行），两个座位互斥。宿主改这两个座位名时任一处失效，另一处仍在。
 - **弹层是自绘的**：宿主没有公开的 Modal 基元，`dsh-client-ui-primitives` 未随安装分发。Esc 在 `capture` 阶段 `stopPropagation` 后关闭，否则会命中宿主的「Esc Esc 停止当前回合」；遮罩点击、焦点陷阱、body 滚动锁都是自写。
 - **私有仓库认证失败会显示 `失败（原因）`**：`GIT_TERMINAL_PROMPT=0` 加超时，不会挂起进程。需要凭据请先在该仓库手动 `git fetch` 配好凭据助手。
 - **大仓库 `status` 可能超过 5s**：本地只读命令超时取 `max(probeTimeoutMs, 5000)`ms；超时那一行标记本地读取失败并带原因，其它项目照常，不阻塞弹层。
@@ -177,7 +196,10 @@ dsh plugin --profile desktop add "https://github.com/huip1830-debug/dsh-extensio
 - **`enabled: false` 只关 Host 半区**：命令、采集、注册表都不再工作；图标仍在，直到首次命令失败（宿主没注册命令）后自动隐藏，本页内不再出现。
 - **只读业务代码**：唯一写操作是用户确认后的 `fetch` + `pull --rebase`，不 push、不 commit、不自动解冲突。
 - **无参 `/git-board` 只回一行回执**：形如「git-board：N 个项目，M 个落后（面板由客户端打开）」，不返回 JSON；要完整数据用 `/git-board snapshot`，弹层内部就是这么取的。
-- **采集不追溯**：只在新会话创建时读 cwd；当前仓库要新开一次会话才会进清单。
+- **清单来源是工作区列表 + 会话 cwd，不读会话历史文件**：DSH 工作区列表里的目录（左侧项目栏那些）会被扫到；退出工作区但还留在会话历史里的老目录不会自动回来，除非你在它里面再开一次会话。
+- **工作区 / 会话目录本身必须是仓库根**：`<目录>/.git` 不存在就不入表（不向上找父目录）。仓库在子目录里时，直接把仓库根作为工作区打开。
+- **忽略不是黑名单**：`/git-board ignore` 只是从注册表移除，下次启动扫描、或在该仓库里打开面板，它会被重新采入。
+- **`workspaceRegistry` 服务缺席时退化为会话采集**：宿主没有这个服务（例如 headless / SDK app）时启动扫描不生效，清单只靠 `/git-board` 与 `agent/created` 的会话 cwd 累积。
 
 ## 验证
 
@@ -192,13 +214,16 @@ dsh plugin --profile desktop add "https://github.com/huip1830-debug/dsh-extensio
 ## 回滚
 
 - 停用插件：插件页关闭，或 profile 里给该行加 `disabled: true`；重启后命令与图标一起消失。
-- 只关 Host 半区：`enabled: false`；重启后命令、采集、注册表都停，图标会在首次命令失败后自动隐藏。
+- 只关 Host 半区：`enabled: false`；重启后命令、工作区扫描、采集、注册表都停，图标会在首次命令失败后自动隐藏。
 - 只关同步：`sync: { enabled: false }`，profile 覆盖时抄全字段；面板退回只读，`/git-board sync` 返回「同步已关闭」。
 - 清掉采集数据：删除系统临时目录下的 `git-board/`（Windows 为 `%TEMP%\git-board`），注册表与诊断日志一并清空，用户项目无残留。
-- 退到旧版本：用旧提交的 Git 地址重新安装（本仓库不发 npm 包）。
+- 退到旧版本：用旧提交的 Git 地址重新安装（本仓库不发 npm 包）。注意 `0.1.0` 的采集读错字段，退回去等于回到「面板永远是 0 个项目」的状态。
 
 ## 版本历史
 
 | 版本 | 要点 |
 |---|---|
+| `0.4.0` | 弹层自适应放大（`min(1680px, 96vw)` × `min(1080px, 90vh)`，原来最大 1100×720）；空白新会话新增入口：同一图标注册到 `conversation.hero.options`，因为宿主在空白会话隐藏整条标题栏 `conversation.session.header.utilities` 不渲染。两处均会话作用域、互斥挂载。 |
+| `0.3.0` | 采集口径改为「所有工作区」：插件启动时扫一遍 DSH 工作区列表（`workspaceRegistry.list()`），每条 `/git-board` 命令再扫一遍并补采会话 cwd；每项只做 `<目录>/.git` 存在性判断，不遍历目录树。`maxProjects` 默认 12 → 50（默认装得下全部工作区）。工作区服务缺席时退化为会话采集。 |
+| `0.2.0` | 修复采集：会话 cwd 改读 `session.header.cwd`（宿主 0.2.x 的 `Session` 顶层没有 `cwd`，0.1.0 因此从未采到任何项目），旧宿主回退 `session.cwd`；`workingDirectory` 服务可用时以会话当前目录为准。打开面板即补采当前会话所在仓库。新增离线回归覆盖 `agent/created` 与 `snapshot` 两条采集路径。 |
 | `0.1.0` | 首版：标题栏图标 + `/git-board` 命令 + 自绘模态弹层；项目注册表、本地状态、`ls-remote` 检查、确认后同步、近期工作图表与时间线、中英双语。弹层用 `/git-board snapshot` 取数，每个会话首次打开自动检查一轮远端，窗口选择按会话记住。 |

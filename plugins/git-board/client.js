@@ -1,7 +1,7 @@
-// git-board — browser half (batch B3): a session-header icon plus a self-drawn
-// modal board. Nothing resident: the modal is a portal that unmounts on close,
-// and the plugin registers exactly two things (the header seat entry and the
-// modal it renders).
+// git-board — browser half (batch B3): a header icon plus a self-drawn modal
+// board. Nothing resident: the modal is a portal that unmounts on close, and the
+// plugin registers exactly two conditional seats (session-header utilities and
+// the blank-session hero row), never mounted together, plus the modal they open.
 //
 // Hand-written lazy-CJS registration script: the Host serves this file as-is
 // (no build, no transpile), so it stays plain JS with `createElement` only. The
@@ -21,7 +21,10 @@
 //     rendered right of the Session title next to the "more" menu; a session
 //     scope entry's `inject` receives the SessionId, exactly like the input
 //     dock this repository already uses (plugins/dispatch-protocol/client.js:550
-//     and :555).
+//     and :555). A blank Session hides the whole header chrome, so that seat is
+//     absent until the first message; `conversation.hero.options` (also
+//     `list`/`scope: 'session'`) is rendered only in that blank state, which is
+//     where the second registration puts the same icon.
 //   - Write/read: `remote.commands.execute(sessionId, line, [])` resolves
 //     `{ ok: true, value: { result: { kind, text? } } }` or
 //     `{ ok: false, error: { code, message } }` — the same admission path the
@@ -267,7 +270,8 @@ window.__ModuleLoader__.load({
 
     const DIALOG_CSS = [
       '.gb-root{position:fixed;inset:0;z-index:1300;display:flex;align-items:center;justify-content:center;padding:calc(var(--dsh-frame-overlay-top,12px) + 8px) 16px 16px;background:var(--dsw-alias-bg-mask-1);font:inherit;font-size:13px;line-height:1.5;color:var(--dsw-alias-label-primary)}',
-      '.gb-panel{display:flex;flex-direction:column;width:min(1100px,92vw);height:min(720px,84vh);max-width:100%;max-height:100%;background:var(--dsw-alias-bg-layer-1);border:1px solid var(--dsw-alias-border-l2);border-radius:var(--dsw-radius-lg);box-shadow:var(--dsw-elevation-panel);overflow:hidden;outline:none}',
+      // 自适应尺寸：宽屏铺开到 1680px / 96vw，窄屏退到 92vh；两栏断点仍按视口宽度（≥900px）。
+      '.gb-panel{display:flex;flex-direction:column;width:min(1680px,96vw);height:min(1080px,90vh);max-width:100%;max-height:100%;background:var(--dsw-alias-bg-layer-1);border:1px solid var(--dsw-alias-border-l2);border-radius:var(--dsw-radius-lg);box-shadow:var(--dsw-elevation-panel);overflow:hidden;outline:none}',
       '.gb-head{display:flex;align-items:center;gap:8px;flex:none;padding:10px 14px;border-bottom:1px solid var(--dsw-alias-border-l2);background:var(--dsw-alias-bg-layer-2)}',
       '.gb-title{font-weight:600;font-size:13px;color:var(--dsw-alias-label-primary)}',
       '.gb-headNote{color:var(--dsw-alias-label-tertiary);font-size:12px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}',
@@ -301,8 +305,8 @@ window.__ModuleLoader__.load({
       '.gb-table th{position:sticky;top:0;z-index:1;padding:6px 8px;text-align:left;font-weight:500;white-space:nowrap;color:var(--dsw-alias-label-tertiary);background:var(--dsw-alias-bg-layer-2);border-bottom:1px solid var(--dsw-alias-border-l2)}',
       '.gb-table td{padding:6px 8px;vertical-align:middle;border-bottom:1px solid var(--dsw-alias-border-l2)}',
       '.gb-table tr:last-child td{border-bottom:0}',
-      '.gb-name{display:block;font-weight:500;color:var(--dsw-alias-label-primary);overflow:hidden;text-overflow:ellipsis;white-space:nowrap;max-width:220px}',
-      '.gb-path{display:block;max-width:220px;color:var(--dsw-alias-label-tertiary);font-size:11px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}',
+      '.gb-name{display:block;font-weight:500;color:var(--dsw-alias-label-primary);overflow:hidden;text-overflow:ellipsis;white-space:nowrap;max-width:320px}',
+      '.gb-path{display:block;max-width:320px;color:var(--dsw-alias-label-tertiary);font-size:11px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}',
       '.gb-mono{font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;font-size:11px}',
       '.gb-num{font-variant-numeric:tabular-nums}',
       '.gb-muted{color:var(--dsw-alias-label-tertiary)}',
@@ -1992,11 +1996,16 @@ window.__ModuleLoader__.load({
         store.open(info.sessionId)
       }), 'git-board: open on command')
 
-      // The only registration: one header utility button (the modal lives
-      // inside it and unmounts on close, so nothing is resident).
-      ctx.effect(() => slots.inject('conversation.session.header.utilities', () => slots.register({
-        name: 'conversation.session.header.utilities',
-        id: 'git-board.header',
+      // Two conditional entry points; the host never mounts both at once:
+      //   - `conversation.session.header.utilities` — a Session with content
+      //     (top-right of the title row, next to the more menu);
+      //   - `conversation.hero.options` — a brand-new blank Session, where the
+      //     host hides the whole header chrome (`hideChrome`), so the utilities
+      //     seat is not rendered at all. The hero row exists exactly then.
+      // Both seats are session-scoped, so the icon always knows its SessionId.
+      const seatDefinition = (name, id) => ({
+        name,
+        id,
         locale: NS,
         inject: (arg) => {
           // One trace per page: whether the seat's `inject` gets the SessionId
@@ -2012,7 +2021,27 @@ window.__ModuleLoader__.load({
             open: () => store.open(sessionIdOf(arg)),
           }
         },
-      }, HeaderButton)), 'git-board: session header button')
+      })
+
+      ctx.effect(() => slots.inject('conversation.session.header.utilities', () => slots.register(
+        seatDefinition('conversation.session.header.utilities', 'git-board.header'),
+        HeaderButton,
+      )), 'git-board: session header button')
+
+      // Fail-open: a host without the hero seat only loses the blank-session icon.
+      ctx.effect(() => {
+        try {
+          return slots.inject('conversation.hero.options', () => slots.register(
+            seatDefinition('conversation.hero.options', 'git-board.hero'),
+            HeaderButton,
+          ))
+        } catch (error) {
+          if (typeof console !== 'undefined' && typeof console.warn === 'function') {
+            console.warn('git-board: no blank-session hero seat; the header icon still works', error)
+          }
+          return undefined
+        }
+      }, 'git-board: blank-session hero button')
     }
 
     exports.NS = NS
@@ -2027,6 +2056,7 @@ window.__ModuleLoader__.load({
       SNAPSHOT_LINE,
       WINDOWS,
       DEFAULT_WINDOW,
+      DIALOG_CSS,
       firstText,
       nameWithoutSlash,
       sessionIdOf,

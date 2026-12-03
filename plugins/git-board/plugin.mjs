@@ -4,9 +4,12 @@
 // 半区）、§6（失败面）、§8（配置项）；批间契约：docs/superpowers/plans/2026-12-02-git-board-plan.md §1。
 //
 // 边界（新产品原则的落点，逐条可对照）：
-//   - 零自动探测：没有定时器轮询、没有网络；`agent/created` 只读 `session.cwd` 与
-//     `<cwd>/.git` 是否存在，不跑 git、不发请求。唯一常驻的定时器是注册表 1 秒写防抖，
-//     随插件卸载清理。
+//   - 零轮询：没有定时器轮询、没有网络。采集分三处，都是显式时机、都是
+//     `<dir>/.git` 存在性判断（不跑 git、不发请求、不遍历目录树）：
+//       a. 插件启动时扫一遍 DSH 工作区列表（`workspaceRegistry.list()`，内存投影）；
+//       b. 每条 `/git-board` 命令再扫一遍工作区列表，并补采调用方会话目录；
+//       c. `agent/created` 只采新会话的目录。
+//     唯一常驻的定时器是注册表 1 秒写防抖，随插件卸载清理。
 //   - 只读业务代码：唯一写操作是用户显式 `/git-board sync <path>` 的
 //     `fetch <remote> --prune` + `pull --rebase [--autostash]`；不 push、不 commit、
 //     不用 `-X ours|theirs` 自动解冲突。
@@ -28,6 +31,7 @@ import {
   decideRemoteState,
   normalizeProject,
   pruneRegistry,
+  sessionCwdOf,
 } from './lib/model.mjs'
 import { readRegistry, writeRegistry } from './lib/store.mjs'
 
@@ -78,7 +82,9 @@ const REGISTRY_WRITE_DELAY_MS = 1000
 /** 配置默认值（设计稿 §8），逐字对应，缺字段回退这里。 */
 const DEFAULTS = Object.freeze({
   enabled: true,
-  maxProjects: 12,
+  // 默认要装得下「所有工作区」：启动扫一遍 DSH 工作区列表，命中 git 仓库即入表。
+  // 读/检查成本与条目数线性相关，50 是保守上限（大多数机器只有个位数工作区）。
+  maxProjects: 50,
   retentionDays: 30,
   autoCheckOnOpen: true,
   probeTimeoutMs: 2000,
@@ -828,11 +834,106 @@ function splitCommand(text) {
   return { verb: trimmed.slice(0, at).toLowerCase(), rest: trimmed.slice(at + 1).trim() }
 }
 
+// ---------------------------------------------------------------------------
+// 会话 cwd / 工作区 → 注册表条目
+
+/**
+ * 宿主 `workingDirectory` 服务（可选）：`get(session)` 返回会话「当前」目录，
+ * 能跟上会话内 `working_directory` 的切换；服务缺席时保持 null，只读会话头。
+ */
+let currentDirectoryOf = null
+
+/**
+ * 宿主 `workspaceRegistry` 服务（可选）：`list()` 是内存里的工作区投影
+ * （`Workspace.path` 已是 canonical 路径），不触盘、不阻塞。
+ */
+let workspaceListOf = null
+
+/**
+ * 会话工作目录：原始目录来自 `session.header.cwd`（旧宿主回退 `session.cwd`），
+ * 再用 `workingDirectory` 投影修正为当前目录。零网络、零 git 调用。
+ * @param {object} agent
+ * @returns {string} 绝对路径；读不到时为空串
+ */
+function sessionCwdOfAgent(agent) {
+  const recorded = sessionCwdOf(agent)
+  if (recorded === '' || currentDirectoryOf === null) return recorded
+  try {
+    const current = currentDirectoryOf(agent.session)
+    return typeof current === 'string' && current !== '' ? current : recorded
+  } catch {
+    return recorded
+  }
+}
+
+/**
+ * 把一个目录加入注册表（仅当该目录本身是 git 仓库）。
+ * 只判断 `<dir>/.git` 是否存在（文件或目录均算，兼容 worktree / submodule），
+ * 不跑 git、不联网、不向上找父目录。
+ * @param {object} registry
+ * @param {unknown} directory 候选目录（工作区 path 或会话 cwd）
+ * @param {(message: string) => void} log
+ * @returns {object|undefined} 入表的条目；不是仓库或路径非法时 undefined
+ */
+function collectDirectory(registry, directory, log) {
+  if (typeof directory !== 'string' || directory.trim() === '') return undefined
+  let projectPath
+  try {
+    projectPath = resolve(directory)
+  } catch {
+    return undefined
+  }
+  if (!existsSync(join(projectPath, '.git'))) return undefined
+  let realpath = null
+  try {
+    realpath = realpathSync(projectPath)
+  } catch {
+    realpath = null
+  }
+  const entry = normalizeProject({ path: projectPath, realpath, seenAt: Date.now() })
+  if (typeof entry.id !== 'string' || entry.id === '') return undefined
+  registry.upsert(entry)
+  log(`collected project ${entry.id}`)
+  return entry
+}
+
+/**
+ * 补采一个会话的工作目录（`agent/created` 与每条 `/git-board` 命令都走这里）。
+ * @returns {object|undefined} 入表的条目；不是仓库或读不到 cwd 时 undefined
+ */
+function collectProject(registry, agent, log) {
+  return collectDirectory(registry, sessionCwdOfAgent(agent), log)
+}
+
+/**
+ * 扫一遍 DSH 的工作区列表：每个工作区目录做一次 `<dir>/.git` 存在性判断，
+ * 命中即入表。这是「所有工作区」的来源——服务缺席（headless 等）时返回 0，
+ * 完全 fail-open。只在插件启动与每次 `/git-board` 命令时执行，不是轮询。
+ * @returns {number} 本次命中的仓库数
+ */
+function scanWorkspaces(registry, log) {
+  if (workspaceListOf === null) return 0
+  let workspaces
+  try {
+    workspaces = workspaceListOf()
+  } catch (error) {
+    log(`workspace scan failed: ${messageOf(error)}`)
+    return 0
+  }
+  if (!Array.isArray(workspaces)) return 0
+  let found = 0
+  for (const workspace of workspaces) {
+    const directory = workspace !== null && typeof workspace === 'object' ? workspace.path : undefined
+    if (collectDirectory(registry, directory, log) !== undefined) found += 1
+  }
+  log(`workspace scan: ${found}/${workspaces.length} repos`)
+  return found
+}
+
 /** 会话 cwd（可选）：相对路径参数以它为基准。 */
 function sessionCwd(agent) {
-  const session = agent !== null && typeof agent === 'object' ? agent.session : undefined
-  const cwd = session !== null && typeof session === 'object' ? session.cwd : undefined
-  return typeof cwd === 'string' && cwd !== '' ? cwd : process.cwd()
+  const cwd = sessionCwdOfAgent(agent)
+  return cwd === '' ? process.cwd() : cwd
 }
 
 /** 绝对化路径参数；失败时原样返回（后续按未命中处理）。 */
@@ -856,7 +957,7 @@ function findEntry(entries, targetPath) {
  * 构造 `/git-board` handler。全程 try/catch：任何异常都变成 `{ kind:'error' }`，
  * 命令失败不影响宿主回合（设计要求 8）。
  */
-function createHandler(config, registry) {
+function createHandler(config, registry, log) {
   // 客户端契约投影：纯配置读取，零 IO、零 git 调用（空参必须纯本地快速返回）。
   // 首次打开弹层时据此决定是否自动检查远端、同步确认框是否展示 --autostash。
   const contract = () => ({
@@ -885,6 +986,16 @@ function createHandler(config, registry) {
       const { verb, rest } = splitCommand(payload.rawInput)
       const cwd = sessionCwd(payload.agent)
       const now = Date.now()
+
+      // 每次命令先刷新注册表：扫一遍工作区列表 + 补采调用方会话目录。
+      // 面板打开即识别当前仓库与所有 git 工作区，不必等新会话；纯 existsSync，
+      // 零网络、零 git 调用。
+      try {
+        scanWorkspaces(registry, log)
+        collectProject(registry, payload.agent, log)
+      } catch (error) {
+        log(`collect failed: ${messageOf(error)}`)
+      }
 
       // 无参：只回一行回执文本（严格 schema 下不带 JSON）；完整载荷走 `snapshot`。
       if (verb === '') {
@@ -1041,26 +1152,43 @@ export function apply(ctx, rawConfig) {
     log(`effect registration failed: ${messageOf(error)}`)
   }
 
+  // 可选：工作目录服务能读到会话内切换后的当前目录（缺席时只读会话头，功能不受影响）。
+  try {
+    if (typeof ctx?.inject === 'function') {
+      ctx.inject(['workingDirectory'], (cctx) => {
+        currentDirectoryOf = (session) => cctx.workingDirectory.get(session)
+      })
+    }
+  } catch (error) {
+    currentDirectoryOf = null
+    log(`workingDirectory injection failed: ${messageOf(error)}`)
+  }
+
+  // 可选：启动时扫一遍 DSH 工作区列表（内存投影 + 每个目录一次 existsSync），
+  // 让「所有 git 工作区」在打开面板之前就已经在注册表里。服务缺席时什么都不做。
+  try {
+    if (typeof ctx?.inject === 'function') {
+      ctx.inject(['workspaceRegistry'], (cctx) => {
+        workspaceListOf = () => cctx.workspaceRegistry.list()
+        try {
+          scanWorkspaces(registry, log)
+        } catch (error) {
+          log(`startup workspace scan failed: ${messageOf(error)}`)
+        }
+      })
+    }
+  } catch (error) {
+    workspaceListOf = null
+    log(`workspaceRegistry injection failed: ${messageOf(error)}`)
+  }
+
   // agent/created：零网络、零 git 调用，只判断 `<cwd>/.git` 是否存在（设计稿 §5.1）。
   try {
     if (typeof ctx?.on === 'function') {
       ctx.on('agent/created', (payload) => {
         try {
           const agent = payload !== null && typeof payload === 'object' ? payload.agent : undefined
-          const session = agent !== null && typeof agent === 'object' ? agent.session : undefined
-          const cwd = session !== null && typeof session === 'object' ? session.cwd : undefined
-          if (typeof cwd !== 'string' || cwd.trim() === '') return
-          const projectPath = resolve(cwd)
-          if (!existsSync(join(projectPath, '.git'))) return
-          let realpath = null
-          try {
-            realpath = realpathSync(projectPath)
-          } catch {
-            realpath = null
-          }
-          const entry = normalizeProject({ path: projectPath, realpath, seenAt: Date.now() })
-          if (typeof entry.id !== 'string' || entry.id === '') return
-          registry.upsert(entry)
+          collectProject(registry, agent, log)
         } catch (error) {
           log(`agent/created failed: ${messageOf(error)}`)
         }
@@ -1071,7 +1199,7 @@ export function apply(ctx, rawConfig) {
   }
 
   try {
-    registerCommand(ctx, createHandler(config, registry))
+    registerCommand(ctx, createHandler(config, registry, log))
   } catch (error) {
     log(`command registration failed: ${messageOf(error)}`)
   }
