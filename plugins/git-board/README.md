@@ -225,6 +225,7 @@ dsh plugin --profile desktop add "https://github.com/huip1830-debug/dsh-extensio
 
 | 版本 | 要点 |
 |---|---|
+| `0.5.1` | 修复深色主题下同步确认行主按钮「白底白字、文字不可见」：配色改用与主按钮底色成对翻转的 `--dsw-alias-label-primary-foreground`（原来用的 `--dsw-alias-label-on-color` 在两个主题里恒为白色，而深色主题主按钮底色是近白 `bluish-50`），hover 时边框跟着底色走；错误/告警文字改用 `--dsw-alias-state-error-primary`（原 `--dsw-alias-label-error` 在当前宿主主题里没有定义，红色从未生效）。 |
 | `0.5.0` | 远端判定修正：先 `git remote` 发现远端（upstream → origin → 第一个），没有远端的本地仓库显示「无远端」并禁用检查/同步，不再误报 `'origin' does not appear to be a git repository`；`probeTimeoutMs` 默认 2000 → 8000（自建 git 服务实测 2.6s，2s 会误报超时），超时提示带上限值与配置项。时间线改为按天分组 + 时间槽 + 轨道节点 + 项目胶囊，区块标题加色条、表格行加悬停底色。 |
 | `0.4.0` | 弹层自适应放大（`min(1680px, 96vw)` × `min(1080px, 90vh)`，原来最大 1100×720）；空白新会话新增入口：同一图标注册到 `conversation.hero.options`，因为宿主在空白会话隐藏整条标题栏 `conversation.session.header.utilities` 不渲染。两处均会话作用域、互斥挂载。 |
 | `0.3.0` | 采集口径改为「所有工作区」：插件启动时扫一遍 DSH 工作区列表（`workspaceRegistry.list()`），每条 `/git-board` 命令再扫一遍并补采会话 cwd；每项只做 `<目录>/.git` 存在性判断，不遍历目录树。`maxProjects` 默认 12 → 50（默认装得下全部工作区）。工作区服务缺席时退化为会话采集。 |

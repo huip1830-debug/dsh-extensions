@@ -714,6 +714,30 @@ check('the board panel sizes itself against the viewport instead of a fixed box'
   assert.match(panel, /height:min\(1080px,90vh\)/)
 })
 
+check('the primary button uses the foreground token that flips with its fill', () => {
+  // `--dsw-alias-label-on-color` is white in both themes, while the dark theme's
+  // primary fill is near-white (bluish-50), so that pairing renders white on white.
+  const lines = clientExports.pure.DIALOG_CSS.split('\n')
+  const primary = lines.filter((line) => line.startsWith('.gb-btnPrimary'))
+  assert.equal(primary.length, 2, 'DIALOG_CSS must carry exactly two .gb-btnPrimary rules')
+  for (const line of primary) assert.match(line, /--dsw-alias-label-primary-foreground/)
+  assert.ok(
+    !clientExports.pure.DIALOG_CSS.includes('--dsw-alias-label-on-color'),
+    'DIALOG_CSS must not use the always-white --dsw-alias-label-on-color token',
+  )
+})
+
+check('error text uses a token the host theme actually defines', () => {
+  const css = clientExports.pure.DIALOG_CSS
+  const lines = css.split('\n')
+  assert.ok(!css.includes('--dsw-alias-label-error'), 'the host defines no --dsw-alias-label-error token')
+  for (const selector of ['.gb-banner{', '.gb-error{']) {
+    const line = lines.find((candidate) => candidate.startsWith(selector))
+    assert.ok(line !== undefined, `DIALOG_CSS must carry a ${selector} rule`)
+    assert.match(line, /--dsw-alias-state-error-primary/)
+  }
+})
+
 // 汇总 ---------------------------------------------------------------------
 
 process.on('exit', () => {
