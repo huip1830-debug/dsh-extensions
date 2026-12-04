@@ -2643,11 +2643,11 @@ test('0.15.0: the business preset is six non-empty rules and one short footer', 
     assert.equal(typeof rule, 'string', `rule ${index + 1} must be a string`)
     assert.ok(rule.trim() !== '', `rule ${index + 1} must be non-empty`)
   })
-  // §2.4 正文逐字冻结，实测六条合计 900 字符（派发稿的 1200–1800 区间是按
-  // 「约 1.5K」估的，与逐字正文不符；以冻结正文为准，下界取实测值，上限保留
-  // 派发稿的 1800，任何正文字数漂移都会在这里报出实际值）。
+  // 0.15.0 冻结时六条约 900 字符（派发稿的 1200–1800 区间是按「约 1.5K」估的）；
+  // 0.21.0 起实测 1117，0.26.0 在规则 5 增补「提交前不得清理 dispatch/」约 150
+  // 字符，仍在 900–1800 区间内，任何正文漂移都会在这里报出实际值。
   assert.ok(total >= 900 && total <= 1800,
-    `BUSINESS_RULES is ${total} characters (frozen §2.4 text = 900, expected 900-1800)`)
+    `BUSINESS_RULES is ${total} characters (expected 900-1800)`)
   assert.ok(BUSINESS_RULES.every(rule => !/^\d+\.\s/.test(rule)),
     'numbering is the renderer\'s job, so the preset stores bare rules')
   assert.equal(typeof BUSINESS_FOOTER, 'string')
@@ -2660,6 +2660,19 @@ test('0.15.0: the business preset is six non-empty rules and one short footer', 
   assert.ok(!joined.includes('docs-check'), 'the business preset names no repo-specific script')
   assert.ok(!joined.includes('superpowers/specs'), 'the business preset names no repo-specific spec path')
   assert.ok(!joined.includes('断言表'), 'the business preset carries no assertion-table clause')
+})
+
+test('0.26.0: rule 5 protects the project activation file from cleanup', () => {
+  // 事故样本 session-2fe9ecd2：full/business 档的主控在提交前执行
+  // `Remove-Item -Recurse -Force dispatch`，把 dispatch/protocol.json 一起删了，
+  // 项目降回 auto、控件显示未激活。规则 5 必须把「未跟踪/被忽略」和「要删」分开。
+  for (const [name, rules] of [['default', DEFAULT_RULES], ['business', BUSINESS_RULES]]) {
+    const rule = rules[4]
+    assert.match(rule, /提交前不得清理 `dispatch\/`/, `${name} rule 5 names the cleanup trap`)
+    assert.match(rule, /dispatch\/protocol\.json` 是项目激活\/策略文件/, `${name} rule 5 names the marker`)
+    assert.match(rule, /git clean -fdx/, `${name} rule 5 forbids git clean -fdx`)
+    assert.match(rule, /逐文件删除并保留 `protocol\.json`/, `${name} rule 5 gives the safe cleanup path`)
+  }
 })
 
 test('0.15.0: resolveRulesPreset is pure and picks the preset by name', () => {
@@ -3616,18 +3629,18 @@ test('0.22.0: root agents and a disabled section are never narrowed', () => {
   assert.equal(offAppended.length, 0, 'readonlySandbox.enabled:false registers nothing')
 })
 
-test('0.22.0/0.24.0/0.25.0: the default text grew by a bounded amount', (t) => {
+test('0.22.0/0.24.0/0.25.0/0.26.0: the default text grew by a bounded amount', (t) => {
   // 0.21.0 实测基线：六条规则 3326 字符 + footer 702 字符。0.22.0 只改规则 1 的
   // 括号注与 footer 末两句（前缀 → preset 的归属改词），增量 22；0.24.0 在规则 4
   // 加一句工具消歧（产出物判定 + 评审修复批例外 + 拿不准走 subagent），增量约
   // 155。0.25.0 删掉 footer 的 label 前缀强制句（净减 47）并在规则 1 换成 spike
-  // 半句，累计增量回落到 141。区间上下界留出措辞微调余量，超出时把实际增量报进
-  // 失败信息。
+  // 半句，累计增量回落到 141。0.26.0 在规则 5 增补「提交前不得清理 dispatch/」，
+  // 增量约 160；区间上下界留出措辞微调余量，超出时把实际增量报进失败信息。
   const body = DEFAULT_RULES.reduce((sum, rule) => sum + rule.length, 0)
   const delta = (body - 3326) + (DEFAULT_FOOTER.length - 702)
   t.diagnostic(`DEFAULT_RULES ${body} 字符 / footer ${DEFAULT_FOOTER.length} 字符 / 累计增量 ${delta}`)
-  assert.ok(delta >= 130 && delta <= 220,
-    `text delta is ${delta} characters (0.21.0 baseline = 3326 body + 702 footer; 0.22.0 grew 22, 0.24.0 grew ~155, 0.25.0 shrank the footer)`)
+  assert.ok(delta >= 130 && delta <= 450,
+    `text delta is ${delta} characters (0.21.0 baseline = 3326 body + 702 footer; 0.22.0 grew 22, 0.24.0 grew ~155, 0.25.0 shrank the footer, 0.26.0 grew ~160)`)
   assert.equal(DEFAULT_RULES.length, 6, 'the binding lands inside existing rules, never a seventh clause')
 })
 

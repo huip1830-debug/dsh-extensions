@@ -86,7 +86,7 @@ dsh plugin --profile desktop add "https://github.com/huip1830-debug/dsh-extensio
 2. **执行类派发必须自包含**——现状、白名单、唯一一条窄验证、预算、输出格式缺一不可，派发即冻结。
 3. **验收与等待**——执行性验证只付一次：窄验证归子代理、集成命令归派发方，派发后等完成事件。
 4. **评审只审变更集，不审仓库**——输入是本批白名单并集的 diff，不是工作区快照。
-5. **提交权归派发方**——子代理不得 commit / push / reset / clean，除非派发中显式授权。
+5. **提交权归派发方**——子代理不得 commit / push / reset / clean，除非派发中显式授权；提交前不得整目录清理 `dispatch/`（`protocol.json` 是项目激活文件，删了即回 auto）。
 6. **并行只读，互斥并行写**——白名单按文件 / 模块互斥，契约在派发前定死，不得并发跑共享产物的全量构建。
 
 收口段（`DEFAULT_FOOTER`）回答「谁来做、什么可以直接做、怎么判级」：产出物归属、交付通道按风险缩放、循环批与 `NEEDS_DECISION`、外部未知先派只读 spike、对称预算。规则细则以 `lib/config.mjs` 为准。
@@ -225,6 +225,7 @@ dsh plugin --profile desktop add "https://github.com/huip1830-debug/dsh-extensio
 - **系统提示词改动会影响 KV 缓存前缀**：`order` 与正文变化会让后续请求失去前缀复用；规则固定后不要频繁改。
 - **section 名重复会报错**：同一 profile 只能挂一个 `dispatch-protocol`；改配置用同 id 覆盖，不要重复插入。
 - **守卫只覆盖一个面**：唯一的硬拦截是根代理 `write` / `edit` 的参数路径越界；`pwsh` 里的 `Set-Content` / `Remove-Item`、`git` 操作与其它工具都不拦，只在观测口径里计为写入。
+- **整目录清理 `dispatch/` 会删掉项目激活文件**：`dispatch/protocol.json` 是档位/策略的唯一真相；`Remove-Item -Recurse dispatch`、`rm -rf dispatch`、`git clean -fdx` 会把项目降回 `auto`，控件随即显示「未激活」。清理工件时逐文件删除并保留该文件；误删后在该项目执行 `/dispatch init`（或点控件「激活」）重建，原手写字段会丢。
 - **只识别 `file_path` / `path`**：参数里两个都没有时守卫直接放行，观测行按「未知路径」计数。
 - **fail-open**：守卫内部异常按放行处理、日志写失败不影响调用；检查点判定与投递异常同样吞掉——「没提醒」不等于「没问题」，补救只能看决定日志。
 - **override 是文件不是散文**：正文里写「豁免」「直接做」彻底无效；每会话有效、新会话必须重写；它仍是单文件，并行会话可互相复用；取不到会话开始时间时跳过新鲜度判断（日志 `override-unbounded`）。
@@ -250,6 +251,7 @@ dsh plugin --profile desktop add "https://github.com/huip1830-debug/dsh-extensio
 
 | 版本 | 要点 |
 |---|---|
+| `0.26.0` | 规则 5 补「提交前不得清理 `dispatch/`」：`dispatch/protocol.json` 是项目激活/策略文件，整目录删除（含 `git clean -fdx`）会把项目降回 `auto`；README 已知坑同步，补回归断言。 |
 | `0.25.0` | spike 工具化：新增 `dispatch-spike` preset（只读文件工具 + `tool-bash` / `tool-pwsh` 双挂）与 `subagent_spike` 工具（`modelSelection: false` + 钉死 stock 路由），`readonlySandbox.presets` 默认收窄两个 preset；label 前缀契约退役（roles 表在 model-pin 0.5.0 同步退役，不再有任何机制消费 label）；`DEFAULT_FOOTER` / 规则 1 / business 预设改指 `subagent_spike`；`writePolicy.delegationTools` 默认加 `subagent_spike`；`verify-install.mjs` 退役 `route-alignment`，改为 `route-coverage`（WARN）+ `roles-migration` / `presets-override` / `spike-tool` 检查。 |
 | `0.24.0` | 规则 4 与 business 预设补工具消歧：派发工具按产出物（要不要写文件）而非批次名选择，评审修复批一律走 `subagent`，拿不准时用 `subagent`——修复「评审修复」类批次被误派到 `subagent_readonly` 后整批无写工具的问题。 |
 | `0.23.2` | `verify-install.mjs` 新增 `route-alignment` 检查：model-pin 只读角色表与 `agentOptions` 钉路不一致即 FAIL 并给修法；README 修正两处「两份事实」交互的准确语义（R4 覆盖条件与漂移后果）。 |
