@@ -2162,7 +2162,8 @@ window.__ModuleLoader__.load({
      * it answers `undefined` when either service (or its snapshot shape) is
      * unusable so the dialog hides the open column instead of rendering dead
      * buttons. `jump` re-resolves the workspace id and calls the typed
-     * `connectWorkspace(workspaceId)`, normalizing every throw into
+     * `openWorkspace(workspaceId)` (connectBlank reuse/create + replaceMain
+     * reveal, i.e. the view actually switches), normalizing every throw into
      * `{ ok:false, reason:'exception', detail }`.
      */
     function createNavigator(ctx) {
@@ -2181,7 +2182,7 @@ window.__ModuleLoader__.load({
       }
       const uiWorkspaceOf = () => {
         const uiWorkspace = serviceOf(ctx, 'uiWorkspace')
-        if (uiWorkspace === undefined || typeof uiWorkspace.connectWorkspace !== 'function') return undefined
+        if (uiWorkspace === undefined || typeof uiWorkspace.openWorkspace !== 'function') return undefined
         return uiWorkspace
       }
       return {
@@ -2198,7 +2199,7 @@ window.__ModuleLoader__.load({
             const workspaceId = findWorkspaceByPath(items, path)
             if (workspaceId === null) return { ok: false, reason: 'not-workspace' }
             try {
-              await uiWorkspace.connectWorkspace(workspaceId)
+              await uiWorkspace.openWorkspace(workspaceId)
               return { ok: true }
             } catch (error) {
               return { ok: false, reason: 'exception', detail: String(error && error.message ? error.message : error) }

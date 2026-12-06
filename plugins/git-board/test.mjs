@@ -843,9 +843,8 @@ check('apply wires the navigator bridge and drops it on dispose', async () => {
   const services = {
     workspaces: { list: { getSnapshot: () => ({ items }) } },
     uiWorkspace: {
-      connectWorkspace: async (workspaceId) => {
+      openWorkspace: async (workspaceId) => {
         calls.push(workspaceId)
-        return 'session-new'
       },
     },
   }
@@ -858,14 +857,19 @@ check('apply wires the navigator bridge and drops it on dispose', async () => {
   assert.deepEqual(await nav.jump('/srv/repo'), { ok: true })
   assert.deepEqual(await nav.jump('/srv/gamma'), { ok: false, reason: 'not-workspace' })
   assert.deepEqual(calls, ['ws-a'])
-  // connectWorkspace 抛错 → reason:'exception' + 可读 detail，弹层不关。
-  services.uiWorkspace.connectWorkspace = async () => {
-    throw new Error('connect failed')
+  // openWorkspace 抛错 → reason:'exception' + 可读 detail，弹层不关。
+  services.uiWorkspace.openWorkspace = async () => {
+    throw new Error('open failed')
   }
   const failed = await nav.jump('/srv/repo')
   assert.equal(failed.ok, false)
   assert.equal(failed.reason, 'exception')
-  assert.match(failed.detail, /connect failed/)
+  assert.match(failed.detail, /open failed/)
+  // 守卫探测的是 openWorkspace：只有 connectWorkspace 的宿主按服务不可用处理
+  //（0.6.0 的误判：connectWorkspace 只建会话、不切主视图，点了看似没反应）。
+  services.uiWorkspace = { connectWorkspace: async () => 'session-legacy' }
+  assert.equal(nav.match('/srv/repo'), undefined, 'connectWorkspace-only host must not render the open column')
+  assert.deepEqual(await nav.jump('/srv/repo'), { ok: false, reason: 'no-service' })
   // workspaces 存在但 uiWorkspace 缺席：同样按服务缺席处理（不渲染）。
   services.uiWorkspace = undefined
   assert.equal(nav.match('/srv/repo'), undefined)
