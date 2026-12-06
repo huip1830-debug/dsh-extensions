@@ -738,6 +738,164 @@ check('error text uses a token the host theme actually defines', () => {
   }
 })
 
+// 13. 工作区跳转（「打开」按钮的数据面） ------------------------------------
+//
+// 按钮的 DOM 行为只能靠宿主冒烟；这里覆盖可离线判定的三层：纯匹配函数、
+// apply 组装的 navigator 桥（服务缺席 / 未匹配 / 成功 / 异常），以及 store 的
+// 关闭与失败文案（BoardDialog 的成功分支就是 store.close()）。
+
+check('normalizeWorkspacePath unifies slashes, trailing slashes and drive case only', () => {
+  assert.equal(pure.normalizeWorkspacePath('C:\\work\\alpha\\'), 'C:/work/alpha')
+  assert.equal(pure.normalizeWorkspacePath('c:/work/alpha'), 'C:/work/alpha')
+  assert.equal(pure.normalizeWorkspacePath('/srv/repo//'), '/srv/repo')
+  assert.equal(pure.normalizeWorkspacePath('/'), '/')
+  assert.equal(pure.normalizeWorkspacePath('C:/'), 'C:')
+  // 不做全串小写：Linux 上大小写不同是两个目录，小写化会误配。
+  assert.equal(pure.normalizeWorkspacePath('/srv/Repo'), '/srv/Repo')
+  assert.equal(pure.normalizeWorkspacePath(''), '')
+  assert.equal(pure.normalizeWorkspacePath(undefined), '')
+})
+
+check('findWorkspaceByPath prefers exact equality, falls back to the normalized form', () => {
+  const items = [
+    { workspaceId: 'ws-slash', path: '/srv/repo/' },
+    { workspaceId: 'ws-exact', path: '/srv/repo' },
+    { workspaceId: 'ws-win', path: 'C:\\work\\alpha\\' },
+  ]
+  // 精确命中优先于规范化命中：ws-slash 规范化后也等于 /srv/repo，但取 ws-exact。
+  assert.equal(pure.findWorkspaceByPath(items, '/srv/repo'), 'ws-exact')
+  assert.equal(pure.findWorkspaceByPath(items, '/srv/repo/'), 'ws-slash')
+  assert.equal(pure.findWorkspaceByPath(items, 'c:/work/alpha'), 'ws-win')
+  // 大小写不同不算同一路径。
+  assert.equal(pure.findWorkspaceByPath(items, '/srv/Repo'), null)
+  assert.equal(pure.findWorkspaceByPath(items, ''), null)
+  assert.equal(pure.findWorkspaceByPath(null, '/srv/repo'), null)
+  // 字段缺失 / 非对象条目一律跳过，绝不抛异常。
+  assert.equal(pure.findWorkspaceByPath([
+    null,
+    undefined,
+    {},
+    { workspaceId: '' },
+    { path: '/x' },
+    { workspaceId: 'ws-x' },
+  ], '/x'), null)
+  assert.equal(pure.findWorkspaceByPath([{ workspaceId: 'ws-x', path: '/x' }], '/x'), 'ws-x')
+})
+
+check('openFailureTextOf maps every jump failure reason to a readable locale key', () => {
+  const t = (key) => key
+  assert.equal(pure.openFailureTextOf({ ok: false, reason: 'not-workspace' }, t), 'openNotWorkspaceHint')
+  assert.equal(pure.openFailureTextOf({ ok: false, reason: 'no-service' }, t), 'openWorkspaceNoService')
+  assert.equal(pure.openFailureTextOf({ ok: false, reason: 'exception', detail: 'boom' }, t), 'boom')
+  assert.equal(pure.openFailureTextOf({ ok: false, reason: 'exception' }, t), 'errorUnknown')
+  assert.equal(pure.openFailureTextOf(null, t), 'errorUnknown')
+})
+
+/** 最小 client 插件 ctx：slots/locale/effect/on + 可注入的 `get(name)`。 */
+function boardCtx(services = {}) {
+  const cleanups = []
+  const registered = []
+  const ctx = {
+    slots: {
+      inject(name, factory) {
+        return factory()
+      },
+      register(definition) {
+        registered.push(definition.name)
+        return () => {}
+      },
+    },
+    locale: { register() { return () => {} } },
+    get(name) { return services[name] },
+    effect(callback) {
+      const dispose = callback()
+      if (typeof dispose === 'function') cleanups.push(dispose)
+      return () => {}
+    },
+    on() { return () => {} },
+  }
+  return {
+    ctx,
+    registered,
+    dispose() {
+      for (const cleanup of cleanups.splice(0)) cleanup()
+    },
+  }
+}
+
+check('apply wires the navigator bridge and drops it on dispose', async () => {
+  // 服务缺席（headless / 宿主改版）：match 返回 undefined → 整列不渲染；
+  // jump 仍可调用，但归一为 no-service，不抛异常。
+  const absent = boardCtx({})
+  clientExports.apply(absent.ctx)
+  const failOpenNav = clientExports.store.navigator()
+  assert.ok(failOpenNav !== undefined, 'apply must install the navigator bridge')
+  assert.equal(failOpenNav.match('/srv/repo'), undefined)
+  assert.deepEqual(await failOpenNav.jump('/srv/repo'), { ok: false, reason: 'no-service' })
+  absent.dispose()
+  assert.equal(clientExports.store.navigator(), undefined, 'dispose must drop the navigator')
+
+  const items = [
+    { workspaceId: 'ws-a', path: '/srv/repo', sessionIds: ['s1'] },
+    { workspaceId: 'ws-win', path: 'C:\\work\\alpha\\', sessionIds: [] },
+  ]
+  const calls = []
+  const services = {
+    workspaces: { list: { getSnapshot: () => ({ items }) } },
+    uiWorkspace: {
+      connectWorkspace: async (workspaceId) => {
+        calls.push(workspaceId)
+        return 'session-new'
+      },
+    },
+  }
+  const app = boardCtx(services)
+  clientExports.apply(app.ctx)
+  const nav = clientExports.store.navigator()
+  assert.equal(nav.match('/srv/repo'), 'ws-a')
+  assert.equal(nav.match('c:/work/alpha'), 'ws-win')
+  assert.equal(nav.match('/srv/gamma'), null, 'unmatched path is null (button disabled)')
+  assert.deepEqual(await nav.jump('/srv/repo'), { ok: true })
+  assert.deepEqual(await nav.jump('/srv/gamma'), { ok: false, reason: 'not-workspace' })
+  assert.deepEqual(calls, ['ws-a'])
+  // connectWorkspace 抛错 → reason:'exception' + 可读 detail，弹层不关。
+  services.uiWorkspace.connectWorkspace = async () => {
+    throw new Error('connect failed')
+  }
+  const failed = await nav.jump('/srv/repo')
+  assert.equal(failed.ok, false)
+  assert.equal(failed.reason, 'exception')
+  assert.match(failed.detail, /connect failed/)
+  // workspaces 存在但 uiWorkspace 缺席：同样按服务缺席处理（不渲染）。
+  services.uiWorkspace = undefined
+  assert.equal(nav.match('/srv/repo'), undefined)
+  app.dispose()
+  assert.equal(clientExports.store.navigator(), undefined)
+})
+
+check('a successful jump closes the board; a failure keeps it open', async () => {
+  clientExports.store.open('s1')
+  clientExports.store.setNavigator({
+    match() { return 'ws-a' },
+    jump() { return Promise.resolve({ ok: true }) },
+  })
+  const success = await clientExports.store.navigator().jump('/srv/repo')
+  if (success.ok === true) clientExports.store.close()
+  assert.equal(clientExports.store.snapshot().open, false, 'success must close the modal')
+
+  clientExports.store.open('s1')
+  clientExports.store.setNavigator({
+    match() { return 'ws-a' },
+    jump() { return Promise.resolve({ ok: false, reason: 'not-workspace' }) },
+  })
+  const failure = await clientExports.store.navigator().jump('/srv/repo')
+  assert.equal(failure.ok, false)
+  assert.equal(clientExports.store.snapshot().open, true, 'failure must keep the modal open')
+  clientExports.store.close()
+  clientExports.store.setNavigator(undefined)
+  assert.equal(clientExports.store.navigator(), undefined)
+})
+
 // 汇总 ---------------------------------------------------------------------
 
 process.on('exit', () => {

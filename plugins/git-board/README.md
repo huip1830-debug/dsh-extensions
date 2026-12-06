@@ -94,7 +94,9 @@ dsh plugin --profile desktop add "https://github.com/huip1830-debug/dsh-extensio
 | 未提交 | `git status --porcelain=v2` 的 dirty 条目数；读取失败显示 `—`，原因同时写进「远端」列 |
 | 落后 / 领先 | `↓N ↑M`，基于上次 fetch；无 upstream 显示 `—` |
 | 远端 | `未知 / 检查中 / 已同步 / 落后 / 无远端 / 失败（原因）`；`git remote` 为空的本地仓库显示 `无远端`（不是失败），本地读取失败也算失败并带原因 |
-| 操作 | 检查 / 同步 / 忽略；detached 禁用检查与同步，无远端或本地读取失败禁用检查，无 upstream 禁用同步 |
+| 操作 | 打开 / 检查 / 同步 / 忽略；目录不在 DSH 工作区列表时「打开」禁用，detached 禁用检查与同步，无远端或本地读取失败禁用检查，无 upstream 禁用同步 |
+
+「打开」把「看板 → 开工」合成一步：点项目行最前面的按钮，主视图直接切到该目录对应工作区的会话——工作区已有会话就复用，没有就在该工作区建一个空白会话（语义等于宿主 `uiWorkspace.connectWorkspace`）。跳转成功弹层自动关闭；失败时弹层不关，顶部 error banner 给出原因，按钮恢复可点。目录不在 DSH 工作区列表里的项目（例如只从会话 cwd 采到的散装目录）按钮禁用、悬停说明原因，插件不会替你把它登记成工作区。
 
 **右栏 —— 近期工作**：
 
@@ -156,6 +158,7 @@ dsh plugin --profile desktop add "https://github.com/huip1830-debug/dsh-extensio
 | 首次打开（自动检查，`autoCheckOnOpen` 开启时） | 自动执行一次 `/git-board check`：先重读一遍本地状态，再对最多 `maxProjects` 个项目并发 `ls-remote`；网络量同「点检查」；每个会话只发生一次 |
 | 同一会话关闭再开 | 只重跑本地渲染，必要时补一次 `recent` 重算；不重复自动检查（首次打开时注册表为空的情况除外），通常零网络 |
 | 点「检查」 | 每项目一次 `ls-remote`（一次 HTTP 往返，不下载对象），`probeConcurrency` 并发、`probeTimeoutMs` 超时 |
+| 点「打开」 | 0：只调宿主的 `connectWorkspace(workspaceId)` 在内存里切换工作区会话，无网络、无 git、无提示词 |
 | 同步 | 一次 `fetch --prune` + `pull --rebase`，对象下载量等于落后提交量 |
 | 系统提示词 | 0：不注册 section、不注任何文本 |
 
@@ -178,6 +181,7 @@ dsh plugin --profile desktop add "https://github.com/huip1830-debug/dsh-extensio
 | 会话补采 | `plugin.mjs#collectProject`，`agent/created` 与每条命令共用：读会话 cwd 后交给 `collectDirectory` |
 | 会话 cwd | `lib/model.mjs#sessionCwdOf`，先 `session.header.cwd`（宿主 0.2.x），回退旧宿主的 `session.cwd`；宿主有 `workingDirectory` 服务时以会话当前目录为准 |
 | 弹层 | `client.js#BoardDialog`，`createPortal` 自绘 + 焦点陷阱 + body 滚动锁 |
+| 工作区跳转 | `client.js#createNavigator` 组装 `match` / `jump` 经 store 交给弹层；`client.js#normalizeWorkspacePath` 与 `client.js#findWorkspaceByPath` 做精确 → 规范化匹配 |
 | 数据通道 | `client.js#SNAPSHOT_LINE` 调 `/git-board snapshot`；`plugin.mjs#success` 只在 `text` 里返回 `@@git-board:1@@` + JSON，无参回执走 `plugin.mjs#successText` |
 
 采集发生在三个显式时机：插件启动（工作区列表 `workspaceRegistry.list()`）、每一条 `/git-board` 命令（打开面板 / 检查 / 同步）、`agent/created`（新会话）。三处都只做 `<目录>/.git` 存在性判断，不跑 git、不发请求、不遍历目录树。注册表只写系统临时目录，绝不写用户项目。
@@ -202,6 +206,9 @@ dsh plugin --profile desktop add "https://github.com/huip1830-debug/dsh-extensio
 - **工作区 / 会话目录本身必须是仓库根**：`<目录>/.git` 不存在就不入表（不向上找父目录）。仓库在子目录里时，直接把仓库根作为工作区打开。
 - **忽略不是黑名单**：`/git-board ignore` 只是从注册表移除，下次启动扫描、或在该仓库里打开面板，它会被重新采入。
 - **`workspaceRegistry` 服务缺席时退化为会话采集**：宿主没有这个服务（例如 headless / SDK app）时启动扫描不生效，清单只靠 `/git-board` 与 `agent/created` 的会话 cwd 累积。
+- **`workspaces` / `uiWorkspace` 服务缺席时「打开」整列不渲染**：headless / SDK 宿主没有这两个客户端服务时，插件不把名字加进 `inject`（缺服务会让整个插件不激活），而是用 `ctx.get(...)` 探测；探测不到就只少「打开」这一列，看板其余功能照常。
+- **「打开」的落点以宿主的 `connectWorkspace` 去重语义为准**：同一工作区已有会话时复用哪个、多个会话时挑哪个、同 preset 才 join in-flight，都是宿主内部行为，插件只传 `workspaceId`；点了之后落点不是预期会话时，去左侧工作区栏确认，而不是认为插件另开了一个。
+- **nightly 通道版本漂移**：「打开」读的是宿主的 `workspaces.list.getSnapshot()` 快照（`items[].workspaceId` / `path`）与 `uiWorkspace.connectWorkspace`；宿主改名或改形状后这一列会静默消失（fail-open 的失效表现），看板其余部分不受影响。升级 DSH 后点一次「打开」冒烟。
 
 ## 验证
 
@@ -219,12 +226,13 @@ dsh plugin --profile desktop add "https://github.com/huip1830-debug/dsh-extensio
 - 只关 Host 半区：`enabled: false`；重启后命令、工作区扫描、采集、注册表都停，图标会在首次命令失败后自动隐藏。
 - 只关同步：`sync: { enabled: false }`，profile 覆盖时抄全字段；面板退回只读，`/git-board sync` 返回「同步已关闭」。
 - 清掉采集数据：删除系统临时目录下的 `git-board/`（Windows 为 `%TEMP%\git-board`），注册表与诊断日志一并清空，用户项目无残留。
-- 退到旧版本：用旧提交的 Git 地址重新安装（本仓库不发 npm 包）。注意 `0.1.0` 的采集读错字段，退回去等于回到「面板永远是 0 个项目」的状态。
+- 退到旧版本：用旧提交的 Git 地址重新安装（本仓库不发 npm 包）。注意 `0.1.0` 的采集读错字段，退回去等于回到「面板永远是 0 个项目」的状态；退到 `0.6.0` 之前的版本只是少一行「打开」入口，看板其余功能不变。
 
 ## 版本历史
 
 | 版本 | 要点 |
 |---|---|
+| `0.6.0` | 项目行「操作」列最前新增「打开」：一键跳到该目录对应 DSH 工作区的会话（有会话复用、无会话新建空白会话，语义 = 宿主 `uiWorkspace.connectWorkspace`），成功后关闭弹层、失败留在弹层用 error banner 说明原因；目录不在工作区列表时按钮禁用并提示，不自动登记工作区；`workspaces` / `uiWorkspace` 服务缺席时整列不渲染（fail-open，不动 `inject`，服务走 `ctx.get(...)`）；路径匹配先精确后规范化（`\` → `/`、去尾斜杠、盘符首字母大写），不做全串小写。 |
 | `0.5.1` | 修复深色主题下同步确认行主按钮「白底白字、文字不可见」：配色改用与主按钮底色成对翻转的 `--dsw-alias-label-primary-foreground`（原来用的 `--dsw-alias-label-on-color` 在两个主题里恒为白色，而深色主题主按钮底色是近白 `bluish-50`），hover 时边框跟着底色走；错误/告警文字改用 `--dsw-alias-state-error-primary`（原 `--dsw-alias-label-error` 在当前宿主主题里没有定义，红色从未生效）。 |
 | `0.5.0` | 远端判定修正：先 `git remote` 发现远端（upstream → origin → 第一个），没有远端的本地仓库显示「无远端」并禁用检查/同步，不再误报 `'origin' does not appear to be a git repository`；`probeTimeoutMs` 默认 2000 → 8000（自建 git 服务实测 2.6s，2s 会误报超时），超时提示带上限值与配置项。时间线改为按天分组 + 时间槽 + 轨道节点 + 项目胶囊，区块标题加色条、表格行加悬停底色。 |
 | `0.4.0` | 弹层自适应放大（`min(1680px, 96vw)` × `min(1080px, 90vh)`，原来最大 1100×720）；空白新会话新增入口：同一图标注册到 `conversation.hero.options`，因为宿主在空白会话隐藏整条标题栏 `conversation.session.header.utilities` 不渲染。两处均会话作用域、互斥挂载。 |

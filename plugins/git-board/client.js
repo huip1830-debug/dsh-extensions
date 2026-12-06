@@ -155,6 +155,12 @@ window.__ModuleLoader__.load({
       syncing: '同步中…',
       ignore: '忽略',
       ignoring: '忽略中…',
+      openWorkspace: '打开',
+      openingWorkspace: '跳转中…',
+      openWorkspaceHint: '跳到该工作区的会话（无会话则新建）',
+      openNotWorkspaceHint: '该目录不在 DSH 工作区列表中',
+      openWorkspaceNoService: '当前宿主没有工作区跳转服务',
+      openWorkspaceFailed: '跳转失败：{detail}',
       checkFailed: '检查失败：{detail}',
       autoCheckFailed: '自动检查失败：{detail}',
       syncFailed: '同步失败：{detail}',
@@ -228,6 +234,12 @@ window.__ModuleLoader__.load({
       syncing: 'Syncing…',
       ignore: 'Ignore',
       ignoring: 'Ignoring…',
+      openWorkspace: 'Open',
+      openingWorkspace: 'Opening…',
+      openWorkspaceHint: 'Jump to this workspace’s session (starts one when there is none)',
+      openNotWorkspaceHint: 'This directory is not in the DSH workspace list',
+      openWorkspaceNoService: 'This host has no workspace navigation service',
+      openWorkspaceFailed: 'Could not open the workspace: {detail}',
       checkFailed: 'Check failed: {detail}',
       autoCheckFailed: 'Auto check failed: {detail}',
       syncFailed: 'Sync failed: {detail}',
@@ -616,6 +628,19 @@ window.__ModuleLoader__.load({
       return detail === undefined ? translate('errorUnknown') : detail
     }
 
+    /**
+     * Failure text for the row's open button (spec §5). Jump failures carry
+     * their own reasons, so the generic command-reason table is not reused.
+     */
+    function openFailureTextOf(outcome, t) {
+      const translate = typeof t === 'function' ? t : (key) => key
+      if (outcome === null || typeof outcome !== 'object') return translate('errorUnknown')
+      if (outcome.reason === 'not-workspace') return translate('openNotWorkspaceHint')
+      if (outcome.reason === 'no-service') return translate('openWorkspaceNoService')
+      const detail = typeof outcome.detail === 'string' && outcome.detail !== '' ? outcome.detail : undefined
+      return detail === undefined ? translate('errorUnknown') : detail
+    }
+
     /** Failure texts that mean the Host has no `/git-board` command at all. */
     const UNSUPPORTED_ERROR = /unknown[-_ ]?command|unsupported|not registered|command not found|未注册|未知命令/i
 
@@ -689,6 +714,41 @@ window.__ModuleLoader__.load({
     }
 
     /**
+     * Canonical form of a workspace path for comparison (spec §3): uniform `/`,
+     * drop trailing slashes, upper-case a drive letter. The rest of the string
+     * keeps its case on purpose — on Linux `/srv/Repo` and `/srv/repo` are two
+     * different directories, so a whole-string lower-case would mis-match.
+     */
+    function normalizeWorkspacePath(path) {
+      if (typeof path !== 'string' || path === '') return ''
+      let value = path.replace(/\\/g, '/')
+      while (value.length > 1 && value.endsWith('/')) value = value.slice(0, -1)
+      return value.replace(/^([a-z]):/, (match, letter) => letter.toUpperCase() + ':')
+    }
+
+    /**
+     * `workspaceId` of the workspace whose path matches `path`, else `null`.
+     * Exact equality is tried across every item first; the normalized form is
+     * only the fallback (spec §3), so a trailing slash or `c:` drive casing
+     * cannot outrank an exact string hit.
+     */
+    function findWorkspaceByPath(items, path) {
+      if (!Array.isArray(items) || typeof path !== 'string' || path === '') return null
+      const usable = items.filter((item) => item !== null && typeof item === 'object'
+        && typeof item.workspaceId === 'string' && item.workspaceId !== ''
+        && typeof item.path === 'string' && item.path !== '')
+      for (const item of usable) {
+        if (item.path === path) return item.workspaceId
+      }
+      const target = normalizeWorkspacePath(path)
+      if (target === '') return null
+      for (const item of usable) {
+        if (normalizeWorkspacePath(item.path) === target) return item.workspaceId
+      }
+      return null
+    }
+
+    /**
      * The two commands the sync confirmation lists (spec §5.3). Display only:
      * the Host re-derives them from the registry entry when `/git-board sync`
      * runs, so a stale row cannot smuggle in extra arguments.
@@ -725,6 +785,7 @@ window.__ModuleLoader__.load({
       // the whole page life: dispose/re-apply brings the button back.
       let unsupported = false
       let runner = undefined
+      let navigator = undefined
       const listeners = new Set()
       const emit = () => {
         for (const listener of [...listeners]) {
@@ -783,6 +844,16 @@ window.__ModuleLoader__.load({
           } catch (error) {
             return Promise.resolve({ ok: false, reason: 'exception', detail: String(error && error.message ? error.message : error) })
           }
+        },
+        // Workspace navigator bridge (spec §4). The dialog never holds `ctx`;
+        // it reads `nav.match` for the button state and `nav.jump` on click.
+        // `undefined` means the host has no usable workspaces/uiWorkspace pair,
+        // so the open column is not rendered at all (fail-open).
+        setNavigator(nav) {
+          navigator = nav === undefined || nav === null ? undefined : nav
+        },
+        navigator() {
+          return navigator
         },
       }
     }
@@ -1654,6 +1725,47 @@ window.__ModuleLoader__.load({
         })
       }
 
+      /**
+       * Jump to this project's workspace session (spec §2). The button's
+       * visible/disabled state was already decided by `nav.match` at render
+       * time; this handler only runs `nav.jump`, closes the modal on success
+       * and turns every failure into a readable row notice — the same channel
+       * check/sync/ignore use — leaving the modal open with the row's buttons
+       * restored.
+       */
+      const openProject = (project) => {
+        if (project === null || typeof project !== 'object') return
+        const nav = store.navigator()
+        if (nav === undefined || nav === null || typeof nav.jump !== 'function') return
+        const id = typeof project.id === 'string' ? project.id : pathOf(project)
+        setRowBusy(id, 'open')
+        setNotice(null)
+        const fail = (outcome) => {
+          if (!mountedRef.current) return
+          setRowBusy(id, undefined)
+          setNotice(t('openWorkspaceFailed', { detail: openFailureTextOf(outcome, t) }))
+        }
+        let pending
+        try {
+          pending = nav.jump(pathOf(project))
+        } catch (error) {
+          fail({ reason: 'exception', detail: String(error && error.message ? error.message : error) })
+          return
+        }
+        Promise.resolve(pending).then((outcome) => {
+          if (!mountedRef.current) return
+          if (outcome !== null && typeof outcome === 'object' && outcome.ok === true) {
+            // Success = the host switched the main view; the board closes over
+            // the old session and must not stay on top of the new one.
+            store.close()
+            return
+          }
+          fail(outcome)
+        }, (failure) => {
+          fail({ reason: 'exception', detail: String(failure && failure.message ? failure.message : failure) })
+        })
+      }
+
       /** Window switch: reads local git only, so it never touches the network. */
       const switchWindow = (days) => {
         if (WINDOWS.indexOf(days) < 0 || windowBusy === true) return
@@ -1768,6 +1880,10 @@ window.__ModuleLoader__.load({
       }
 
       const renderTable = () => {
+        // Read once per render: the navigator is a plain bridge, not a store
+        // subscription. `undefined` = no services -> no open buttons at all.
+        const nav = store.navigator()
+        const canOpen = nav !== undefined && nav !== null && typeof nav.match === 'function'
         const body = projects.map((project, index) => {
           const id = project !== null && typeof project === 'object' && typeof project.id === 'string' ? project.id : 'row-' + index
           const name = project !== null && typeof project === 'object' && typeof project.name === 'string' && project.name !== ''
@@ -1788,6 +1904,17 @@ window.__ModuleLoader__.load({
           const checkTitle = text.hasRemote === false
             ? t('noRemoteHint')
             : text.detached ? t('detachedHint') : undefined
+          // workspaceId | null | undefined: undefined (services absent) keeps
+          // the whole open column out; null (path not a workspace) disables it.
+          const openTarget = canOpen ? nav.match(path) : undefined
+          const openButton = openTarget === undefined ? null : h('button', {
+            type: 'button',
+            className: 'gb-btn',
+            disabled: disabled || openTarget === null,
+            title: openTarget === null ? t('openNotWorkspaceHint') : t('openWorkspaceHint'),
+            'aria-busy': rowAction === 'open' ? 'true' : 'false',
+            onClick: () => openProject(project),
+          }, rowAction === 'open' ? t('openingWorkspace') : t('openWorkspace'))
           const rows = [
             h('tr', {
               key: 'gb-row-' + id,
@@ -1803,6 +1930,7 @@ window.__ModuleLoader__.load({
               h('td', { className: remoteClassOf(text.remoteClass) }, text.remoteText),
               h('td', null,
                 h('div', { className: 'gb-actions' },
+                  openButton,
                   h('button', {
                     type: 'button',
                     className: 'gb-btn',
@@ -2009,6 +2137,77 @@ window.__ModuleLoader__.load({
       })()
     }
 
+    /**
+     * Resolve an optional client service by name without an `inject`
+     * declaration. Workspace services are optional (headless / SDK hosts): a
+     * missing one must hide just the open button, never deactivate the whole
+     * plugin, so the names stay out of `inject` and are read through
+     * `ctx.get(...)` like `remote.commands` below. A core without `ctx.get`
+     * simply gets the fail-open path.
+     */
+    function serviceOf(ctx, name) {
+      if (ctx === null || typeof ctx !== 'object' || typeof ctx.get !== 'function') return undefined
+      try {
+        const service = ctx.get(name)
+        return service === undefined || service === null ? undefined : service
+      } catch (error) {
+        return undefined
+      }
+    }
+
+    /**
+     * Build the store-facing workspace navigator (spec §4).
+     *
+     * `match` is synchronous and reads the live `workspaces.list` snapshot;
+     * it answers `undefined` when either service (or its snapshot shape) is
+     * unusable so the dialog hides the open column instead of rendering dead
+     * buttons. `jump` re-resolves the workspace id and calls the typed
+     * `connectWorkspace(workspaceId)`, normalizing every throw into
+     * `{ ok:false, reason:'exception', detail }`.
+     */
+    function createNavigator(ctx) {
+      const workspaceItems = () => {
+        const workspaces = serviceOf(ctx, 'workspaces')
+        const list = workspaces === undefined ? undefined : workspaces.list
+        if (list === undefined || list === null || typeof list.getSnapshot !== 'function') return undefined
+        let snapshot
+        try {
+          snapshot = list.getSnapshot()
+        } catch (error) {
+          return undefined
+        }
+        if (snapshot === null || typeof snapshot !== 'object' || !Array.isArray(snapshot.items)) return undefined
+        return snapshot.items
+      }
+      const uiWorkspaceOf = () => {
+        const uiWorkspace = serviceOf(ctx, 'uiWorkspace')
+        if (uiWorkspace === undefined || typeof uiWorkspace.connectWorkspace !== 'function') return undefined
+        return uiWorkspace
+      }
+      return {
+        match(path) {
+          const items = workspaceItems()
+          if (items === undefined || uiWorkspaceOf() === undefined) return undefined
+          return findWorkspaceByPath(items, path)
+        },
+        jump(path) {
+          return (async () => {
+            const items = workspaceItems()
+            const uiWorkspace = uiWorkspaceOf()
+            if (items === undefined || uiWorkspace === undefined) return { ok: false, reason: 'no-service' }
+            const workspaceId = findWorkspaceByPath(items, path)
+            if (workspaceId === null) return { ok: false, reason: 'not-workspace' }
+            try {
+              await uiWorkspace.connectWorkspace(workspaceId)
+              return { ok: true }
+            } catch (error) {
+              return { ok: false, reason: 'exception', detail: String(error && error.message ? error.message : error) }
+            }
+          })()
+        },
+      }
+    }
+
     function apply(ctx) {
       const slots = ctx.slots
       const locale = ctx.locale
@@ -2024,8 +2223,12 @@ window.__ModuleLoader__.load({
       // reset also clears the unsupported latch, so a re-applied plugin can
       // show its header icon again without a page refresh.
       store.setRunner((line, sessionId) => runCommand(ctx, line, sessionId))
+      // The workspace navigator shares the runner's lifecycle: dropped on
+      // dispose, so a disposed plugin cannot jump from a stale modal.
+      store.setNavigator(createNavigator(ctx))
       ctx.effect(() => () => {
         store.setRunner(undefined)
+        store.setNavigator(undefined)
         store.reset()
       }, 'git-board: modal bridge')
 
@@ -2120,6 +2323,9 @@ window.__ModuleLoader__.load({
       pathOf,
       commandPathOf,
       syncCommandsOf,
+      normalizeWorkspacePath,
+      findWorkspaceByPath,
+      openFailureTextOf,
     }
     return module.exports
   },
