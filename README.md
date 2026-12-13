@@ -13,7 +13,7 @@ plugins/
     ├── cordis.patch.yml    # bundle 层：插入插件行与默认配置
     ├── plugin.mjs          # 实现（cordis 插件：name / inject / apply）
     ├── locale/             # 插件页显示元信息：en.json 必需，zh.json 等按语言加
-    ├── test.mjs            # 离线回归（node test.mjs，零依赖）
+    ├── test.mjs            # 离线回归（node test.mjs；有 package-lock 时先 npm ci）
     └── README.md           # 行为、配置项、验证方法、已知坑
 ```
 
@@ -23,10 +23,12 @@ plugins/
 
 | 插件 | 作用 |
 |------|------|
-| [`subagent-model-pin`](plugins/subagent-model-pin/README.md) | 子 agent 默认跑低成本模型，委派时显式传 `provider`/`model` 可升级 |
+| [`subagent-model-pin`](plugins/subagent-model-pin/README.md) | 普通子代理的默认模型以官方「子智能体」设置 `defaultModel` 为真相源；本插件只为官方工具覆盖不到的 fork / workflow / continuation 兜底路由，并可收窄 `sandbox` / `depth` |
 | [`pending-sessions`](plugins/pending-sessions/README.md) | 右下角悬浮条：列出等你处理的会话（等批准/等回答/计划复核/未读回复），失焦时弹系统通知 |
 | [`dispatch-protocol`](plugins/dispatch-protocol/README.md) | 把派发纪律常驻注入系统提示词 + 子代理完成检查点 + 工具边界写入守卫（DSH 专属，不影响 Codex/OpenCode） |
 | [`git-board`](plugins/git-board/README.md) | 会话标题栏图标打开的项目同步与近期工作板（手动检查/同步，无自动探测；点击项目跳转工作区会话） |
+
+本次更新把 `pending-sessions` 0.6.0、`subagent-model-pin` 0.6.0 与 `dispatch-protocol` 0.27.0 的 `engines.dsh` 统一为 `^0.3.0-rc.1`：这三个插件要求 DSH 0.3.x，0.2.x 会在加载前被版本门拒绝。`git-board` 0.6.1 不在本次版本门变更内，版本声明未改。
 
 ### 已归档（未安装、不进 CI）
 
@@ -52,7 +54,7 @@ dsh plugin --profile desktop add "https://github.com/huip1830-debug/dsh-extensio
 
 安装会写 profile 的 `package.json`（`dependencies` + `dsh.profile.bundles` 末尾追加）并用 pnpm 装包；装完在插件页可见/可开关。**升级** = 同一条地址重新安装，或在插件页卸载后重装。
 
-装完要**重启 DSH**（profile 层插件不支持热加载），并**新开会话**（`allowedModels` 白名单按会话冻结）。
+装完要**重启 DSH**（profile 层插件不支持热加载），并**新开会话**。官方「子智能体」的 `defaultModel` / `allowedModels` 由宿主在**下一次委派时**读取当前设置：改设置不用重装插件，下一次委派即按新值生效——这只限该项委派期读取的设置，不代表所有会话状态都实时生效；preset 等会话级组合仍按会话冻结，换组合仍需新开会话。
 
 ## 约定
 
