@@ -4,7 +4,7 @@ DSH 插件：给**官方能力覆盖不到的委派路径**补一层默认路由
 
 0.6.0 起定位收窄：普通 `subagent` 的默认模型由 DSH 官方「子智能体」设置（`defaultModel`）提供，官方工具自己消费；本插件**不再拦截、不再注入、不再重选普通 subagent**，只保留 `subagent_fork`、workflow 子代理与「未记录路由的 continuation」三类兜底，以及顶层 `sandbox` 收窄。
 
-宿主依赖：DSH `0.3.x`（包内 `engines.dsh: ^0.3.0-rc.1`）。所有宿主调用都走公开或可观测的扩展点；默认路由通过可选的 `ctx.get('subagentModelSelection')?.defaultRoute()` 读取，服务缺失、返回 `undefined` 或抛错都只降级、不阻断委派。
+宿主依赖：DSH `>=0.3.0-rc.1`（包内 `engines.dsh: >=0.3.0-rc.1`；当前实测 `0.3.0-rc.1`，升级大版本前按 DSH 升级指南回归本插件）。所有宿主调用都走公开或可观测的扩展点；默认路由通过可选的 `ctx.get('subagentModelSelection')?.defaultRoute()` 读取，服务缺失、返回 `undefined` 或抛错都只降级、不阻断委派。
 
 - 权威设计：[`2026-12-13-dsh-0.3-plugin-compatibility-design.md`](../../docs/superpowers/specs/2026-12-13-dsh-0.3-plugin-compatibility-design.md)
 - 旧版设计（0.5.0 及以前的角色分档，已退役）：迁移说明见下文「版本历史」
@@ -90,6 +90,10 @@ dsh plugin --profile desktop add "https://github.com/huip1830-debug/dsh-extensio
 4. 旧配置卡写过的路由无法再在界面改回——请直接改官方设置页；`debug` 仍可在插件页切换。
 5. 更新后**完全退出并重启 DSH**，再刷新页面。
 
+## 从 0.6.0 升级到 0.7.0
+
+无配置字段变化、无 profile 迁移动作、无运行时行为变化，按上文「更新 → 完全退出重启 → 刷新页面」走一遍即可。本版只把版本门从 `engines.dsh: ^0.3.0-rc.1` 放宽为 `>=0.3.0-rc.1`，`0.3.0` 正式版与 `0.4+` 也落在声明范围内；退役字段仍是 schema 接受、运行忽略、激活时告警一次，`lib/routes.mjs` 只更新了头注释，运行代码未动。声明表达允许加载的范围，不代表逐版本已验证。
+
 ## 验证
 
 离线回归（不启动 DSH，覆盖本插件全部决策分支）：
@@ -107,7 +111,7 @@ stock 冒烟（干净 profile，不改 profile YAML）：
 3. 用 `subagent_fork` 派生一个子代理：在 `defaultModel` 与父路由不同的前提下，fork 子代理落在 `defaultModel`。
 4. 委派调用显式传 `provider` / `model` 时以调用参数为准。
 5. 配置 `sandbox: read-only` 后，新子代理的首个工具调用处于只读沙箱。
-6. 插件页显示 `0.6.0`；`debug` 打开后日志文件出现 `select` / `keep` 行。
+6. 插件页显示的版本号与包内 `version` 一致（`0.7.0`）；`debug` 打开后日志文件出现 `select` / `keep` 行。
 
 ## 已知坑与风险
 
@@ -131,6 +135,7 @@ stock 冒烟（干净 profile，不改 profile YAML）：
 
 | 版本 | 变化 |
 |---|---|
+| 0.7.0 | 版本门放宽：`engines.dsh` 从 `^0.3.0-rc.1` 改为 `>=0.3.0-rc.1`，覆盖 `0.3.0` 正式版与 `0.4+`；`lib/routes.mjs` 头注释同步为 roles 与顶层 `provider` / `model` / `reasoningEffort` 均已退役、默认路由只读官方 `defaultRoute()`；运行代码、配置与退役字段的接受/忽略/告警行为不变 |
 | 0.6.0 | 适配 DSH 0.3.x：删除 `hasModelSelectionPolicy` 与整个 `tools/execute` 注入；默认路由改由官方 `subagentModelSelection.defaultRoute()` 提供，仅兜底 fork / workflow / 未记录 continuation；`provider` / `model` / `reasoningEffort` / `force` / `injectDelegationDefaults` 退役（schema 接受、运行忽略、告警一次）；配置卡只留 `debug` 与迁移说明，删除模型目录请求与 remote 依赖；新增 `engines.dsh: ^0.3.0-rc.1` |
 | 0.5.0 | 退役 `roles` 角色分档：schema 保留、运行期忽略并告警一次；沙箱只保留顶层 `sandbox` |
 | 0.4.0 | `tools/execute` 注入增加 `model-selection-policy` 前置检查；`injectDelegationDefaults` 可关 |

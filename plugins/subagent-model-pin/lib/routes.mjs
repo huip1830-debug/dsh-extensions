@@ -1,11 +1,11 @@
 // Config helpers shared by the host half: sandbox-mode validation and the
 // volatile-reference reads.
 //
-// 0.5.0 retired the role table: routes no longer derive from the delegation
-// label. The label-driven `resolveRoute`/`validateRoles` pair is gone; the
-// default route is read straight from the top-level `provider`/`model`/
-// `reasoningEffort` fields, and the only sandbox narrowing left is the
-// top-level `sandbox` field.
+// 0.5.0 retired the roles table and 0.6.0 retired the top-level `provider` /
+// `model` / `reasoningEffort` route fields too: the schema still accepts them,
+// the runtime ignores them and warns once. The default route comes only from
+// the official `subagentModelSelection.defaultRoute()`; this file keeps just
+// the `sandbox` validation and the `readVolatile` reads.
 
 /** Sandbox modes the config may name; mirrors the host's closed union. */
 export const SANDBOX_MODES = ['read-only', 'workspace-write', 'danger-full-access']

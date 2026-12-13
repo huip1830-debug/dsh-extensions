@@ -649,10 +649,10 @@ test('debug toggles live: the log stays silent until the volatile flag is on', a
 
 // --- package manifest -------------------------------------------------------
 
-test('package.json: 0.6.0, engines.dsh ^0.3.0-rc.1, no api-remotes client inject', () => {
+test('package.json: 0.7.0, engines.dsh >=0.3.0-rc.1, no api-remotes client inject', () => {
   const manifest = JSON.parse(readFileSync(new URL('package.json', PLUGIN_ROOT), 'utf8'))
-  assert.equal(manifest.version, '0.6.0')
-  assert.deepEqual(manifest.engines, { dsh: '^0.3.0-rc.1' })
+  assert.equal(manifest.version, '0.7.0')
+  assert.deepEqual(manifest.engines, { dsh: '>=0.3.0-rc.1' })
   assert.equal(manifest.dsh.client.inject.includes('@deepseek-ai/dsh-api-remotes'), false)
   assert.ok(manifest.dsh.client.inject.includes('@deepseek-ai/dsh-client-locale'))
   assert.ok(manifest.files.includes('test.mjs'))
@@ -660,8 +660,8 @@ test('package.json: 0.6.0, engines.dsh ^0.3.0-rc.1, no api-remotes client inject
 
 test('package-lock.json is in sync with the package version', () => {
   const lock = JSON.parse(readFileSync(new URL('package-lock.json', PLUGIN_ROOT), 'utf8'))
-  assert.equal(lock.version, '0.6.0')
-  assert.equal(lock.packages[''].version, '0.6.0')
+  assert.equal(lock.version, '0.7.0')
+  assert.equal(lock.packages[''].version, '0.7.0')
 })
 
 // --- browser half -----------------------------------------------------------

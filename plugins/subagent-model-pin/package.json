@@ -1,12 +1,12 @@
 {
   "name": "subagent-model-pin",
-  "version": "0.6.0",
+  "version": "0.7.0",
   "private": true,
   "type": "module",
   "description": "DSH profile plugin: keeps the subagent route fallbacks the official capability does not cover (subagent_fork, workflow and unrecorded continuations) and an optional sandbox narrowing. The official subagent default-model setting is the source of truth for plain subagents; explicit provider/model on a delegation call still wins.",
   "license": "MIT",
   "engines": {
-    "dsh": "^0.3.0-rc.1"
+    "dsh": ">=0.3.0-rc.1"
   },
   "main": "./plugin.mjs",
   "exports": {
