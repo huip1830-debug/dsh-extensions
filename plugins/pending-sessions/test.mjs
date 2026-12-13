@@ -1266,8 +1266,8 @@ test('an empty status table projects nothing and keeps the one normal pill compo
 test('package manifest advertises the Host row, the client bundle and the patch', () => {
   const pkg = readJson('package.json')
   assert.equal(pkg.name, 'pending-sessions')
-  assert.equal(pkg.version, '0.6.0')
-  assert.equal(pkg.engines.dsh, '^0.3.0-rc.1')
+  assert.equal(pkg.version, '0.7.0')
+  assert.equal(pkg.engines.dsh, '>=0.3.0-rc.1')
   assert.equal(pkg.main, './plugin.mjs')
   assert.equal(pkg.exports['.'], './plugin.mjs')
   assert.equal(pkg.exports['./client'], './client.js')

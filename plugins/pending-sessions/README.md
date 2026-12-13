@@ -2,7 +2,7 @@
 
 DSH GUI 插件：**全局悬浮条**，列出等你处理的会话——阻塞等待（等批准 / 等回答 / 计划复核）与回合结束未读回复两类都算，并常显「运行中 / 等你处理 / 完成未读 / 全部空闲」四态。默认在右下角，可长按拖动换位；暂时不方便处理时一键收起，新待处理出现自动恢复。
 
-宿主依赖：DSH `0.3.x`（包内 `engines.dsh: ^0.3.0-rc.1`）。浮条的数据源 `uiSession.sessionStatus` 在 0.3 起是**独立客户端服务**，由 `@deepseek-ai/dsh-client-ui-session-status` 提供，已列进插件包的 `dsh.client.inject` 与运行时 `inject`。
+宿主依赖：DSH `>=0.3.0-rc.1`（包内 `engines.dsh: >=0.3.0-rc.1`；当前实测 `0.3.0-rc.1`，升级大版本前按 DSH 升级指南回归本插件）。浮条的数据源 `uiSession.sessionStatus` 在 0.3 起是**独立客户端服务**，由 `@deepseek-ai/dsh-client-ui-session-status` 提供，已列进插件包的 `dsh.client.inject` 与运行时 `inject`。
 
 - 权威设计：[`2026-11-05-pending-sessions-design.md`](../../docs/superpowers/specs/2026-11-05-pending-sessions-design.md)
 - 实施计划：[`2026-11-05-pending-sessions-plan.md`](../../docs/superpowers/plans/2026-11-05-pending-sessions-plan.md)
@@ -33,6 +33,8 @@ dsh plugin --profile desktop add "https://github.com/huip1830-debug/dsh-extensio
 装完在插件页启用，**完全退出并重启 DSH**（profile 层插件不支持热加载），再打开页面。Client 产物不进热加载：升级后还要**刷新页面**。升级 = 同地址重装，或 `dsh plugin --profile desktop update pending-sessions`；卸载 = 插件页移除，或 `dsh plugin --profile desktop remove pending-sessions`。
 
 从 0.5.0 升到 0.6.0：无配置字段变化、无 profile 迁移动作，按上面「更新 → 完全退出重启 → 刷新页面」走一遍即可。0.6.0 声明 `engines.dsh: ^0.3.0-rc.1`，在 0.2.x 上会被宿主在执行前拒绝加载；旧 DSH 用户先升级 DSH 再启用本插件。
+
+从 0.6.0 升到 0.7.0：无配置字段变化、无 profile 迁移动作、无运行时行为变化，按上面同一套「更新 → 完全退出重启 → 刷新页面」走一遍即可。本版只把版本门从 `engines.dsh: ^0.3.0-rc.1` 放宽为 `>=0.3.0-rc.1`，`0.3.0` 正式版与 `0.4+` 也落在声明范围内；声明表达允许加载的范围，不代表逐版本已验证。
 
 ## 使用
 
@@ -145,12 +147,13 @@ node plugins/pending-sessions/test.mjs
 - 清位置偏好：删除 `localStorage["pending-sessions/pill-position"]`，药丸回到右下角默认。
 - 以上都不影响已有会话；插件不写会话状态，卸载不清会话数据。
 - **回滚到 0.5.0 是已知故障，不是修复**：0.5.0 的运行时 `inject` 缺 `uiSession.sessionStatus`、包 `dsh.client.inject` 缺 `@deepseek-ai/dsh-client-ui-session-status`，在 DSH `0.3.x` 上浮条不挂载，`shell.overlay` 没有 occupant，跨会话待办提醒完全不可用。只有明确要回退到旧行为时才这么做，并在 profile 与台账标注「该版本在 DSH 0.3.x 上有已知故障」。
-- 0.6.0 在 0.2.x 上被 `engines.dsh` 拒绝加载；回滚 DSH 版本时本插件会随之不可用，属于已知版本门行为。
+- 0.7.0 在 0.2.x 上被 `engines.dsh` 拒绝加载；回滚 DSH 版本时本插件会随之不可用，属于已知版本门行为。
 
 ## 版本历史
 
 | 版本 | 要点 |
 |---|---|
+| `0.7.0` | 版本门放宽：`engines.dsh` 从 `^0.3.0-rc.1` 改为 `>=0.3.0-rc.1`，覆盖 `0.3.0` 正式版与 `0.4+`；运行代码与配置不变。 |
 | `0.6.0` | DSH 0.3 兼容：运行时 `inject` 补 `uiSession.sessionStatus`，包 `dsh.client.inject` 补 `@deepseek-ai/dsh-client-ui-session-status`；`start()` 失败只告警且不注册 slot，缺失服务检查覆盖嵌套服务；声明 `engines.dsh: ^0.3.0-rc.1`。无配置迁移。 |
 | `0.5.0` | 三色药丸：颜色表示最高优先级用户动作，脉冲表示仍有会话运行；分类计数与头部摘要。 |
 | `0.4.0` | 新待处理自动展开面板；基线快照与用户收起状态不展开。 |
