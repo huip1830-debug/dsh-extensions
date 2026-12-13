@@ -28,7 +28,7 @@ plugins/
 | [`dispatch-protocol`](plugins/dispatch-protocol/README.md) | 把派发纪律常驻注入系统提示词 + 子代理完成检查点 + 工具边界写入守卫（DSH 专属，不影响 Codex/OpenCode） |
 | [`git-board`](plugins/git-board/README.md) | 会话标题栏图标打开的项目同步与近期工作板（手动检查/同步，无自动探测；点击项目跳转工作区会话） |
 
-本次更新把 `pending-sessions` 0.6.0、`subagent-model-pin` 0.6.0 与 `dispatch-protocol` 0.27.0 的 `engines.dsh` 统一为 `^0.3.0-rc.1`：这三个插件要求 DSH 0.3.x，0.2.x 会在加载前被版本门拒绝。`git-board` 0.6.1 不在本次版本门变更内，版本声明未改。
+本次更新把 `pending-sessions` 0.7.0、`subagent-model-pin` 0.7.0、`dispatch-protocol` 0.28.0 与 `git-board` 0.7.0 的 `engines.dsh` 统一为 `>=0.3.0-rc.1`：`0.3.0-rc.1` 自身、`0.3.0` 正式版与 `0.4+` 都落在声明范围内，`0.2.x` 与 `0.3.0-rc.0` 会在加载前被版本门拒绝（`git-board` 本次首次加版本门）。当前实测版本是 `0.3.0-rc.1`；这条声明只表达「允许安装与加载的范围」，不等于每个未来版本都已经验证，升级大版本前请按 DSH 升级指南回归本插件。升级插件不会自动改写 profile：其他设备上残留旧配置的 profile，由激活告警、`verify-install.mjs --profile <profile>` 与各插件 README 的迁移步骤引导清理。
 
 ### 已归档（未安装、不进 CI）
 
