@@ -1,10 +1,13 @@
 {
   "name": "git-board",
-  "version": "0.6.1",
+  "version": "0.7.0",
   "private": true,
   "type": "module",
   "description": "DSH plugin: a session-header icon opens a project sync and recent-work board gathered from each session cwd, with no background probing and no prompt injection",
   "license": "MIT",
+  "engines": {
+    "dsh": ">=0.3.0-rc.1"
+  },
   "main": "./plugin.mjs",
   "exports": {
     ".": "./plugin.mjs",

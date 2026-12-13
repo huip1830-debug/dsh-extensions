@@ -72,11 +72,11 @@ export function normalizeProject({ path = '', realpath = null, seenAt = 0 } = {}
 }
 
 /**
- * 会话工作目录：宿主 0.2.x 的 `Session` 不暴露顶层 `cwd`，原始项目目录在
- * `session.header.cwd`（dsh-session `SessionHeader.cwd`）；旧宿主可能只有顶层
- * `session.cwd`，两种形状都读。读不到时返回空串，调用方按「无 cwd」跳过。
+ * 会话工作目录：原始项目目录在 `session.header.cwd`（dsh-session
+ * `SessionHeader.cwd`）；`0.3` 的 `Session` 只在 header 暴露 cwd，顶层没有
+ * `cwd`，不回退旧形状。读不到时返回空串，调用方按「无 cwd」跳过。
  * 纯函数：不读磁盘、不碰命令。
- * @param {{session?: {header?: {cwd?: string}, cwd?: string}}} agent
+ * @param {{session?: {header?: {cwd?: string}}}} agent
  * @returns {string}
  */
 export function sessionCwdOf(agent) {
@@ -84,9 +84,7 @@ export function sessionCwdOf(agent) {
   if (session === null || typeof session !== 'object') return ''
   const header = session.header
   const fromHeader = header !== null && typeof header === 'object' ? header.cwd : undefined
-  if (typeof fromHeader === 'string' && fromHeader.trim() !== '') return fromHeader
-  const legacy = session.cwd
-  return typeof legacy === 'string' && legacy.trim() !== '' ? legacy : ''
+  return typeof fromHeader === 'string' && fromHeader.trim() !== '' ? fromHeader : ''
 }
 
 /**

@@ -890,8 +890,8 @@ let currentDirectoryOf = null
 let workspaceListOf = null
 
 /**
- * 会话工作目录：原始目录来自 `session.header.cwd`（旧宿主回退 `session.cwd`），
- * 再用 `workingDirectory` 投影修正为当前目录。零网络、零 git 调用。
+ * 会话工作目录：原始目录来自 `session.header.cwd`（`0.3` 的 `Session` 只在
+ * header 暴露 cwd），再用 `workingDirectory` 投影修正为当前目录。零网络、零 git 调用。
  * @param {object} agent
  * @returns {string} 绝对路径；读不到时为空串
  */

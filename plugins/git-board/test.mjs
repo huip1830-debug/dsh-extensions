@@ -482,8 +482,9 @@ check('normalizeSnapshot passes autoCheck and sync through', () => {
 
 // 10. Host 采集：会话 cwd → 注册表 -----------------------------------------
 //
-// 宿主 0.2.x 的 Session 把原始目录放在 `session.header.cwd`（顶层没有 `cwd`）。
-// 0.1.0 只读 `agent.session.cwd`，于是永远采不到项目；这一节就是那条回归。
+// 宿主 0.3 的 Session 只在 `session.header.cwd` 暴露原始项目目录（顶层没有 `cwd`）。
+// 本节只读会话头：顶层 `session.cwd` 是 0.2 旧形状，不再回退；0.1.0 只读顶层的
+// 采集回归由这一节覆盖。
 
 function fakeCtx(workspaces = []) {
   const listeners = new Map()
@@ -556,9 +557,9 @@ function makeRepo(root, name) {
   return dir
 }
 
-check('sessionCwdOf reads session.header.cwd before the legacy session.cwd', () => {
+check('sessionCwdOf reads only session.header.cwd and ignores the legacy top-level cwd', () => {
   assert.equal(sessionCwdOf({ session: { header: { cwd: '/repo' }, cwd: '/legacy' } }), '/repo')
-  assert.equal(sessionCwdOf({ session: { cwd: '/legacy' } }), '/legacy')
+  assert.equal(sessionCwdOf({ session: { cwd: '/legacy' } }), '')
   assert.equal(sessionCwdOf({ session: { header: {} } }), '')
   assert.equal(sessionCwdOf({ session: null }), '')
   assert.equal(sessionCwdOf({}), '')
@@ -578,7 +579,7 @@ check('agent/created collects the repo recorded at session.header.cwd', async ()
   })
 })
 
-check('agent/created accepts the legacy session.cwd and skips non-repos', async () => {
+check('agent/created ignores a legacy session.cwd-only shape and skips non-repos', async () => {
   await inSandbox(async (root) => {
     const legacy = makeRepo(root, 'legacy-repo')
     const plain = join(root, 'plain')
@@ -591,7 +592,8 @@ check('agent/created accepts the legacy session.cwd and skips non-repos', async 
     app.emit('agent/created', {})
     app.dispose()
     const registry = readRegistry(join(root, 'git-board', 'registry.json'))
-    assert.deepEqual(registry.map((entry) => entry.path), [legacy])
+    assert.deepEqual(registry, [])
+    assert.equal(registry.some((entry) => entry.path === legacy), false)
   })
 })
 
@@ -898,6 +900,14 @@ check('a successful jump closes the board; a failure keeps it open', async () =>
   clientExports.store.close()
   clientExports.store.setNavigator(undefined)
   assert.equal(clientExports.store.navigator(), undefined)
+})
+
+// 14. package manifest -----------------------------------------------------
+
+check('package.json declares 0.7.0 and engines.dsh >=0.3.0-rc.1', () => {
+  const manifest = JSON.parse(readFileSync(new URL('./package.json', import.meta.url), 'utf8'))
+  assert.equal(manifest.version, '0.7.0')
+  assert.deepEqual(manifest.engines, { dsh: '>=0.3.0-rc.1' })
 })
 
 // 汇总 ---------------------------------------------------------------------

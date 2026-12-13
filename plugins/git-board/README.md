@@ -44,6 +44,8 @@ dsh plugin --profile desktop add "https://github.com/huip1830-debug/dsh-extensio
 
 升级 = 同一条地址重新安装，或 `dsh plugin --profile desktop update git-board`；卸载 = 插件页移除，或 `dsh plugin --profile desktop remove git-board`；回滚见「回滚」一节。
 
+本包声明 `engines.dsh: >=0.3.0-rc.1`：DSH `0.3.0-rc.1` 及以后（含 `0.3.0` 正式版与 `0.4+`）可安装加载，`0.2.x` 会在加载前被宿主按版本门拒绝。当前实测 `0.3.0-rc.1`；升级大版本前按 DSH 升级指南回归本插件。
+
 ## 用法
 
 入口三个，效果相同：
@@ -66,7 +68,7 @@ dsh plugin --profile desktop add "https://github.com/huip1830-debug/dsh-extensio
 | 每条 `/git-board` 命令（含弹层内部调用的 `snapshot`） | 先重扫一遍工作区列表，再补采调用方会话目录 |
 | `agent/created` | 新会话的 cwd |
 
-所以新装插件后不必等新会话：重启 DSH 后打开一次面板，所有 git 工作区就在清单里。会话 cwd 取自 `session.header.cwd`（宿主 0.2.x 的 Session 顶层没有 `cwd` 字段），旧宿主回退 `session.cwd`；会话内用 `working_directory` 切过目录时以当前目录为准。
+所以新装插件后不必等新会话：重启 DSH 后打开一次面板，所有 git 工作区就在清单里。会话 cwd 取自 `session.header.cwd`（`0.3` 的 `Session` 只在 header 暴露 cwd）；会话内用 `working_directory` 切过目录时以当前目录为准。
 
 子命令：
 
@@ -179,7 +181,7 @@ dsh plugin --profile desktop add "https://github.com/huip1830-debug/dsh-extensio
 | 采集（单目录） | `plugin.mjs#collectDirectory`，判断 `<目录>/.git` 是否存在并把条目归一化入表；工作区扫描与会话补采都走这里 |
 | 工作区扫描 | `plugin.mjs#scanWorkspaces`，读 `workspaceRegistry.list()`（内存投影）并对每个 `workspace.path` 做一次 `collectDirectory`；插件启动与每条命令各跑一次 |
 | 会话补采 | `plugin.mjs#collectProject`，`agent/created` 与每条命令共用：读会话 cwd 后交给 `collectDirectory` |
-| 会话 cwd | `lib/model.mjs#sessionCwdOf`，先 `session.header.cwd`（宿主 0.2.x），回退旧宿主的 `session.cwd`；宿主有 `workingDirectory` 服务时以会话当前目录为准 |
+| 会话 cwd | `lib/model.mjs#sessionCwdOf`，只读 `session.header.cwd`（`0.3` 的 `Session` 只在 header 暴露 cwd）；宿主有 `workingDirectory` 服务时以会话当前目录为准 |
 | 弹层 | `client.js#BoardDialog`，`createPortal` 自绘 + 焦点陷阱 + body 滚动锁 |
 | 工作区跳转 | `client.js#createNavigator` 组装 `match` / `jump` 经 store 交给弹层；`client.js#normalizeWorkspacePath` 与 `client.js#findWorkspaceByPath` 做精确 → 规范化匹配 |
 | 数据通道 | `client.js#SNAPSHOT_LINE` 调 `/git-board snapshot`；`plugin.mjs#success` 只在 `text` 里返回 `@@git-board:1@@` + JSON，无参回执走 `plugin.mjs#successText` |
@@ -226,12 +228,13 @@ dsh plugin --profile desktop add "https://github.com/huip1830-debug/dsh-extensio
 - 只关 Host 半区：`enabled: false`；重启后命令、工作区扫描、采集、注册表都停，图标会在首次命令失败后自动隐藏。
 - 只关同步：`sync: { enabled: false }`，profile 覆盖时抄全字段；面板退回只读，`/git-board sync` 返回「同步已关闭」。
 - 清掉采集数据：删除系统临时目录下的 `git-board/`（Windows 为 `%TEMP%\git-board`），注册表与诊断日志一并清空，用户项目无残留。
-- 退到旧版本：用旧提交的 Git 地址重新安装（本仓库不发 npm 包）。注意 `0.1.0` 的采集读错字段，退回去等于回到「面板永远是 0 个项目」的状态；退到 `0.6.0` 之前的版本只是少一行「打开」入口，看板其余功能不变。
+- 退到旧版本：用旧提交的 Git 地址重新安装（本仓库不发 npm 包）。注意 `0.1.0` 的采集读错字段，退回去等于回到「面板永远是 0 个项目」的状态；退到 `0.6.0` 之前的版本只是少一行「打开」入口，看板其余功能不变。退到 `0.6.1` 会失去 `engines.dsh` 版本门，在 `0.3.0-rc.1` 上仍可启动但声明失真，只作临时手段。
 
 ## 版本历史
 
 | 版本 | 要点 |
 |---|---|
+| `0.7.0` | 新增版本门 `engines.dsh: >=0.3.0-rc.1`，`0.2.x` 在加载前被拒绝；删除 `session.cwd` 旧宿主回退，会话 cwd 只读 `session.header.cwd`，`workingDirectory` 投影不变，采集行为与 0.6.1 一致。 |
 | `0.6.1` | 修复「打开」点击后不跳转：0.6.0 误用宿主的 `connectWorkspace`（只建/复用会话，不切主视图），改为 `openWorkspace`（`connectBlank` + `replaceMain` reveal），点「打开」现在真的切到目标工作区的主视图。 |
 | `0.6.0` | 项目行「操作」列最前新增「打开」：一键跳到该目录对应 DSH 工作区的会话（有会话复用、无会话新建空白会话，语义 = 宿主 `uiWorkspace.openWorkspace`），成功后关闭弹层、失败留在弹层用 error banner 说明原因；目录不在工作区列表时按钮禁用并提示，不自动登记工作区；`workspaces` / `uiWorkspace` 服务缺席时整列不渲染（fail-open，不动 `inject`，服务走 `ctx.get(...)`）；路径匹配先精确后规范化（`\` → `/`、去尾斜杠、盘符首字母大写），不做全串小写。 |
 | `0.5.1` | 修复深色主题下同步确认行主按钮「白底白字、文字不可见」：配色改用与主按钮底色成对翻转的 `--dsw-alias-label-primary-foreground`（原来用的 `--dsw-alias-label-on-color` 在两个主题里恒为白色，而深色主题主按钮底色是近白 `bluish-50`），hover 时边框跟着底色走；错误/告警文字改用 `--dsw-alias-state-error-primary`（原 `--dsw-alias-label-error` 在当前宿主主题里没有定义，红色从未生效）。 |
