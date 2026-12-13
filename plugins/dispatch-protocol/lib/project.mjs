@@ -56,7 +56,7 @@ export const DEFAULT_PROJECT_MODE = 'auto'
  *
  * 只相对会话 cwd（spec §3.1）：绝对路径允许落在 cwd 内，落在 cwd 外或含
  * `..` 逃逸的一律按「归一化失败」处理（返回 undefined → `'full'`）。
- * @param cwd - 会话工作目录（`session.cwd ?? session.header.cwd`）。
+ * @param cwd - 会话工作目录（`session.header.cwd`，创建时原始项目目录）。
  * @param markerPath - 配置里的 cwd 相对路径。
  * @returns 绝对路径，或 undefined。
  */
@@ -161,7 +161,7 @@ function readPolicyDocument(file) {
  * 字段级 fail-open：某字段类型/内容非法 → 该字段不出现，其它字段与 mode 不受
  * 影响；整个文件坏/缺失 → 回落默认档 `auto`（无法判定 cwd / 路径配置错误时
  * 仍是 `full`）。永不抛错。
- * @param cwd - 会话工作目录（`session.cwd ?? session.header.cwd`）。
+ * @param cwd - 会话工作目录（`session.header.cwd`，创建时原始项目目录）。
  * @param projectSwitch - 已解析的 `projectSwitch` 段；缺省用默认值。
  * @returns `{ mode, rules?, allowlist? }`。
  */
@@ -203,7 +203,7 @@ export function readProjectPolicy(cwd, projectSwitch) {
  *
  * 0.15.0 起是 `readProjectPolicy(...).mode` 的薄封装：导出保留，0.13 调用面与
  * 可观察行为（含记忆化）不变。
- * @param cwd - 会话工作目录（`session.cwd ?? session.header.cwd`）。
+ * @param cwd - 会话工作目录（`session.header.cwd`，创建时原始项目目录）。
  * @param projectSwitch - 已解析的 `projectSwitch` 段；缺省用默认值。
  * @returns `'full' | 'shadow' | 'auto' | 'off'`，任何异常都回落 `'full'`。
  */
@@ -228,7 +228,7 @@ export function readProjectMode(cwd, projectSwitch) {
  * - 失败：`{ ok: false, reason: 'invalid-cwd' | 'invalid-path' | 'write-failed', error? }`
  *   非法档位同样按 `invalid-path` 返回（契约只给这三个 reason；命令层已先挡
  *   非法档位，这里只是防御）。
- * @param cwd - 会话工作目录（`session.cwd ?? session.header.cwd`）。
+ * @param cwd - 会话工作目录（`session.header.cwd`，创建时原始项目目录）。
  * @param projectSwitch - 已解析的 `projectSwitch` 段；缺省用默认值。
  * @param mode - `'off' | 'auto' | 'shadow' | 'full'`。
  * @returns 写入结果，见上。

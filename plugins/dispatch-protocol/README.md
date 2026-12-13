@@ -49,6 +49,8 @@ dsh plugin --profile desktop add "https://github.com/huip1830-debug/dsh-extensio
 
 **从 0.26.0 升级到 0.27.0**：`engines.dsh` 门要求 DSH `^0.3.0-rc.1`，更旧的 DSH 会在加载前拒绝本插件而不是运行期断裂；升级顺序是先升级 DSH，再更新插件并**完全退出重启**。升级工具的可见性改用宿主 `AgentToolRegistry`（`@deepseek-ai/dsh-tools/pipeline`）：不再使用已被移除的 `ctx.tools.register(definition, { when })`，可见性从「加载时一次性判定」变成按 Agent 刷新（加载时的历史 Agent、`agent/created`、preset 切换、`agent/pre-step`、`/dispatch` 与升级工具写档成功）。配置字段与 `/dispatch` 参数没有变化；旧会话在当前步骤已声明的工具表不追改，下一步重新准备时生效。
 
+**从 0.27.0 升级到 0.28.0**：`engines.dsh` 与 `@deepseek-ai/dsh-tools` 的 peer 声明从 `^0.3.0-rc.1` 改为 `>=0.3.0-rc.1`，覆盖 `0.3.0-rc.1` 之后的正式版与 0.4+（`0.2.x` 仍在加载前被拒）；devDependency 保持 `^0.3.0-rc.1` 作为测试基线，lockfile 由 npm 重算、依赖版本不变。同时删除只为 0.2 宿主存在的回退分支：会话工作目录与创建时间只读 `session.header.cwd` / `session.header.createdAt`，不再回退到顶层 `session.cwd` / `session.createdAt`；宿主缺 `ctx.tools.include` 时不再静默跳过，而是在同一 `try/catch` 内 warn 一次并只放弃升级工具。当前实测 `0.3.0-rc.1`，行为不变（该宿主本来就只在 header 暴露这两个字段）；配置字段与 `/dispatch` 参数无变化。
+
 ## 四档与项目策略
 
 | 档位 | 提示词段 | 写入守卫 | 完成检查点 | 观测行 |
@@ -112,8 +114,8 @@ dsh plugin --profile desktop add "https://github.com/huip1830-debug/dsh-extensio
 
 - **判定顺序**：① 名单内 → 放行且不写日志；② `dispatch/override.json` 有效 → 放行，日志 `reason: 'override'`；③ 否则拒绝，`reason` 为 `no-override` / `stale` / `invalid`；`mode: shadow` 只记日志（`lib/write-policy.mjs#evaluateWritePolicy`）。
 - **豁免**：没有 `agent`；子代理（`session.header.origin === 'subagent'`）；工具不在 `writePolicy.tools`；参数里既无 `file_path` 也无 `path`。子代理放行是有意的——派发要的正是它在 `src` / `tests` / `scripts` 里写。
-- **路径口径**：`\` → `/`、去 `./`、折叠 `..`；相对路径相对 `session.cwd ?? header.cwd`，绝对路径先转 cwd 相对，cwd 外一律视为不在名单；名单大小写不敏感，带尾 `/` 按前缀匹配，无尾 `/` 按词边界（`lib/write-policy.mjs#normalizePath`、`lib/write-policy.mjs#isAllowedPath`）。
-- **override 是唯一凭据**：默认 `<cwd>/dispatch/override.json`；schema 为 `{"reason":"…","source":"…","createdAt":"…"}`，代码只校验 `reason` 非空；有效 = JSON 可解析 + `reason` 非空 + **本会话写下**（`mtimeMs >= (session.createdAt ?? header.createdAt)`），新会话必须重写；取不到会话开始时间时跳过新鲜度判断（fail-open，日志 `override-unbounded`，`lib/write-policy.mjs#readOverride`）。
+- **路径口径**：`\` → `/`、去 `./`、折叠 `..`；相对路径相对 `session.header.cwd`（创建时原始项目目录），绝对路径先转 cwd 相对，cwd 外一律视为不在名单；名单大小写不敏感，带尾 `/` 按前缀匹配，无尾 `/` 按词边界（`lib/write-policy.mjs#normalizePath`、`lib/write-policy.mjs#isAllowedPath`）。
+- **override 是唯一凭据**：默认 `<cwd>/dispatch/override.json`；schema 为 `{"reason":"…","source":"…","createdAt":"…"}`，代码只校验 `reason` 非空；有效 = JSON 可解析 + `reason` 非空 + **本会话写下**（`mtimeMs >= session.header.createdAt`），新会话必须重写；取不到会话开始时间时跳过新鲜度判断（fail-open，日志 `override-unbounded`，`lib/write-policy.mjs#readOverride`）。
 - **只拦 `write` / `edit` 的参数路径**：`pwsh` 里的 `Set-Content` / `Remove-Item` 不拦，只在观测口径里计为写入。
 - **fail-open**：守卫内部异常一律按放行处理，日志写失败也不影响调用；拒绝串说清「拦了什么、不在哪份名单」，并给两条出路——派给执行批，或按用户明确授权先写 override 再重试（`lib/write-policy.mjs#renderDenyText`）。
 
@@ -255,6 +257,7 @@ dsh plugin --profile desktop add "https://github.com/huip1830-debug/dsh-extensio
 
 | 版本 | 要点 |
 |---|---|
+| `0.28.0` | 版本声明收紧为 `>=0.3.0-rc.1`：`engines.dsh` 与 `@deepseek-ai/dsh-tools` 的 peer 改为 `>=`，devDependency 保持 `^0.3.0-rc.1`，lockfile 由 npm 重算、依赖版本不变。删除只为 0.2 宿主存在的回退：会话工作目录与创建时间只读 `session.header.cwd` / `session.header.createdAt`（不再回退顶层字段，不升级成 effective 目录），宿主缺 `ctx.tools.include` 时改为在同一 `try/catch` 内 warn 一次并只放弃升级工具。行为在 `0.3.0-rc.1` 上不变。 |
 | `0.27.0` | 适配 DSH 0.3：升级工具改用宿主 `AgentToolRegistry`（`@deepseek-ai/dsh-tools/pipeline`，先 `register` 再 `ctx.tools.include`，按 Agent `set`），不再使用已移除的 `ctx.tools.register(definition, { when })`，也不保留无条件注册回退；可见性刷新覆盖历史 Agent、`agent/created`、preset、`agent/pre-step`、`/dispatch` 与升级工具写档成功；新增 `engines.dsh: ^0.3.0-rc.1`、`@deepseek-ai/dsh-tools` 的 peer + dev 声明与 `package-lock.json`；`verify-install.mjs` 的 `whitelist-mode` / `route-coverage` 改以官方 `defaultModel` 为真相源，不再拿退役的 model-pin 顶层路由做基准。 |
 | `0.26.0` | 规则 5 补「提交前不得清理 `dispatch/`」：`dispatch/protocol.json` 是项目激活/策略文件，整目录删除（含 `git clean -fdx`）会把项目降回 `auto`；README 已知坑同步，补回归断言。 |
 | `0.25.0` | spike 工具化：新增 `dispatch-spike` preset（只读文件工具 + `tool-bash` / `tool-pwsh` 双挂）与 `subagent_spike` 工具（`modelSelection: false` + 钉死 stock 路由），`readonlySandbox.presets` 默认收窄两个 preset；label 前缀契约退役（roles 表在 model-pin 0.5.0 同步退役，不再有任何机制消费 label）；`DEFAULT_FOOTER` / 规则 1 / business 预设改指 `subagent_spike`；`writePolicy.delegationTools` 默认加 `subagent_spike`；`verify-install.mjs` 退役 `route-alignment`，改为 `route-coverage`（WARN）+ `roles-migration` / `presets-override` / `spike-tool` 检查。 |

@@ -43,16 +43,17 @@
 // and Claude Code, where this DSH-specific delegation discipline does not
 // apply.
 //
-// Extension points (installed dsh 0.2.1-rc.2):
+// Extension points (installed dsh 0.3.0-rc.1):
 //   - `ctx.systemPrompt.section({ name, order, text, interpolate })`
 //   - `ctx.tools.guard(fn)` — sync and monotonic; a returned string rejects that
 //     one call and the model sees `Error: <reason>` while the turn continues.
 //     Registered as `ctx.effect(() => ctx.tools.guard(guard))` so the disposer
 //     removes it with the plugin.
 //   - `ctx.tools.include(registry)` + `AgentToolRegistry.set(agent, names)` —
-//     0.27.0 conditional visibility (the `{ when }` option of
-//     `ctx.tools.register` was removed in 0.2.3-alpha.2). `AgentToolRegistry`
-//     comes from `@deepseek-ai/dsh-tools/pipeline` and is shared with the host.
+//     conditional visibility. `0.3.0-rc.1` provides `AgentToolRegistry` and
+//     `ctx.tools.include`, but no `{ when }` option on `ctx.tools.register`.
+//     `AgentToolRegistry` comes from `@deepseek-ai/dsh-tools/pipeline` and is
+//     shared with the host.
 //   - `agent/created({ agent })` — subagent children carry
 //     `session.header.parentSession` and `origin === 'subagent'`.
 //   - `subagent/end(info)` — settlement; `stopReason` says how it ended.
@@ -401,13 +402,14 @@ function readArgumentPath(args) {
 /**
  * 读会话开始时间（毫秒），用于 override 新鲜度判断。
  *
- * 宿主两个版本分别放在 `session.createdAt` 与 `session.header.createdAt`；取不到
- * 就返回 undefined，判定退化为 fail-open（仍记 `reason: override-unbounded`）。
+ * 只读 `session.header.createdAt`：0.3 宿主的 `Session` 在 header 之外不暴露创建
+ * 时间。取不到就返回 undefined，判定退化为 fail-open（仍记
+ * `reason: override-unbounded`）。
  * @param session - the agent's session handle.
  * @returns epoch milliseconds, or undefined.
  */
 function readSessionStart(session) {
-  const start = session?.createdAt ?? session?.header?.createdAt
+  const start = session?.header?.createdAt
   return typeof start === 'number' && Number.isFinite(start) ? start : undefined
 }
 
@@ -442,7 +444,7 @@ function makeGuard(config) {
       const file = readArgumentPath(exec?.arguments)
       if (file === undefined) return undefined
 
-      const cwd = session?.cwd ?? session?.header?.cwd
+      const cwd = session?.header?.cwd
       // 0.13.0 项目级开关（spec §3.3）：`off` 直接放行（只留一条决定日志），
       // `shadow` 让判定照跑但不返回拒绝串。0.16.0 起 `auto` 同样放行（默认档，
       // 不写日志）。模式判定 fail-open，读不到标记文件不再等于 full。
@@ -535,7 +537,7 @@ function registerCommand(ctx, config, refreshAgent = () => {}) {
   const handler = ({ agent, rawInput } = {}) => {
     try {
       const session = agent?.session
-      const cwd = session?.cwd ?? session?.header?.cwd
+      const cwd = session?.header?.cwd
       if (typeof cwd !== 'string' || cwd.trim() === '') {
         return { kind: 'error', text: '无法确定会话工作目录' }
       }
@@ -642,7 +644,7 @@ function upgradeVisibility(agent, config) {
   try {
     const session = agent?.session
     if (session?.header?.origin === 'subagent') return []
-    const cwd = session?.cwd ?? session?.header?.cwd
+    const cwd = session?.header?.cwd
     if (typeof cwd !== 'string' || cwd.trim() === '') return []
     return readProjectPolicy(cwd, config.projectSwitch).mode === 'auto' ? [UPGRADE_TOOL_NAME] : []
   } catch {
@@ -657,9 +659,11 @@ function upgradeVisibility(agent, config) {
  * 注册顺序固定为 `new AgentToolRegistry()` → `registry.register(definition)` →
  * `ctx.tools.include(registry)` → 按 Agent `set(agent, names)`：先注册再 include，
  * 让同名冲突或环在加载期失败；两个 disposer 都交给 `ctx.effect`，插件卸载时一并
- * 移除。`ctx.tools.register(definition, { when })` 的 `when` 在 0.2.3-alpha.2 已
- * 移除，本函数**不得**退回无条件 `ctx.tools.register`：注册或 include 失败时只
- * 放弃升级工具（warn 一次），提示段、写入守卫、检查点、只读沙箱继续注册。
+ * 移除。`0.3.0-rc.1` 只提供 `AgentToolRegistry` 与 `ctx.tools.include`：
+ * `ctx.tools.register(definition, { when })` 不是可用契约，本函数**不得**退回
+ * 无条件 `ctx.tools.register`。`include` 缺失或注册失败都会在同一 `try/catch`
+ * 内抛出并只放弃升级工具（warn 一次），提示段、写入守卫、检查点、只读沙箱继续
+ * 注册。
  *
  * 可见性刷新时机（spec §6.3）：插件加载时 `agents.list()` 的历史 Agent、
  * `agent/created`、`session/event` 的 `agent-preset/selected`、`agent/pre-step`；
@@ -690,7 +694,7 @@ function registerUpgradeTool(ctx, config) {
       if (args?.confirmed !== true) throw new Error('user confirmation is required')
       const agent = exec?.agent
       const session = agent?.session
-      const cwd = session?.cwd ?? session?.header?.cwd
+      const cwd = session?.header?.cwd
       if (typeof cwd !== 'string' || cwd.trim() === '') {
         throw new Error('cannot determine the session working directory')
       }
@@ -713,7 +717,6 @@ function registerUpgradeTool(ctx, config) {
   }
   let registry
   try {
-    if (typeof ctx?.tools?.include !== 'function') return noRefresh
     registry = new AgentToolRegistry()
     ctx.effect(() => registry.register(definition), 'dispatch-protocol: upgrade tool')
     ctx.effect(() => ctx.tools.include(registry), 'dispatch-protocol: upgrade tool registry')
@@ -860,7 +863,7 @@ export function apply(ctx, rawConfig) {
     text: (context) => {
       try {
         const session = context?.agent?.session
-        const cwd = session?.cwd ?? session?.header?.cwd
+        const cwd = session?.header?.cwd
         const projectPolicy = readProjectPolicy(cwd, config.projectSwitch)
         if (projectPolicy.mode === 'off') return ''
         // 0.16.0：auto 只给根代理注入提级提示——子代理没有用户可问，拿到这段
@@ -986,7 +989,7 @@ function registerReminders(ctx, config) {
     // 留一条 suppressed 决定——「没触发」与「触发后被静默」必须可区分。0.16.0
     // 的 `auto` 同样不投递，但它是默认档，不写 suppressed 行（与 off 的唯一差别）。
     // `empty` 保持既有语义：队列非空（上方已置 false）。
-    const parentCwd = parent?.session?.cwd ?? parent?.session?.header?.cwd
+    const parentCwd = parent?.session?.header?.cwd
     const parentMode = readProjectMode(parentCwd, config.projectSwitch)
     if (parentMode === 'off' || parentMode === 'auto') {
       if (parentMode === 'off') {
@@ -1062,7 +1065,7 @@ function registerReminders(ctx, config) {
     if (!observation.enabled || observation.dir === false || !isRootAgent) return
     if (!Number.isInteger(turn)) return
     try {
-      const cwd = target?.session?.cwd ?? target?.session?.header?.cwd
+      const cwd = target?.session?.header?.cwd
       if (typeof cwd !== 'string' || cwd === '') return
       // 0.13.0 项目级开关（spec §3.3）：`off` 的项目不写 jsonl、也不建目录。
       // 0.16.0 的 `auto` 同样不写：没有派发纪律的回合不是观测对象。

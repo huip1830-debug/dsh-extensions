@@ -8,7 +8,7 @@
 //   - `agent/created` / `subagent/end` (root event bus)
 //   - `agent.ctx.on('agent/turn-stopping')` + `agent.steer` (checkpoint)
 //   - `session.snapshotEvents()` (committed `tool/call` records)
-//   - `session.cwd` / `session.createdAt` (write-policy path and freshness)
+//   - `session.header.cwd` / `session.header.createdAt` (write-policy path and freshness)
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import {
@@ -1168,7 +1168,7 @@ test('a valid override without a session timestamp is allowed as override-unboun
     plugin.apply(h.ctx, { log })
     // A minimal agent with no `createdAt` anywhere: the freshness check has no
     // anchor, so it is skipped (fail-open) and the log says why.
-    const root = { session: { id: 'session-policy-unbounded', header: { origin: 'root' }, cwd: fullProject(dir) } }
+    const root = { session: { id: 'session-policy-unbounded', header: { origin: 'root', cwd: fullProject(dir) } } }
 
     const overrideDir = join(dir, 'dispatch')
     mkdirSync(overrideDir, { recursive: true })
@@ -1624,18 +1624,18 @@ test('0.13.0/0.16.0: the prompt section text is a per-cwd function', () => {
     assert.equal(typeof h.sections[0].text, 'string', 'the harness still exposes an evaluated string')
     const section = h.rawSections[0]
     assert.equal(typeof section.text, 'function', 'off is decided per assemble, not at load time')
-    assert.equal(section.text({ agent: { session: { cwd: fullCwd } } }), config.text,
+    assert.equal(section.text({ agent: { session: { header: { cwd: fullCwd } } } }), config.text,
       'full keeps the rules')
-    assert.equal(section.text({ agent: { session: { cwd: autoCwd } } }), AUTO_TEXT,
+    assert.equal(section.text({ agent: { session: { header: { cwd: autoCwd } } } }), AUTO_TEXT,
       'auto injects only the escalation hint')
-    assert.equal(section.text({ agent: { session: { cwd: autoCwd, header: { origin: 'subagent' } } } }), '',
+    assert.equal(section.text({ agent: { session: { header: { cwd: autoCwd, origin: 'subagent' } } } }), '',
       'auto injects nothing for a subagent')
-    assert.equal(section.text({ agent: { session: { cwd: shadowCwd } } }), config.text,
+    assert.equal(section.text({ agent: { session: { header: { cwd: shadowCwd } } } }), config.text,
       'shadow keeps the rules and only changes the write guard')
-    assert.equal(section.text({ agent: { session: { cwd: offCwd } } }), '',
+    assert.equal(section.text({ agent: { session: { header: { cwd: offCwd } } } }), '',
       'off drops the section text so the prompt layer discards it')
     assert.equal(section.text({ agent: { session: { header: { cwd: offCwd } } } }), '',
-      'the session header cwd is the fallback')
+      'the session header cwd is the only working-directory source')
     assert.equal(section.text({}), config.text, 'a context without a session falls back to the rules')
   } finally {
     rmSync(dir, { recursive: true, force: true })
@@ -1765,7 +1765,7 @@ test('0.14.0: the /dispatch command writes all four modes and reports the relati
 })
 
 test('0.14.0: the /dispatch command queries the current mode with no argument', () => {
-  // §5：无参查询；`session.header.cwd` 是 cwd 的回落。
+  // §5：无参查询；`session.header.cwd` 是唯一工作目录来源。
   const dir = mkdtempSync(join(tmpdir(), 'dispatch-protocol-command-query-'))
   try {
     const h = harness()
@@ -2775,7 +2775,7 @@ test('0.15.0: the prompt section switches to the business preset by rules', () =
     plugin.apply(h.ctx, {})
     const section = h.rawSections[0]
     const config = resolveConfig({})
-    const context = cwd => ({ agent: { session: { cwd } } })
+    const context = cwd => ({ agent: { session: { header: { cwd } } } })
 
     const businessText = section.text(context(businessCwd))
     const expected = [
@@ -2975,7 +2975,7 @@ test('0.16.0: a project with no marker defaults to auto and does not enforce', (
     assert.equal(existsSync(log), false, 'auto writes no decision line')
 
     const section = h.rawSections[0]
-    assert.equal(section.text({ agent: { session: { cwd } } }), AUTO_TEXT,
+    assert.equal(section.text({ agent: { session: { header: { cwd } } } }), AUTO_TEXT,
       'the auto prompt is the frozen escalation hint')
     assert.match(AUTO_TEXT, /dispatch_upgrade_full/, 'the hint names the upgrade tool')
     assert.match(AUTO_TEXT, /每需求最多问一次/, 'the hint bounds the asking')
@@ -3235,20 +3235,151 @@ test('0.27.0: a failing include warns once and abandons only the upgrade tool', 
   assert.equal(h.guards.length, 1, 'the write guard still registers')
   assert.equal(typeof h.ctx.tools.register, 'undefined', 'no unconditional fallback registration')
 
-  // A host without `tools.include` (older than the AgentToolRegistry contract)
-  // degrades the same way instead of throwing at load.
+  // A host that does not expose `tools.include` lacks the capability the tool
+  // needs; the throw happens inside the same try/catch, so it degrades the same
+  // way instead of failing plugin load.
   const old = harness()
   delete old.ctx.tools.include
-  assert.doesNotThrow(() => plugin.apply(old.ctx, quiet))
-  assert.equal(old.included.length, 0)
-  assert.equal(old.sections.length, 1)
+  assert.doesNotThrow(() => plugin.apply(old.ctx, quiet), 'a missing include must not fail plugin load')
+  assert.equal(old.included.length, 0, 'nothing was included')
+  assert.equal(old.warnings.filter(line => /upgrade tool unavailable/.test(line)).length, 1,
+    'the missing host capability is diagnosed exactly once')
+  assert.equal(old.sections.length, 1, 'the prompt section still registers')
+  assert.equal(old.commands.length, 1, 'the /dispatch command still registers')
+  assert.equal(old.guards.length, 1, 'the write guard still registers')
 })
 
-test('0.27.0: the package declares the 0.3 host contract and ships a lockfile', () => {
+test('0.28.0: a legacy top-level session.cwd is never read', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'dispatch-protocol-legacy-cwd-'))
+  try {
+    const offCwd = join(dir, 'off')
+    mkdirSync(offCwd, { recursive: true })
+    writeProjectMarker(offCwd, '{"mode":"off"}')
+    const autoCwd = join(dir, 'auto')
+    mkdirSync(autoCwd, { recursive: true })
+    writeProjectMarker(autoCwd, '{"mode":"auto"}')
+    const fullCwd = join(dir, 'full')
+    mkdirSync(fullCwd, { recursive: true })
+    writeProjectMarker(fullCwd, '{"mode":"full"}')
+
+    // The legacy-only shape puts the working directory on the session instead of
+    // its header. 0.3 hosts never produce it, so no mechanism may read it.
+    const legacyAgent = (id, cwd) => ({ session: { id, header: { origin: 'root' }, cwd } })
+
+    // 1) write guard: no header cwd means no project policy, so the write is
+    //    denied even though the legacy cwd names an `off` project.
+    const guardHarness = harness()
+    plugin.apply(guardHarness.ctx, {
+      log: false,
+      writePolicy: { overridePath: join(dir, 'absent-override.json') },
+    })
+    assert.equal(typeof guardHarness.guard({
+      agent: legacyAgent('session-legacy-guard', offCwd), name: 'write', arguments: { file_path: 'src/x.ts' },
+    }), 'string', 'the guard never falls back to the legacy session.cwd')
+
+    // 2) prompt section: the full text is injected instead of the legacy `off`
+    //    project's empty section.
+    const promptHarness = harness()
+    plugin.apply(promptHarness.ctx, {})
+    assert.equal(promptHarness.rawSections[0].text({ agent: { session: { cwd: offCwd } } }), resolveConfig({}).text,
+      'the prompt section never falls back to the legacy session.cwd')
+
+    // 3) upgrade tool: invisible without a header cwd, even in an auto project.
+    const toolHarness = harness()
+    plugin.apply(toolHarness.ctx, quiet)
+    const invisible = legacyAgent('session-legacy-tool', autoCwd)
+    toolHarness.created(invisible)
+    assert.equal(registryOf(toolHarness).get('dispatch_upgrade_full', invisible), undefined,
+      'the upgrade tool never falls back to the legacy session.cwd')
+
+    // 4) /dispatch: the command cannot resolve a working directory.
+    const commandHarness = harness()
+    plugin.apply(commandHarness.ctx, quiet)
+    assert.deepEqual(runCommand(commandHarness, '', legacyAgent('session-legacy-command', offCwd)),
+      { kind: 'error', text: '无法确定会话工作目录' },
+      'the command never falls back to the legacy session.cwd')
+
+    // 5) execute: the tool definition refuses the same shape.
+    const visible = toolHarness.main('agent-legacy-visible', [], {}, 'session-legacy-visible', autoCwd)
+    toolHarness.created(visible)
+    const definition = registryOf(toolHarness).get('dispatch_upgrade_full', visible)
+    assert.ok(definition, 'a header-cwd auto agent still sees the tool')
+    await assert.rejects(
+      definition.execute({ confirmed: true }, { agent: legacyAgent('session-legacy-execute', autoCwd) }),
+      /cannot determine the session working directory/,
+      'execute never falls back to the legacy session.cwd')
+
+    // 6) checkpoint: an `auto` project would suppress the reminder; without a
+    //    header cwd the parent is judged as full and the reminder is delivered.
+    const checkpointHarness = harness()
+    plugin.apply(checkpointHarness.ctx, quiet)
+    const parent = checkpointHarness.main('parent-legacy-checkpoint', [], {}, 'session-legacy-checkpoint', autoCwd)
+    parent.session.cwd = parent.session.header.cwd
+    delete parent.session.header.cwd
+    checkpointHarness.created(parent)
+    checkpointHarness.created(checkpointHarness.child('child-legacy-checkpoint', 'session-legacy-checkpoint', '实现 X', [
+      call(1, 'write', { file_path: 'a.ts' }),
+    ]))
+    checkpointHarness.ended({ childId: 'child-legacy-checkpoint', stopReason: 'completed' })
+    checkpointHarness.turnStopping(parent, 1)
+    assert.equal(parent.messages.length, 1,
+      'the checkpoint is delivered as full, not suppressed by the legacy cwd')
+    assert.match(parent.messages[0].text, /child-legacy-checkpoint/)
+
+    // 7) observation: a full project would receive a row; the legacy cwd is not
+    //    used, so no jsonl is written.
+    const observeHarness = harness()
+    plugin.apply(observeHarness.ctx, { log: false })
+    const observer = observeHarness.main('parent-legacy-observe', [call(1, 'edit', { file_path: 'a.ts' })], {},
+      'session-legacy-observe', fullCwd)
+    observer.session.cwd = observer.session.header.cwd
+    delete observer.session.header.cwd
+    observeHarness.created(observer)
+    observeHarness.turnStopping(observer, 1)
+    assert.equal(existsSync(join(fullCwd, 'dispatch', 'runs')), false,
+      'the observer never falls back to the legacy session.cwd')
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test('0.28.0: a legacy top-level session.createdAt never anchors override freshness', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'dispatch-protocol-legacy-createdat-'))
+  try {
+    const log = join(dir, 'decisions.jsonl')
+    const cwd = fullProject(dir)
+    const h = harness()
+    plugin.apply(h.ctx, { log })
+    // The header carries the cwd but no createdAt; the top-level value is in the
+    // future, so reading it would call the override stale.
+    const agent = {
+      session: { id: 'session-legacy-start', header: { origin: 'root', cwd }, createdAt: Date.now() + 600_000 },
+    }
+
+    const overrideFile = join(dir, 'dispatch', 'override.json')
+    writeFileSync(overrideFile, JSON.stringify({ reason: '用户要求直接修这 4 行' }))
+    assert.equal(h.guard({ agent, name: 'edit', arguments: { file_path: 'src/x.ts' } }), undefined,
+      'a legacy createdAt leaves the freshness check without an anchor')
+    let [row] = readRows(log).slice(-1)
+    assert.equal(row.decision, 'allowed')
+    assert.equal(row.reason, 'override-unbounded', 'the override is unbounded, never stale')
+
+    rmSync(overrideFile)
+    assert.equal(typeof h.guard({ agent, name: 'edit', arguments: { file_path: 'src/x.ts' } }), 'string',
+      'without an anchor and without an override the write is still denied')
+    ;[row] = readRows(log).slice(-1)
+    assert.equal(row.reason, 'no-override', 'no override is no-override, not stale')
+    assert.ok(readRows(log).every(entry => entry.reason !== 'stale'), 'the legacy timestamp never produces stale')
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test('0.28.0: the package declares the 0.3 host contract and ships a lockfile', () => {
   const manifest = JSON.parse(readFileSync(new URL('./package.json', import.meta.url), 'utf8'))
-  assert.equal(manifest.version, '0.27.0')
-  assert.equal(manifest.engines?.dsh, '^0.3.0-rc.1', 'the host gates old DSH versions before load')
-  assert.equal(manifest.peerDependencies?.['@deepseek-ai/dsh-tools'], '^0.3.0-rc.1',
+  assert.equal(manifest.version, '0.28.0')
+  assert.equal(manifest.engines?.dsh, '>=0.3.0-rc.1', 'the host gates old DSH versions before load')
+  assert.equal(manifest.peerDependencies?.['@deepseek-ai/dsh-tools'], '>=0.3.0-rc.1',
     'the peer declaration shares the host instance')
   assert.equal(manifest.devDependencies?.['@deepseek-ai/dsh-tools'], '^0.3.0-rc.1',
     'the dev declaration supplies the independent-test copy')
@@ -4079,10 +4210,11 @@ function harness(options = {}) {
      * A live top-level agent with its own hook scope and session log.
      * `sessionId` defaults to `id`; pass a distinct value to model a host where
      * the agent handle and the session it belongs to are not the same string.
-     * `cwd` feeds the observation rows and the write-policy path judgement
-     * (absent = observation skips and the guard cannot resolve control-plane
-     * prefixes); `createdAt` is the session start the override freshness check
-     * compares against, defaulting to now.
+     * `cwd` and `createdAt` live on `session.header` — the only place the 0.3
+     * Session exposes them. `cwd` feeds the observation rows and the
+     * write-policy path judgement (absent = observation skips and the guard
+     * cannot resolve control-plane prefixes); `createdAt` is the session start
+     * the override freshness check compares against, defaulting to now.
      */
     main(id, sessionEvents = [], header = {}, sessionId = id, cwd, createdAt = Date.now()) {
       const messages = []
@@ -4092,9 +4224,13 @@ function harness(options = {}) {
         messages,
         session: {
           id: sessionId,
-          cwd,
-          createdAt,
-          header: { origin: header.origin, parentSession: header.parentSession, delegationDepth: header.origin === 'subagent' ? 1 : 0 },
+          header: {
+            origin: header.origin,
+            parentSession: header.parentSession,
+            delegationDepth: header.origin === 'subagent' ? 1 : 0,
+            cwd,
+            createdAt,
+          },
           snapshotEvents: () => sessionEvents,
         },
         ctx: {

@@ -96,7 +96,7 @@ function isAbsolutePath(value) {
 /**
  * 把工具参数里的路径换成「cwd 相对」形式。
  * @param file - `write`/`edit` 的 `file_path` 或 `path`。
- * @param cwd - 会话工作目录（`session.cwd ?? session.header.cwd`）。
+ * @param cwd - 会话工作目录（`session.header.cwd`，创建时原始项目目录）。
  * @returns cwd 相对路径；cwd 外或参数非法时返回 undefined。
  */
 export function toCwdRelative(file, cwd) {

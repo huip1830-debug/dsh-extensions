@@ -1,16 +1,16 @@
 {
   "name": "dispatch-protocol",
-  "version": "0.27.0",
+  "version": "0.28.0",
   "private": true,
   "type": "module",
   "description": "DSH profile plugin: inject always-on delegation discipline into the system prompt, independent of which skills the model loads",
   "license": "MIT",
   "main": "./plugin.mjs",
   "engines": {
-    "dsh": "^0.3.0-rc.1"
+    "dsh": ">=0.3.0-rc.1"
   },
   "peerDependencies": {
-    "@deepseek-ai/dsh-tools": "^0.3.0-rc.1"
+    "@deepseek-ai/dsh-tools": ">=0.3.0-rc.1"
   },
   "devDependencies": {
     "@deepseek-ai/dsh-tools": "^0.3.0-rc.1"
