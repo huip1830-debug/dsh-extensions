@@ -1623,25 +1623,65 @@ window.__ModuleLoader__.load({
     // --- plugin ------------------------------------------------------------
 
     /** Required services (cordis fiber inject). */
-    const inject = ['slots', 'locale', 'sessions', 'workspaces', 'uiSession', 'uiWorkspace']
+    // `uiSession.sessionStatus` is a separate service (DSH 0.3, provided by
+    // @deepseek-ai/dsh-client-ui-session-status): reading it without inject is
+    // a host error, and Cordis keeps the plugin inactive until it is served.
+    const inject = ['slots', 'locale', 'sessions', 'workspaces', 'uiSession', 'uiSession.sessionStatus', 'uiWorkspace']
+
+    /** Readable error text for warn lines; never throws on exotic values. */
+    function describeError(error) {
+      try {
+        // Cross-realm errors (host-realm throws) are not instanceof this Error.
+        if (error !== null && error !== undefined && typeof error.message === 'string') return error.message
+        return String(error)
+      } catch {
+        return 'unknown error'
+      }
+    }
 
     /**
      * Mount the floating bar while every required service exists.
+     *
+     * The missing-services check covers the nested session-status service and
+     * is redundant in live Cordis: the declarative inject above already keeps
+     * this plugin inactive until every service is served, so live does not
+     * promise this warning. It stays as a guard for fake hosts and the unload
+     * boundary, and it never mounts a bar without a status source.
+     *
      * @param ctx - the browser plugin context.
      */
     function apply(ctx) {
       const missing = inject.filter((name) => ctx.get(name) === undefined)
       if (missing.length > 0) {
-        // Older DSH: stay inactive and quiet instead of breaking the host.
+        // Stay inactive and quiet instead of breaking the host.
         console.warn('pending-sessions: missing services ' + missing.join(', ') + '; the bar stays inactive')
+        return
+      }
+      // A served service can still fail on read; mounting then would leave a
+      // bar with no status source, so treat it like a missing service.
+      try {
+        ctx.get('uiSession.sessionStatus').getSnapshot()
+      } catch (error) {
+        console.warn('pending-sessions: cannot read the session status snapshot: ' + describeError(error) + '; the bar stays inactive')
         return
       }
       ctx.effect(() => ctx.locale.register(NS, { zh, en }), 'pending-sessions: dictionaries')
       const controller = new PendingSessionsController(ctx)
-      ctx.effect(() => {
+      // start() runs before the slot is registered (spec §4.2): a controller
+      // that cannot subscribe must not leave an empty pill mounted. The error
+      // stays local — a host-visible throw would break the whole client bundle.
+      try {
         controller.start()
-        return () => controller.dispose()
-      }, 'pending-sessions: subscriptions')
+      } catch (error) {
+        try {
+          controller.dispose()
+        } catch {
+          // teardown is best-effort
+        }
+        console.warn('pending-sessions: cannot start the controller: ' + describeError(error) + '; the bar stays unmounted')
+        return
+      }
+      ctx.effect(() => () => controller.dispose(), 'pending-sessions: subscriptions')
       ctx.effect(() => ctx.on('connection/reset', () => controller.reset()), 'pending-sessions: connection generation')
       ctx.effect(() => ctx.slots.inject('shell.overlay', () => ctx.slots.register({
         name: 'shell.overlay',

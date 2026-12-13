@@ -1077,26 +1077,188 @@ test('the final unread after the batch produces one fresh edge', () => {
 
 // --- wiring guards ----------------------------------------------------------
 
-test('apply stays inactive and only warns when a required service is missing', () => {
+test('runtime inject lists all seven services, nested session status included', () => {
   assert.equal(plugin.NS, 'pendingSessions')
-  assert.deepEqual(plugin.inject, ['slots', 'locale', 'sessions', 'workspaces', 'uiSession', 'uiWorkspace'])
+  assert.deepEqual(plugin.inject, [
+    'slots',
+    'locale',
+    'sessions',
+    'workspaces',
+    'uiSession',
+    'uiSession.sessionStatus',
+    'uiWorkspace',
+  ])
+  assert.equal(plugin.inject.includes('uiSession.sessionStatus'), true)
+  assert.equal(plugin.inject.includes('uiSession'), true)
   assert.equal(typeof plugin.apply, 'function')
+})
 
+// Minimal snapshot store with the { getSnapshot, subscribe } shape.
+const snapshotStore = (snapshot, log, name) => ({
+  getSnapshot: () => snapshot,
+  subscribe: (listener) => {
+    log.push('subscribe:' + name)
+    listener
+    return () => {}
+  },
+})
+
+// Fake browser host: records the activation order of effects / slot
+// registrations and lets a case omit the nested service or break start().
+const fakeHost = ({ statuses = new Map(), withoutSessionStatus = false, effectsThrow = false, subscribeThrows = false, snapshotThrows = false } = {}) => {
+  const log = []
+  const slots = []
+  const sessionStatus = {
+    getSnapshot: () => {
+      if (snapshotThrows) throw new Error('session status snapshot failed')
+      return statuses
+    },
+    subscribe: (listener) => {
+      log.push('subscribe:uiSession.sessionStatus')
+      if (subscribeThrows) throw new Error('session status subscribe failed')
+      listener
+      return () => {}
+    },
+  }
+  const services = {
+    slots: {
+      inject(name, run) {
+        log.push('slots.inject:' + name)
+        return run()
+      },
+      register(definition, component) {
+        log.push('slots.register:' + definition.id)
+        slots.push({ definition, component })
+        return () => {}
+      },
+    },
+    locale: {
+      register() {
+        log.push('locale.register')
+      },
+      bind: () => (key) => key,
+    },
+    sessions: { list: snapshotStore(list([]), log, 'sessions.list') },
+    workspaces: { list: snapshotStore(workspaceList(), log, 'workspaces.list') },
+    uiSession: withoutSessionStatus ? {} : { sessionStatus },
+    uiWorkspace: { selection: snapshotStore({}, log, 'uiWorkspace.selection'), openSession() {} },
+  }
+  const get = (name) => name.split('.').reduce((node, key) => (node === undefined || node === null ? undefined : node[key]), services)
+  const ctx = {
+    get,
+    effect(run, label) {
+      log.push('effect:' + label)
+      if (effectsThrow) throw new Error('must not activate')
+      return run()
+    },
+    on(name) {
+      log.push('on:' + name)
+      return () => {}
+    },
+    slots: services.slots,
+    locale: services.locale,
+    sessions: services.sessions,
+    workspaces: services.workspaces,
+    uiSession: services.uiSession,
+    uiWorkspace: services.uiWorkspace,
+  }
+  return { ctx, log, slots }
+}
+
+// Run apply() with console.warn captured; returns the warned lines.
+const applyQuietly = (ctx) => {
   const warnings = []
   const original = console.warn
-  console.warn = (...args) => warnings.push(args.join(' '))
+  console.warn = (...args) => warnings.push(args.map((value) => String(value)).join(' '))
   try {
-    plugin.apply({
-      get: () => undefined,
-      effect: () => {
-        throw new Error('must not activate')
-      },
-    })
+    plugin.apply(ctx)
   } finally {
     console.warn = original
   }
+  return warnings
+}
+
+test('apply stays inactive and only warns when every required service is missing', () => {
+  const warnings = applyQuietly({
+    get: () => undefined,
+    effect: () => {
+      throw new Error('must not activate')
+    },
+  })
   assert.equal(warnings.length, 1)
   assert.match(warnings[0], /pending-sessions: missing services/)
+  assert.match(warnings[0], /uiSession\.sessionStatus/)
+})
+
+test('a host without the nested session-status service warns once and mounts nothing', () => {
+  const host = fakeHost({ withoutSessionStatus: true, effectsThrow: true })
+  const warnings = applyQuietly(host.ctx)
+  assert.deepEqual(warnings.length, 1)
+  assert.match(warnings[0], /pending-sessions: missing services uiSession\.sessionStatus;/)
+  assert.equal(host.slots.length, 0)
+  assert.deepEqual(host.log, [])
+})
+
+test('a status table that throws on read warns with the error and mounts nothing', () => {
+  const host = fakeHost({ snapshotThrows: true })
+  const warnings = applyQuietly(host.ctx)
+  assert.equal(host.slots.length, 0)
+  assert.equal(warnings.length, 1)
+  assert.match(warnings[0], /pending-sessions: cannot read the session status snapshot: session status snapshot failed/)
+  assert.deepEqual(host.log, [])
+})
+
+test('a complete host starts the controller before the slot and registers it once', () => {
+  const statuses = new Map([['s1', idle({ pendingInteraction: { kind: 'approval' } })]])
+  const host = fakeHost({ statuses })
+  const warnings = applyQuietly(host.ctx)
+  assert.deepEqual(warnings, [])
+  assert.equal(host.slots.length, 1)
+  const { definition, component } = host.slots[0]
+  assert.equal(definition.name, 'shell.overlay')
+  assert.equal(definition.id, 'pending-sessions.pill')
+  assert.equal(definition.locale, 'pendingSessions')
+  assert.equal(typeof component, 'function')
+  // start() subscribed to the status table before the slot was registered.
+  const subscribedAt = host.log.indexOf('subscribe:uiSession.sessionStatus')
+  const registeredAt = host.log.indexOf('slots.register:pending-sessions.pill')
+  assert.ok(subscribedAt >= 0, 'start() must subscribe to uiSession.sessionStatus')
+  assert.ok(registeredAt > subscribedAt, 'start() must run before the slot registration')
+  assert.equal(host.log.filter((entry) => entry === 'slots.register:pending-sessions.pill').length, 1)
+  assert.equal(host.log.filter((entry) => entry === 'subscribe:uiSession.sessionStatus').length, 1)
+  // The slot consumes only the controller store; it never reads services itself.
+  const props = definition.inject()
+  assert.equal(props.hooks.pendingSessions.getSnapshot().pending, 1)
+  assert.deepEqual(Object.keys(props).sort(), ['collapse', 'ensurePosition', 'hooks', 'moveTo', 'openSession', 'persistPosition', 'restore'])
+})
+
+test('a throwing start warns with the error and never registers the slot', () => {
+  const host = fakeHost({ subscribeThrows: true })
+  const warnings = applyQuietly(host.ctx)
+  assert.equal(host.slots.length, 0)
+  assert.equal(warnings.length, 1)
+  assert.match(warnings[0], /pending-sessions: cannot start the controller: session status subscribe failed/)
+  assert.equal(host.log.some((entry) => entry.startsWith('slots.')), false)
+})
+
+test('an empty status table projects nothing and keeps the one normal pill component', () => {
+  assert.deepEqual(buildItems({ statuses: new Map(), sessions: list([]), workspaces: workspaceList() }), [])
+  const empty = fakeHost({ statuses: new Map() })
+  const filled = fakeHost({ statuses: new Map([['s1', idle({ completionUnread: true })]]) })
+  assert.deepEqual(applyQuietly(empty.ctx), [])
+  assert.deepEqual(applyQuietly(filled.ctx), [])
+  assert.equal(empty.slots.length, 1)
+  assert.equal(filled.slots.length, 1)
+  const emptyProps = empty.slots[0].definition.inject()
+  assert.deepEqual(emptyProps.hooks.pendingSessions.getSnapshot().items, [])
+  assert.equal(emptyProps.hooks.pendingSessions.getSnapshot().pending, 0)
+  assert.equal(emptyProps.hooks.pendingSessions.getSnapshot().blocking, 0)
+  // An empty table mounts the same component as a filled one: the normal pill
+  // is the only UI, no idle/degraded placeholder branch was added (spec §4.2.4).
+  assert.equal(empty.slots[0].component, filled.slots[0].component)
+  assert.equal(empty.slots[0].component.name, 'PendingSessionsOverlay')
+  assert.equal(filled.slots[0].definition.inject().hooks.pendingSessions.getSnapshot().pending, 1)
+  assert.deepEqual(Object.keys(empty.slots[0].definition).sort(), ['id', 'inject', 'locale', 'name'])
 })
 
 // --- manifests and locale docs ---------------------------------------------
@@ -1104,13 +1266,21 @@ test('apply stays inactive and only warns when a required service is missing', (
 test('package manifest advertises the Host row, the client bundle and the patch', () => {
   const pkg = readJson('package.json')
   assert.equal(pkg.name, 'pending-sessions')
+  assert.equal(pkg.version, '0.6.0')
+  assert.equal(pkg.engines.dsh, '^0.3.0-rc.1')
   assert.equal(pkg.main, './plugin.mjs')
   assert.equal(pkg.exports['.'], './plugin.mjs')
   assert.equal(pkg.exports['./client'], './client.js')
   assert.equal(pkg.exports['./locale/*.json'], './locale/*.json')
   assert.equal(pkg.dsh.bundle.patch, './cordis.patch.yml')
   assert.equal(pkg.dsh.client.platform, 'web')
-  for (const required of ['@deepseek-ai/dsh-client-locale', '@deepseek-ai/dsh-client-ui-renderer', '@deepseek-ai/dsh-client-ui-session', '@deepseek-ai/dsh-client-ui-workspace']) {
+  // verify-install.mjs compares the repo plugin directory with the installed
+  // copy; test.mjs must ship so the installed manifest stays complete.
+  assert.ok(pkg.files.includes('test.mjs'), 'package files must ship test.mjs')
+  for (const required of ['plugin.mjs', 'client.js', 'cordis.patch.yml', 'locale/', 'test.mjs', 'README.md']) {
+    assert.ok(pkg.files.includes(required), `package files must ship ${required}`)
+  }
+  for (const required of ['@deepseek-ai/dsh-client-locale', '@deepseek-ai/dsh-client-ui-renderer', '@deepseek-ai/dsh-client-ui-session', '@deepseek-ai/dsh-client-ui-session-status', '@deepseek-ai/dsh-client-ui-workspace']) {
     assert.ok(pkg.dsh.client.inject.includes(required), `dsh.client.inject must list ${required}`)
   }
 })
