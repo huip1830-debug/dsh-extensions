@@ -32,6 +32,8 @@ import {
 import {
   assessPresetsOverride, assessRolesMigration, assessRouteCoverage, assessSpikeTool,
 } from './scripts/verify-install.mjs'
+// 0.27.0: the upgrade tool uses the host's real registry class, not a fake.
+import { AgentToolRegistry } from '@deepseek-ai/dsh-tools/pipeline'
 
 // Reminder behaviour is asserted from the harness messages. Decision logging
 // stays off so a test run never appends to the real `%TEMP%` decision log; the
@@ -2984,12 +2986,15 @@ test('0.16.0: a project with no marker defaults to auto and does not enforce', (
     assert.doesNotMatch(AUTO_TEXT, /≥2 个文件|≥3 个文件/,
       'no hard file-count trigger: a two-file small change must not ask')
 
-    assert.equal(h.registered.length, 1, 'the upgrade tool is registered')
-    const { definition, options } = h.registered[0]
-    assert.equal(definition.name, 'dispatch_upgrade_full')
-    assert.equal(options.when({ agent: root }), true, 'visible to the root agent in auto')
-    assert.equal(options.when({ agent: h.child('child-auto-default', 'session-auto-default', '实现 A') }),
-      false, 'never visible to a subagent')
+    // 0.27.0：真实 AgentToolRegistry 决定可见性，`{ when }` 已不存在。
+    h.created(root)
+    const registry = registryOf(h)
+    assert.equal(registry.get('dispatch_upgrade_full', root)?.name, 'dispatch_upgrade_full',
+      'visible to the root agent in auto')
+    const child = h.child('child-auto-default', 'session-auto-default', '实现 A')
+    h.created(child)
+    assert.equal(registry.get('dispatch_upgrade_full', child), undefined,
+      'never visible to a subagent')
   } finally {
     rmSync(dir, { recursive: true, force: true })
   }
@@ -3026,17 +3031,21 @@ test('0.16.0: auto silences the checkpoint and the observation rows', () => {
   }
 })
 
-test('0.16.0: dispatch_upgrade_full is confirmed, auto-only and preserves policy fields', async () => {
+test('0.27.0: dispatch_upgrade_full is confirmed, auto-only and preserves policy fields', async () => {
   const dir = mkdtempSync(join(tmpdir(), 'dispatch-protocol-auto-upgrade-'))
   try {
     const log = join(dir, 'decisions.jsonl')
     const h = harness()
     plugin.apply(h.ctx, { log })
+    const registry = registryOf(h)
+    const toolName = 'dispatch_upgrade_full'
     const cwd = join(dir, 'project')
     mkdirSync(cwd, { recursive: true })
     writeProjectMarker(cwd, JSON.stringify({ mode: 'auto', rules: 'business', allowlist: ['dispatch/', 'src/'] }))
     const root = h.main('session-upgrade', [], {}, 'session-upgrade', cwd)
-    const { definition, options } = h.registered[0]
+    h.created(root)
+    const definition = registry.get(toolName, root)
+    assert.equal(definition?.name, toolName, 'the root agent in auto sees the tool')
 
     await assert.rejects(definition.execute({ confirmed: false }, { agent: root }),
       /user confirmation is required/)
@@ -3047,12 +3056,24 @@ test('0.16.0: dispatch_upgrade_full is confirmed, auto-only and preserves policy
     mkdirSync(offCwd, { recursive: true })
     writeProjectMarker(offCwd, '{"mode":"off"}')
     const offAgent = h.main('session-off', [], {}, 'session-off', offCwd)
-    assert.equal(options.when({ agent: offAgent }), false)
+    h.created(offAgent)
+    assert.equal(registry.get(toolName, offAgent), undefined, 'off hides the tool')
     await assert.rejects(definition.execute({ confirmed: true }, { agent: offAgent }),
+      /only auto can be upgraded/)
+
+    const shadowCwd = join(dir, 'shadow')
+    mkdirSync(shadowCwd, { recursive: true })
+    writeProjectMarker(shadowCwd, '{"mode":"shadow"}')
+    const shadowAgent = h.main('session-shadow', [], {}, 'session-shadow', shadowCwd)
+    h.created(shadowAgent)
+    assert.equal(registry.get(toolName, shadowAgent), undefined, 'shadow hides the tool')
+    await assert.rejects(definition.execute({ confirmed: true }, { agent: shadowAgent }),
       /only auto can be upgraded/)
 
     const text = await definition.execute({ confirmed: true }, { agent: root })
     assert.match(text, /已切换为 full/)
+    assert.equal(registry.get(toolName, root), undefined,
+      'a successful write refreshes the set immediately, not on the next event')
     assert.deepEqual(JSON.parse(readFileSync(join(cwd, 'dispatch', 'protocol.json'), 'utf8')),
       { mode: 'full', rules: 'business', allowlist: ['dispatch/', 'src/'] },
       'only the mode changes; policy fields survive')
@@ -3061,17 +3082,182 @@ test('0.16.0: dispatch_upgrade_full is confirmed, auto-only and preserves policy
     assert.ok(row, 'the switch is recorded')
     assert.equal(row.reason, 'user-confirmed')
     assert.equal(row.mode, 'full')
-    assert.equal(options.when({ agent: root }), false, 'once full the tool disappears')
 
     const fullCwd = join(dir, 'full')
     mkdirSync(fullCwd, { recursive: true })
     writeProjectMarker(fullCwd, '{"mode":"full"}')
     const fullAgent = h.main('session-full', [], {}, 'session-full', fullCwd)
+    h.created(fullAgent)
+    const fullDefinition = registry.get(toolName, fullAgent)
+    assert.equal(fullDefinition, undefined, 'full hides the tool')
+    const before = readFileSync(join(fullCwd, 'dispatch', 'protocol.json'), 'utf8')
     assert.equal(await definition.execute({ confirmed: true }, { agent: fullAgent }),
       '已是 full，无需切换', 'a full project is idempotent')
+    assert.equal(readFileSync(join(fullCwd, 'dispatch', 'protocol.json'), 'utf8'), before,
+      'the full early return writes nothing')
   } finally {
     rmSync(dir, { recursive: true, force: true })
   }
+})
+
+test('0.27.0: the real AgentToolRegistry drives the visibility matrix and history agents', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'dispatch-protocol-registry-matrix-'))
+  try {
+    const h = harness()
+    const cwds = {}
+    for (const mode of ['auto', 'off', 'shadow', 'full']) {
+      const cwd = join(dir, mode)
+      mkdirSync(cwd, { recursive: true })
+      writeProjectMarker(cwd, `{"mode":"${mode}"}`)
+      cwds[mode] = cwd
+    }
+    // Agents that exist before `apply`: they never receive `agent/created`.
+    const history = {
+      auto: h.main('s-hist-auto', [], {}, 's-hist-auto', cwds.auto),
+      off: h.main('s-hist-off', [], {}, 's-hist-off', cwds.off),
+      shadow: h.main('s-hist-shadow', [], {}, 's-hist-shadow', cwds.shadow),
+      full: h.main('s-hist-full', [], {}, 's-hist-full', cwds.full),
+      child: h.main('s-hist-child', [], { origin: 'subagent', parentSession: 's-hist-auto' }, 's-hist-child', cwds.auto),
+      noCwd: h.main('s-hist-nocwd', [], {}, 's-hist-nocwd'),
+    }
+
+    plugin.apply(h.ctx, quiet)
+    const registry = registryOf(h)
+    const toolName = 'dispatch_upgrade_full'
+
+    assert.equal(registry.get(toolName, history.auto)?.name, toolName,
+      'a history agent in auto is refreshed at load time')
+    for (const [label, key] of [['off', 'off'], ['shadow', 'shadow'], ['full', 'full']]) {
+      assert.equal(registry.get(toolName, history[key]), undefined, `${label} hides the tool`)
+    }
+    assert.equal(registry.get(toolName, history.child), undefined, 'a subagent never sees the tool')
+    assert.equal(registry.get(toolName, history.noCwd), undefined, 'a missing cwd is treated as invisible')
+
+    const neverSet = h.main('s-never-set', [], {}, 's-never-set', cwds.auto)
+    assert.equal(registry.get(toolName, neverSet), undefined,
+      'an Agent that was never set resolves an empty set')
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test('0.27.0: created, preset, pre-step and /dispatch each recompute the set', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'dispatch-protocol-registry-events-'))
+  try {
+    const cwd = join(dir, 'project')
+    mkdirSync(cwd, { recursive: true })
+    writeProjectMarker(cwd, '{"mode":"auto"}')
+    const h = harness()
+    plugin.apply(h.ctx, quiet)
+    const registry = registryOf(h)
+    const toolName = 'dispatch_upgrade_full'
+    const root = h.main('s-events', [], {}, 's-events', cwd)
+
+    // `agent/created`
+    h.created(root)
+    assert.equal(registry.get(toolName, root)?.name, toolName, 'created adds the tool in auto')
+
+    // External edit → next `agent/pre-step`. The marker is touched with a distinct
+    // mtime so the `(path, mtime)` memo in lib/project.mjs cannot serve the old read.
+    writeProjectMarker(cwd, '{"mode":"full"}')
+    const future = new Date(Date.now() + 2000)
+    utimesSync(join(cwd, 'dispatch', 'protocol.json'), future, future)
+    await h.preStep(root)
+    assert.equal(registry.get(toolName, root), undefined, 'pre-step applies an external mode change')
+
+    // Back to auto, then a preset selection recomputes through `agents.get`.
+    writeProjectMarker(cwd, '{"mode":"auto"}')
+    const later = new Date(Date.now() + 4000)
+    utimesSync(join(cwd, 'dispatch', 'protocol.json'), later, later)
+    h.sessionEvent({ id: 's-events' }, { type: 'agent-preset/selected', data: { agentPreset: 'other' } })
+    assert.equal(registry.get(toolName, root)?.name, toolName,
+      'agent-preset/selected recomputes the set for the session agent')
+    h.sessionEvent({ id: 's-events' }, { type: 'user/message', data: {} })
+    assert.equal(registry.get(toolName, root)?.name, toolName, 'other session events are ignored')
+
+    // A nested/leaf event for an unknown session must not throw.
+    h.sessionEvent({ id: 's-unknown' }, { type: 'agent-preset/selected', data: { agentPreset: 'x' } })
+
+    // `/dispatch full` writes and refreshes immediately.
+    const result = runCommand(h, 'full', root)
+    assert.equal(result.kind, 'success')
+    assert.match(result.text, /已切换为 full/)
+    assert.equal(registry.get(toolName, root), undefined, 'a successful /dispatch write hides the tool at once')
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test('0.27.0: a failed /dispatch write does not refresh and the tool is not a fallback registration', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'dispatch-protocol-registry-fail-'))
+  try {
+    const cwd = join(dir, 'project')
+    mkdirSync(cwd, { recursive: true })
+    writeProjectMarker(cwd, '{"mode":"auto"}')
+    // A file named `dispatch` makes the write path fail (mkdir over a file).
+    const broken = join(dir, 'broken')
+    mkdirSync(broken, { recursive: true })
+    writeFileSync(join(broken, 'dispatch'), 'not a directory')
+    const h = harness()
+    plugin.apply(h.ctx, quiet)
+    const registry = registryOf(h)
+    const toolName = 'dispatch_upgrade_full'
+    const root = h.main('s-fail', [], {}, 's-fail', cwd)
+    h.created(root)
+    const brokenAgent = h.main('s-broken', [], {}, 's-broken', broken)
+    h.created(brokenAgent)
+    assert.equal(registry.get(toolName, brokenAgent)?.name, toolName, 'still visible before the failed write')
+
+    const result = runCommand(h, 'full', brokenAgent)
+    assert.equal(result.kind, 'error', 'a failed write reports an error')
+    assert.match(result.text, /保存失败/)
+    assert.equal(registry.get(toolName, brokenAgent)?.name, toolName,
+      'a failed write leaves the previous set untouched')
+
+    // No fallback: the harness exposes no `ctx.tools.register`, so a fallback
+    // would throw and abandon the tool; the registry still exists and works.
+    assert.equal(typeof h.ctx.tools.register, 'undefined', 'the plugin must not depend on tools.register')
+    assert.equal(h.included.length, 1, 'exactly one registry is included')
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test('0.27.0: a failing include warns once and abandons only the upgrade tool', () => {
+  const h = harness({ includeThrows: true })
+  assert.doesNotThrow(() => plugin.apply(h.ctx, quiet), 'a local registry failure must not fail plugin load')
+  assert.equal(h.included.length, 0, 'nothing was included')
+  assert.equal(h.warnings.filter(line => /upgrade tool unavailable/.test(line)).length, 1,
+    'exactly one warning names the abandoned tool')
+  // The other mechanisms keep registering: prompt section, command, write guard.
+  assert.equal(h.sections.length, 1, 'the prompt section still registers')
+  assert.equal(h.commands.length, 1, 'the /dispatch command still registers')
+  assert.equal(h.guards.length, 1, 'the write guard still registers')
+  assert.equal(typeof h.ctx.tools.register, 'undefined', 'no unconditional fallback registration')
+
+  // A host without `tools.include` (older than the AgentToolRegistry contract)
+  // degrades the same way instead of throwing at load.
+  const old = harness()
+  delete old.ctx.tools.include
+  assert.doesNotThrow(() => plugin.apply(old.ctx, quiet))
+  assert.equal(old.included.length, 0)
+  assert.equal(old.sections.length, 1)
+})
+
+test('0.27.0: the package declares the 0.3 host contract and ships a lockfile', () => {
+  const manifest = JSON.parse(readFileSync(new URL('./package.json', import.meta.url), 'utf8'))
+  assert.equal(manifest.version, '0.27.0')
+  assert.equal(manifest.engines?.dsh, '^0.3.0-rc.1', 'the host gates old DSH versions before load')
+  assert.equal(manifest.peerDependencies?.['@deepseek-ai/dsh-tools'], '^0.3.0-rc.1',
+    'the peer declaration shares the host instance')
+  assert.equal(manifest.devDependencies?.['@deepseek-ai/dsh-tools'], '^0.3.0-rc.1',
+    'the dev declaration supplies the independent-test copy')
+  assert.equal(manifest.dependencies?.['@deepseek-ai/dsh-tools'], undefined,
+    'dsh-tools is not a runtime dependency')
+  assert.ok(!manifest.files.some(entry => entry.includes('node_modules')),
+    'the package never ships node_modules')
+  assert.ok(existsSync(new URL('./package-lock.json', import.meta.url)),
+    'a committed lockfile lets npm ci install the devDependency copy')
 })
 
 test('0.16.0: client.js exposes auto and mirrors the locale key', () => {
@@ -3237,7 +3423,7 @@ test('0.21.0/0.22.0/0.25.0: cordis.patch.yml declares the readonly and spike pre
 
 // ---------------------------------------------------------------------------
 // 0.25.0 — verify-install 检查项（spec §6.3）：route-alignment 退役，改为
-// route-coverage（WARN 级三处钉路一致性）、roles-migration（含 sandbox 的角色
+// route-coverage（WARN 级两处工具钉路一致性，model-pin 顶层路由只作退役提示）、roles-migration（含 sandbox 的角色
 // FAIL）、spike-tool（结构锚点）与 presets-override（spike 不收窄提示）。
 // 纯函数断言行级 yml，不读盘、不启动 DSH。
 
@@ -3270,23 +3456,40 @@ const modelPinBundleFixture = linesOf(
   '        model: deepseek-flash',
 )
 
-test('0.25.0: route-coverage passes when the three pins agree and warns when they drift', () => {
-  const aligned = assessRouteCoverage([], dispatchBundleFixture, modelPinBundleFixture)
+test('0.27.0: route-coverage compares the two tool pins and retires the model-pin top-level route', () => {
+  const aligned = assessRouteCoverage([], dispatchBundleFixture, null)
   assert.equal(aligned.status, 'aligned')
   assert.equal(aligned.level, 'pass')
   assert.equal(aligned.routes.readonly.source, 'bundle 默认')
-  assert.equal(aligned.routes.modelPin.source, 'bundle 默认')
+  assert.equal(aligned.routes.modelPin, null, 'no retired model-pin route to report')
 
-  // profile 覆盖 model-pin 顶层路由，只读工具仍是 stock 钉路 → 不一致只 WARN。
+  // 两个工具实例的 agentOptions 不一致 → WARN。
   const drifted = assessRouteCoverage(linesOf(
+    '- id: tool-subagent-spike',
+    '  config:',
+    '    agentOptions:',
+    '      provider: deepseek-official',
+    '      model: deepseek-pro',
+  ), dispatchBundleFixture, null)
+  assert.equal(drifted.status, 'drift')
+  assert.equal(drifted.level, 'warn')
+
+  // 旧 model-pin 顶层 provider/model 仍在：只提示退役（真相源是官方
+  // defaultModel），不参与一致性判定，更不要求用户保留该字段。
+  const retired = assessRouteCoverage([], dispatchBundleFixture, modelPinBundleFixture)
+  assert.equal(retired.status, 'model-pin-retired')
+  assert.equal(retired.level, 'warn')
+  assert.equal(retired.routes.modelPin.source, 'bundle 默认')
+  assert.equal(retired.routes.readonly.source, 'bundle 默认', 'the tool pins still read normally')
+
+  const retiredOverride = assessRouteCoverage(linesOf(
     '- id: subagent-model-pin',
     '  config:',
     '    provider: opencode-go',
     '    model: deepseek-v4.1-flash',
   ), dispatchBundleFixture, modelPinBundleFixture)
-  assert.equal(drifted.status, 'drift')
-  assert.equal(drifted.level, 'warn')
-  assert.equal(drifted.routes.modelPin.source, 'profile 覆盖')
+  assert.equal(retiredOverride.status, 'model-pin-retired')
+  assert.equal(retiredOverride.routes.modelPin.source, 'profile 覆盖')
 
   // profile 覆盖段存在但缺 agentOptions：config 整体替换下该工具没有钉路，子代理
   // 继承父路由——bundle 默认不生效，不得把它当成有效钉路（只 WARN：成本问题）。
@@ -3727,6 +3930,18 @@ function runCommand(h, rawInput, agent) {
   return definition.handler({ agent, rawInput })
 }
 
+/**
+ * 0.27.0: the single `AgentToolRegistry` the plugin included.
+ * @param h - the harness that applied the plugin.
+ * @returns the real registry instance.
+ */
+function registryOf(h) {
+  assert.equal(h.included.length, 1, 'the upgrade tool includes exactly one registry')
+  assert.ok(h.included[0] instanceof AgentToolRegistry,
+    'the included registry is a real AgentToolRegistry from @deepseek-ai/dsh-tools/pipeline')
+  return h.included[0]
+}
+
 /** Build a fake host context: prompt registry, tools guard, agents registry, event bus. */
 function harness(options = {}) {
   const sections = []
@@ -3734,13 +3949,19 @@ function harness(options = {}) {
   const rawSections = []
   /** Registered `ctx.tools.guard(fn)` functions, in registration order. */
   const guards = []
-  /** 0.16.0: `ctx.tools.register(definition, options)` records, in order. */
-  const registered = []
+  /**
+   * 0.27.0: `ctx.tools.include(registry)` records the registries it receives.
+   * The harness deliberately exposes NO `ctx.tools.register`: the plugin must
+   * not fall back to unconditional registration (spec §6.2/§6.9).
+   */
+  const included = []
   /** 0.14.0: definitions registered through `ctx.inject(['commands'], …)`. */
   const commands = []
   const events = new Map()
   const agents = new Map()
   const agentHooks = new Map()
+  /** Diagnostics the plugin emitted through `ctx.logger.warn`. */
+  const warnings = []
 
   const ctx = {
     systemPrompt: {
@@ -3763,14 +3984,17 @@ function harness(options = {}) {
         guards.push(fn)
         return () => {}
       },
-      // 0.16.0 conditional tool registration; the harness records the definition
-      // and its `when` so tests can drive visibility and execute directly.
-      register(definition, options = {}) {
-        registered.push({ definition, options })
-        return () => {}
-      },
+    // 0.27.0: the upgrade tool arrives through an included AgentToolRegistry.
+    // `register` is absent on purpose: a fallback call would throw and the
+    // plugin must catch it and abandon only the upgrade tool.
+    include(registry) {
+      if (options.includeThrows === true) throw new Error('host refused the registry')
+      included.push(registry)
+      return () => {}
     },
-    agents: { get: id => agents.get(id) },
+  },
+    agents: { get: id => agents.get(id), list: () => [...agents.values()] },
+    logger: { warn: (...args) => warnings.push(args.join(' ')) },
     on(name, listener) {
       const list = events.get(name) ?? []
       list.push(listener)
@@ -3817,8 +4041,10 @@ function harness(options = {}) {
     sections,
     rawSections,
     guards,
-    /** 0.16.0: conditional tool registrations `{ definition, options }`. */
-    registered,
+    /** 0.27.0: registries passed to `ctx.tools.include`, in order. */
+    included,
+    /** Diagnostics written through `ctx.logger.warn`. */
+    warnings,
     /** 0.14.0: definitions registered through the optional `commands` service. */
     commands,
     /**
@@ -3892,6 +4118,27 @@ function harness(options = {}) {
     },
     created(agent) {
       for (const listener of events.get('agent/created') ?? []) listener({ agent })
+    },
+    /** Fire the global `session/event` listeners for one session event. */
+    sessionEvent(session, event) {
+      for (const listener of events.get('session/event') ?? []) listener(session, event)
+    },
+    /**
+     * Fire the `agent/pre-step` waterfall for one Agent. Every listener gets a
+     * `next` that yields the unchanged decision, so a middleware that swallows
+     * the chain would be observable as a missing decision.
+     * @param agent - the Agent whose step is being prepared.
+     * @returns the listener results, in registration order.
+     */
+    async preStep(agent) {
+      const results = []
+      for (const listener of events.get('agent/pre-step') ?? []) {
+        results.push(await listener(
+          { agent, signal: new AbortController().signal },
+          async () => ({ kind: 'accept' }),
+        ))
+      }
+      return results
     },
     ended(info) {
       for (const listener of events.get('subagent/end') ?? []) listener(info)

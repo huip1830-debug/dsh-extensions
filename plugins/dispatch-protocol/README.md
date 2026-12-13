@@ -47,6 +47,8 @@ dsh plugin --profile desktop add "https://github.com/huip1830-debug/dsh-extensio
 
 **从 0.24.x 升级到 0.25.0**：spike 从「普通 `subagent` + label 前缀」改成独立工具 `subagent_spike`（`dispatch-spike` preset）。若 profile 覆盖过 `readonlySandbox.presets`，老配置里只有 `dispatch-readonly`，spike **不会被收窄**（fail-open，继承父沙箱）——在覆盖里自行加上 `dispatch-spike`；`verify-install.mjs` 的 `presets-override` 项会 WARN 提醒。model-pin 的 `roles` 表已退役，两插件不再共享任何 label 前缀约定。`subagent_spike` 只在新会话可派发（纪律文本按会话冻结，旧会话行为不变）。
 
+**从 0.26.0 升级到 0.27.0**：`engines.dsh` 门要求 DSH `^0.3.0-rc.1`，更旧的 DSH 会在加载前拒绝本插件而不是运行期断裂；升级顺序是先升级 DSH，再更新插件并**完全退出重启**。升级工具的可见性改用宿主 `AgentToolRegistry`（`@deepseek-ai/dsh-tools/pipeline`）：不再使用已被移除的 `ctx.tools.register(definition, { when })`，可见性从「加载时一次性判定」变成按 Agent 刷新（加载时的历史 Agent、`agent/created`、preset 切换、`agent/pre-step`、`/dispatch` 与升级工具写档成功）。配置字段与 `/dispatch` 参数没有变化；旧会话在当前步骤已声明的工具表不追改，下一步重新准备时生效。
+
 ## 四档与项目策略
 
 | 档位 | 提示词段 | 写入守卫 | 完成检查点 | 观测行 |
@@ -62,7 +64,7 @@ dsh plugin --profile desktop add "https://github.com/huip1830-debug/dsh-extensio
 - 输入框上方的 **派发纪律** 控件：已初始化显示四档按钮；没有标记文件的项目显示「未激活 + 激活」，激活即执行 `/dispatch init`。激活失败会先重读状态：并发下别的会话已先建好文件就按已初始化展示，仍为未初始化才在行内显示错误。
 - 手改文件：与命令、控件等价。判定在每个工具调用与回合收尾时实时读文件，**不需要重启 DSH**，只按会话 cwd 查找。
 
-**auto 与升级工具**：`dispatch_upgrade_full` 只在「根代理 + 当前 `auto`」可见（`off` / `shadow` / `full` 与子代理都看不到）。`confirmed: false` 直接抛错；`confirmed` 是模型自证，不是安全边界——真正的门是请示文本与用户回复。工具只做 `auto → full` 单向升级，降档仍由用户 `/dispatch auto` 或点控件完成。cwd 缺失、当前不是 auto、写盘失败都返回 `Error: …`，回合继续；提示段同时给出「点 full 按钮 / 输入 `/dispatch full`」的兜底。
+**auto 与升级工具**：`dispatch_upgrade_full` 只在「根代理 + 当前 `auto`」可见（`off` / `shadow` / `full` 与子代理都看不到）。`confirmed: false` 直接抛错；`confirmed` 是模型自证，不是安全边界——真正的门是请示文本与用户回复。工具只做 `auto → full` 单向升级，降档仍由用户 `/dispatch auto` 或点控件完成。cwd 缺失、当前不是 auto、写盘失败都返回 `Error: …`，回合继续；提示段同时给出「点 full 按钮 / 输入 `/dispatch full`」的兜底。可见性由宿主 `AgentToolRegistry` 按 Agent 维护：插件加载前的历史 Agent、`agent/created`、`session/event` 的 `agent-preset/selected`、`agent/pre-step`、`/dispatch` 与升级工具成功写档都会重算；写档失败不刷新，`full` 的幂等早退既不写档也不刷新。
 
 **项目策略文件**的字段：
 
@@ -100,7 +102,7 @@ dsh plugin --profile desktop add "https://github.com/huip1830-debug/dsh-extensio
 | 检查点与观测 | 子代理 settle 登记 → 父代理回合收尾判定；根代理收尾写观测行（`plugin.mjs#registerReminders`、`plugin.mjs#drain`、`plugin.mjs#observeTurn`） | 不拦 |
 | 文档校验 | `scripts/docs-check.mjs`，只判语法 / 围栏 / 表格列数 / 相对链接 / 配置表键名 | 不拦 |
 | 项目级开关 | 每个工具调用 / 回合收尾按会话 cwd 实时读标记文件（`lib/project.mjs#readProjectPolicy`） | 按项目分四档 |
-| 升级工具 | `dispatch_upgrade_full`，只在「根代理 + 当前 `auto`」可见（`plugin.mjs#registerUpgradeTool`） | 不拦：用户确认后把 `mode` 写成 `full` |
+| 升级工具 | `dispatch_upgrade_full`，只在「根代理 + 当前 `auto`」可见；宿主 `AgentToolRegistry` + `ctx.tools.include` 按 Agent 维护集合（`plugin.mjs#registerUpgradeTool`、`plugin.mjs#upgradeVisibility`） | 不拦：用户确认后把 `mode` 写成 `full` |
 
 收尾只剩完成检查点一个提醒；写入约束不在收尾，而在动作之前。五个收尾状态闸门已删除——它们逐回合复述「刚发生了什么」，实测几乎不改变下一步动作，却每次多一次模型步进与一条消息。
 
@@ -207,6 +209,7 @@ dsh plugin --profile desktop add "https://github.com/huip1830-debug/dsh-extensio
 
 | 命令 | 期望 |
 |---|---|
+| `npm ci`（在 `plugins/dispatch-protocol` 执行） | 安装 `@deepseek-ai/dsh-tools` 的 devDependency 副本，exit 0；lockfile 已提交，`node_modules/` 不入包 |
 | `node plugins/dispatch-protocol/test.mjs` | 全绿（fail 0、exit 0） |
 | `node plugins/dispatch-protocol/scripts/docs-check.mjs` | 无参扫仓库根，`fail=0`，exit 0 |
 | `node plugins/dispatch-protocol/scripts/check-anchors.mjs` | 无参扫 `README.md` 与 `plugins/*/README.md`，`fail=0`，exit 0 |
@@ -233,10 +236,10 @@ dsh plugin --profile desktop add "https://github.com/huip1830-debug/dsh-extensio
 - **观测计数与守卫是两套口径**：观测行按去重路径计、失败写入不计；检查点的只读判定按调用名、尝试即算（失败或被拒也算执行类）；守卫只看参数路径，不解析 `pwsh`。
 - **控件只读默认标记路径**：浏览器控件拿不到 profile 的配置，读路径硬编码为 `dispatch/protocol.json`，丢弃 `projectSwitch.path`。自定义了该字段的项目**以 `/dispatch` 为准**；控件的显示会一直是「未激活」，点激活写的是自定义文件，控件仍读不到。
 - **auto 没有兜底**：默认档只注入提示，模型漏问就等同无纪律；需要「保证不裸奔」的项目显式写 `{"mode":"full"}`。
-- **升级工具依赖宿主工具面**：`ctx.tools.register` 不存在时工具静默缺席，模型只能请用户点 dock 或输入 `/dispatch full`。
+- **升级工具依赖宿主工具面**：0.27.0 静态 import `@deepseek-ai/dsh-tools/pipeline` 的 `AgentToolRegistry`，并要求 `ctx.tools.include` 可用。模块解析失败会让整个插件行加载失败（stock 冒烟阻断项，`engines.dsh` 只能挡版本、不保证解析）；`include` 或 `registry.register` 抛错时只放弃升级工具并 warn，提示段、写入守卫、检查点、只读沙箱继续工作，模型可请用户点 dock 或输入 `/dispatch full`。插件**不会**退回无条件的 `ctx.tools.register`。
 - **无会话 / 会话未就绪时不显示控件**：该槽要求会话已打开且输入态就绪——还没选 / 建会话、会话打开中、打开失败时整行不渲染，属预期；空白新会话也算就绪；`/dispatch` 在这些状态下始终可用。
 - **profile 插件不支持热加载**：装完必须重启 DSH；`dsh plugin update` 失败可能留下半残目录（被打开的子目录进入 delete-pending），只能重启 Windows 清——先完全退出 DSH 再 update。
-- **三处钉路换路由要改多处**：只读评审的 `tool-subagent-readonly.agentOptions`、spike 的 `tool-subagent-spike.agentOptions`、model-pin 的顶层 `provider` / `model` 各写一份。它们不再互相踩踏——model-pin 0.5.0 起对带 label 的工具子代理落 R4' keep，不会覆盖钉路；不一致只剩运维统一性问题，`verify-install.mjs` 的 `route-coverage` 项只 WARN 提示。0.23.2 的 `route-alignment` 已随 0.25.0 退役：「钉死路由与 model-pin 角色表是两份事实」的坑已消除（model-pin 的 `roles` 表退役，无两份可比对）。
+- **两处钉路换路由要改两处**：只读评审的 `tool-subagent-readonly.agentOptions` 与 spike 的 `tool-subagent-spike.agentOptions` 各写一份；两者不一致只剩运维统一性问题，`verify-install.mjs` 的 `route-coverage` 项只 WARN。子代理默认路由的真相源是官方「子智能体」设置的 `defaultModel`：model-pin 0.6.0 起顶层 `provider` / `model` 被运行时忽略，`verify-install.mjs` 对旧字段只给一条退役提示，**不要求保留、也不拿它做一致性基准**。
 - **spike 的 read-only 沙箱写不了临时文件**：见「readonlySandbox」节的已知坑；用内联命令或 stdout 回传，确需落盘走 profile 覆盖 `mode: workspace-write`。
 
 ## 回滚
@@ -245,12 +248,14 @@ dsh plugin --profile desktop add "https://github.com/huip1830-debug/dsh-extensio
 - 只退只读评审：给 `preset-dispatch-readonly` / `tool-subagent-readonly` 两行加 `disabled: true`；单关沙箱收窄用 `readonlySandbox: { enabled: false }`。
 - 停用 spike：profile 同 id 覆盖 `tool-subagent-spike` 与 `preset-dispatch-spike` 两段各加 `disabled: true`（或删除这两段覆盖行退回 bundle 默认）。
 - 退到旧版本：用旧提交的 Git 地址重新安装（本仓库不发 npm 包）；旧配置里的 `gates` 段要先删掉，否则加载期报错。
+- 从 0.27.0 回滚到 0.26.0：只恢复旧行为并接受已知缺陷——`{ when }` 在 DSH 0.3 被静默忽略，`ctx.tools.register` 退化为无条件注册，升级工具可能在 `off` / `shadow` / `full` 与子代理上仍可见（`execute` 的 auto 守卫仍拒绝非 auto 切换，不会真的写错档）。回滚后在 README 与台账标注「该版本在 DSH 0.3.x 上有已知可见性故障」，不要把它描述成可用修复。
 - 回滚只需重启 DSH，不改用户项目；`dispatch/` 下的台账与观测文件可保留。
 
 ## 版本历史
 
 | 版本 | 要点 |
 |---|---|
+| `0.27.0` | 适配 DSH 0.3：升级工具改用宿主 `AgentToolRegistry`（`@deepseek-ai/dsh-tools/pipeline`，先 `register` 再 `ctx.tools.include`，按 Agent `set`），不再使用已移除的 `ctx.tools.register(definition, { when })`，也不保留无条件注册回退；可见性刷新覆盖历史 Agent、`agent/created`、preset、`agent/pre-step`、`/dispatch` 与升级工具写档成功；新增 `engines.dsh: ^0.3.0-rc.1`、`@deepseek-ai/dsh-tools` 的 peer + dev 声明与 `package-lock.json`；`verify-install.mjs` 的 `whitelist-mode` / `route-coverage` 改以官方 `defaultModel` 为真相源，不再拿退役的 model-pin 顶层路由做基准。 |
 | `0.26.0` | 规则 5 补「提交前不得清理 `dispatch/`」：`dispatch/protocol.json` 是项目激活/策略文件，整目录删除（含 `git clean -fdx`）会把项目降回 `auto`；README 已知坑同步，补回归断言。 |
 | `0.25.0` | spike 工具化：新增 `dispatch-spike` preset（只读文件工具 + `tool-bash` / `tool-pwsh` 双挂）与 `subagent_spike` 工具（`modelSelection: false` + 钉死 stock 路由），`readonlySandbox.presets` 默认收窄两个 preset；label 前缀契约退役（roles 表在 model-pin 0.5.0 同步退役，不再有任何机制消费 label）；`DEFAULT_FOOTER` / 规则 1 / business 预设改指 `subagent_spike`；`writePolicy.delegationTools` 默认加 `subagent_spike`；`verify-install.mjs` 退役 `route-alignment`，改为 `route-coverage`（WARN）+ `roles-migration` / `presets-override` / `spike-tool` 检查。 |
 | `0.24.0` | 规则 4 与 business 预设补工具消歧：派发工具按产出物（要不要写文件）而非批次名选择，评审修复批一律走 `subagent`，拿不准时用 `subagent`——修复「评审修复」类批次被误派到 `subagent_readonly` 后整批无写工具的问题。 |

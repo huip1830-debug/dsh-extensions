@@ -49,6 +49,10 @@
 //     one call and the model sees `Error: <reason>` while the turn continues.
 //     Registered as `ctx.effect(() => ctx.tools.guard(guard))` so the disposer
 //     removes it with the plugin.
+//   - `ctx.tools.include(registry)` + `AgentToolRegistry.set(agent, names)` —
+//     0.27.0 conditional visibility (the `{ when }` option of
+//     `ctx.tools.register` was removed in 0.2.3-alpha.2). `AgentToolRegistry`
+//     comes from `@deepseek-ai/dsh-tools/pipeline` and is shared with the host.
 //   - `agent/created({ agent })` — subagent children carry
 //     `session.header.parentSession` and `origin === 'subagent'`.
 //   - `subagent/end(info)` — settlement; `stopReason` says how it ended.
@@ -68,6 +72,7 @@ import { AUTO_TEXT, resolveConfig, resolveRulesPreset } from './lib/config.mjs'
 import { DEFAULT_PROJECT_SWITCH, PROJECT_MODES, readProjectMode, readProjectPolicy, writeProjectMode } from './lib/project.mjs'
 import { callTouchesFile, summarizeTurn } from './lib/tool-calls.mjs'
 import { evaluateWritePolicy, normalizePath, renderDenyText, toCwdRelative } from './lib/write-policy.mjs'
+import { AgentToolRegistry } from '@deepseek-ai/dsh-tools/pipeline'
 
 export const name = 'dispatch-protocol'
 export const inject = ['systemPrompt', 'agents', 'tools']
@@ -519,10 +524,13 @@ const COMMAND_USAGE = '用法：/dispatch [off|auto|shadow|full|init]（无参=�
  *
  * 命令执行面全程 try/catch：handler 的任何异常都变成 `{ kind: 'error' }`，命令
  * 执行失败不能影响宿主回合。
+ * 0.27.0：写档成功后调用 `refreshAgent` 立即重算当前 Agent 的升级工具可见性
+ * （spec §6.3）；写档失败不刷新。
  * @param ctx - the plugin context.
  * @param config - the resolved plugin config (`projectSwitch` is read here).
+ * @param refreshAgent - `registerUpgradeTool` 返回的可见性重算函数。
  */
-function registerCommand(ctx, config) {
+function registerCommand(ctx, config, refreshAgent = () => {}) {
   if (typeof ctx?.inject !== 'function') return
   const handler = ({ agent, rawInput } = {}) => {
     try {
@@ -543,7 +551,17 @@ function registerCommand(ctx, config) {
       }
       // 0.15.0 新增子命令（spec §2.5）：扫项目并生成策略文件。已存在即拒绝，
       // 不覆盖用户手写的策略。
-      if (argument === 'init') return runInit(cwd, settings)
+      if (argument === 'init') {
+        const result = runInit(cwd, settings)
+        if (result.kind === 'success') {
+          try {
+            refreshAgent(agent)
+          } catch {
+            // visibility refresh is advisory; the file is already written
+          }
+        }
+        return result
+      }
       if (!PROJECT_MODES.includes(argument)) return { kind: 'error', text: COMMAND_USAGE }
 
       // 0.15.0 §2.3：切换档位只替换 `mode`，文件里其它策略字段必须保留；文件
@@ -552,6 +570,12 @@ function registerCommand(ctx, config) {
       if (!written.ok) {
         const detail = written.error === undefined ? '' : `（${written.error}）`
         return { kind: 'error', text: `保存失败：${written.reason}${detail}` }
+      }
+      // 0.27.0：写档成功后立即重算；写档失败保持旧可见性直到下一个事件。
+      try {
+        refreshAgent(agent)
+      } catch {
+        // visibility refresh is advisory; the file is already written
       }
       // `enabled: false` 时文件照写（文件是唯一真相），但要提示「当前不生效」，
       // 否则用户会以为切换失败。
@@ -590,18 +614,63 @@ function registerCommand(ctx, config) {
 const UPGRADE_TOOL_NAME = 'dispatch_upgrade_full'
 
 /**
- * 注册模型可调用的单向升级工具（spec `2026-11-18-dispatch-auto-mode-design.md`
- * §2.4）。
+ * 打印一条升级工具诊断；诊断自身异常绝不能影响插件加载。
+ * @param ctx - the plugin context.
+ * @param message - the diagnostic text.
+ */
+function warnUpgradeTool(ctx, message) {
+  try {
+    ctx?.logger?.warn?.(`dispatch-protocol: ${message}`)
+  } catch {
+    // diagnostics must never break plugin load
+  }
+}
+
+/**
+ * 计算一个 Agent 应当看到的升级工具名集合（spec §6.3/§6.4）。
  *
- * `when` 让工具只在「根代理 + 当前 auto」时出现在模型工具表里：off/shadow/full
- * 下不可见，子代理也不可见。工具只做 auto → full；降档仍走 `/dispatch` 或 dock。
- * 定义是手写的 `ToolDefinition`（不 import `@deepseek-ai/dsh-tools`），保持
- * `node test.mjs` 零依赖；`ctx.tools.register` 只校验 `output`，这个形状合法。
+ * 只读：每次都用 `readProjectPolicy` 重新读档（该函数按 `(路径, mtime)` 记忆化，
+ * 外部改文件后下一次读取自然命中新内容）。子代理一律 `[]`——不因项目档位是 auto
+ * 而放行；根代理只在当前项目档位 `auto` 时得到 `[UPGRADE_TOOL_NAME]`，
+ * `off`/`shadow`/`full` 都是 `[]`。读不到 cwd、读档抛错、没有 session 都按不可
+ * 见处理，绝不把异常抛给宿主。
+ * @param agent - the Agent whose visibility is being computed.
+ * @param config - the resolved plugin config (`projectSwitch` is read here).
+ * @returns the tool names the Agent may see; empty hides the tool.
+ */
+function upgradeVisibility(agent, config) {
+  try {
+    const session = agent?.session
+    if (session?.header?.origin === 'subagent') return []
+    const cwd = session?.cwd ?? session?.header?.cwd
+    if (typeof cwd !== 'string' || cwd.trim() === '') return []
+    return readProjectPolicy(cwd, config.projectSwitch).mode === 'auto' ? [UPGRADE_TOOL_NAME] : []
+  } catch {
+    return []
+  }
+}
+
+/**
+ * 注册模型可调用的单向升级工具（spec `2026-11-18-dispatch-auto-mode-design.md`
+ * §2.4；0.27.0 改用宿主 `AgentToolRegistry`，spec §6.2/§6.3）。
+ *
+ * 注册顺序固定为 `new AgentToolRegistry()` → `registry.register(definition)` →
+ * `ctx.tools.include(registry)` → 按 Agent `set(agent, names)`：先注册再 include，
+ * 让同名冲突或环在加载期失败；两个 disposer 都交给 `ctx.effect`，插件卸载时一并
+ * 移除。`ctx.tools.register(definition, { when })` 的 `when` 在 0.2.3-alpha.2 已
+ * 移除，本函数**不得**退回无条件 `ctx.tools.register`：注册或 include 失败时只
+ * 放弃升级工具（warn 一次），提示段、写入守卫、检查点、只读沙箱继续注册。
+ *
+ * 可见性刷新时机（spec §6.3）：插件加载时 `agents.list()` 的历史 Agent、
+ * `agent/created`、`session/event` 的 `agent-preset/selected`、`agent/pre-step`；
+ * `/dispatch` 与 execute 写档成功后由返回值 `refresh` 立即重算。`set` 从下一步
+ * 生效，因此 execute 内部仍保留档位守卫兜住同步竞争。
  * @param ctx - the plugin context.
  * @param config - the resolved plugin config.
+ * @returns `refresh(agent)`，供命令与 execute 写档后重算；工具不可用时返回 no-op。
  */
 function registerUpgradeTool(ctx, config) {
-  if (typeof ctx?.tools?.register !== 'function') return
+  const noRefresh = () => {}
   const definition = {
     name: UPGRADE_TOOL_NAME,
     description: 'Switch the current project from the auto dispatch mode to full. Call only after the user explicitly confirms; never call on your own.',
@@ -633,24 +702,69 @@ function registerUpgradeTool(ctx, config) {
       recordDecision(config.log, agent, {
         kind: 'project', decision: 'switched', reason: 'user-confirmed', mode: 'full', file: written.file,
       })
+      // 0.27.0：写档成功后立即重算，下一步不再向该 Agent 提供升级工具。
+      try {
+        refresh(agent)
+      } catch {
+        // visibility refresh is advisory; the write already succeeded
+      }
       return `已切换为 full（${written.file}）；后续步骤按 full 执行。`
     },
   }
+  let registry
   try {
-    ctx.effect(() => ctx.tools.register(definition, {
-      when: ({ agent }) => {
-        try {
-          if (agent?.session?.header?.origin === 'subagent') return false
-          const cwd = agent?.session?.cwd ?? agent?.session?.header?.cwd
-          return readProjectPolicy(cwd, config.projectSwitch).mode === 'auto'
-        } catch {
-          return false
-        }
-      },
-    }))
-  } catch {
-    // 工具注册失败不影响其余机制；提示段仍给出 dock / 命令的兜底路径。
+    if (typeof ctx?.tools?.include !== 'function') return noRefresh
+    registry = new AgentToolRegistry()
+    ctx.effect(() => registry.register(definition), 'dispatch-protocol: upgrade tool')
+    ctx.effect(() => ctx.tools.include(registry), 'dispatch-protocol: upgrade tool registry')
+  } catch (error) {
+    // 注册/ include 局部失败：只放弃升级工具，其余机制继续（spec §6.7）。
+    warnUpgradeTool(ctx, `upgrade tool unavailable: ${error?.message ?? String(error)}`)
+    return noRefresh
   }
+
+  /**
+   * 写入一个 Agent 的可见集合；单个 Agent 失败只记录该 Agent，继续刷新其余
+   * Agent，下一次事件再试（spec §6.7）。
+   * @param agent - the exact Agent whose set changes.
+   */
+  const refresh = (agent) => {
+    if (agent === undefined || agent === null) return
+    try {
+      registry.set(agent, upgradeVisibility(agent, config))
+    } catch (error) {
+      warnUpgradeTool(
+        ctx,
+        `cannot refresh upgrade-tool visibility for agent ${agent?.id ?? '?'}: ${error?.message ?? String(error)}`,
+      )
+    }
+  }
+
+  // 插件加载前已存在的 Agent 不会再有 `agent/created`：按 `agents.list()` 立即
+  // 补算。枚举本身抛错不影响已注册的工具与其余机制。
+  try {
+    for (const agent of ctx.agents?.list?.() ?? []) refresh(agent)
+  } catch (error) {
+    warnUpgradeTool(ctx, `cannot enumerate agents: ${error?.message ?? String(error)}`)
+  }
+
+  // 之后的刷新时机（spec §6.3）。`agent/pre-step` 是 waterfall：先让原链路给出
+  // 本步判定，再重算集合，因此外部改档最多晚一个步骤生效（与宿主
+  // dsh-plan-mode 的 `offerExit` 同形）。
+  if (typeof ctx?.on === 'function') {
+    ctx.on('agent/created', ({ agent } = {}) => refresh(agent))
+    ctx.on('session/event', (session, event) => {
+      if (event?.type !== 'agent-preset/selected') return
+      const agent = ctx.agents?.get?.(session?.id)
+      if (agent !== undefined) refresh(agent)
+    })
+    ctx.on('agent/pre-step', async ({ agent } = {}, next) => {
+      const decision = typeof next === 'function' ? await next() : undefined
+      refresh(agent)
+      return decision
+    })
+  }
+  return refresh
 }
 
 /**
@@ -763,11 +877,13 @@ export function apply(ctx, rawConfig) {
     interpolate: false,
   }))
 
-  // 0.14.0 `/dispatch` 宿主命令：无参查询、带参写标记文件（spec §3.1）。
-  registerCommand(ctx, config)
+  // 0.16.0 模型可调用的单向升级工具（spec §2.4）；0.27.0 改用宿主
+  // `AgentToolRegistry`，先建注册表并 include，再按 Agent 计算可见集合。
+  const refreshUpgradeTool = registerUpgradeTool(ctx, config)
 
-  // 0.16.0 模型可调用的单向升级工具（spec §2.4）。
-  registerUpgradeTool(ctx, config)
+  // 0.14.0 `/dispatch` 宿主命令：无参查询、带参写标记文件（spec §3.1）。
+  // 写档成功后用上面的 refresh 立即重算当前 Agent 的升级工具可见性。
+  registerCommand(ctx, config, refreshUpgradeTool)
 
   // 0.9.0 写入守卫：唯一能真正阻止一次写入的地方。`ctx.effect` 持有 disposer，
   // 插件卸载时守卫一并消失；`inject` 里的 `'tools'` 保证 `ctx.tools` 存在。

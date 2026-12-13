@@ -12,7 +12,7 @@
  *
  * 依据：docs/superpowers/specs/2026-11-25-subagent-route-structural-ownership-design.md
  *       §4.1（roles 退役：路由失效安全、沙箱失效放宽）、§6.3（检查项清单）、
- *       §9（三处钉路不再互相踩踏，不一致只剩运维统一性问题，故 route-coverage 只 WARN）；
+ *       §9（两处工具钉路不再互相踩踏，不一致只剩运维统一性问题，故 route-coverage 只 WARN）；
  *       0.4.1 patch plan §6 / 评审主文档 §10.3-P1（只读沙箱失守的实证）。
  *       本脚本是发布流程的防漂移核验：插件走 GitHub 依赖安装到 profile 后，
  *       用本脚本在发布前后各跑一次。
@@ -25,7 +25,8 @@
  *       [FAIL] <name> — <detail>；WARN 只提示，不计 fail。检查项为
  *       installed-dir / version / files / readonly-tool / spike-tool /
  *       whitelist-mode / route-coverage / roles-migration / presets-override
- *       （whitelist-mode 恒 PASS 只报告注入式/兜底式；0.25.0 起 route-alignment
+ *       （whitelist-mode 恒 PASS，只把官方 defaultModel 真相源与 model-pin 0.6.0 的兜底边界说清；
+ *       0.25.0 起 route-alignment
  *       退役——两份事实已由结构钉路消除，改为 route-coverage 的 WARN 级一致性
  *       提示；profile-roles 随 model-pin 0.5.0 的 roles 退役一并删除，roles 面
  *       由 roles-migration 承担）。
@@ -334,11 +335,11 @@ function checkReadonlyTool(installedDir) {
   );
 }
 
-// ---- 0.23.0 白名单模式提示 --------------------------------------------------
-// model-pin 0.4.0 起注入感知白名单：profile 启用了
-// subagent-model-selection-settings（enabled: true）→ 注入式（descriptor /
-// 首请求 / 冷恢复一致）；否则兜底式（agent/created select）。两种模式都能用，
-// 本项恒 PASS，只把不可见的语义差异变成可见。
+// ---- 0.23.0 白名单模式提示（0.27.0 修正真相源） ------------------------------
+// 0.3 起子代理默认路由的真相源是官方「子智能体」设置的 defaultModel；
+// subagent-model-pin 0.6.0 删除了 tools/execute 注入与顶层 provider/model 的
+// 运行语义，只保留 agent/created 对 defaultRoute() 的兜底。本项恒 PASS，把
+// 「白名单只影响官方 subagent 工具」这件事变成可见，不再要求旧字段。
 
 function checkWhitelistMode(ymlPath) {
   let lines;
@@ -353,16 +354,16 @@ function checkWhitelistMode(ymlPath) {
   pass(
     'whitelist-mode',
     enabled
-      ? `注入式：白名单已启用（L${row.line}），model-pin 走 tools/execute 注入`
-      : '兜底式：无白名单策略，model-pin 跳过注入、走 agent/created select（可用；要 descriptor 一致就在「子智能体」设置页启用白名单）',
+      ? `官方子智能体路由白名单已启用（L${row.line}）；默认路由仍以官方「子智能体」设置的 defaultModel 为准，model-pin 0.6.0 不再注入 tools/execute`
+      : '未启用官方子智能体路由白名单；默认路由以官方「子智能体」设置 defaultModel 为准，model-pin 0.6.0 只在 agent/created 对 defaultRoute() 兜底（旧 provider/model 字段被忽略）',
   );
 }
 
 // ---- 0.25.0 钉路覆盖（route-coverage，WARN 级）与 roles 退役迁移 --------------
-// 0.25.0 起三处钉路各自独立、不再互相踩踏：
-//   tool-subagent-readonly.agentOptions / tool-subagent-spike.agentOptions /
-//   model-pin 顶层 provider+model。不一致只剩运维统一性问题（spec §9），所以只
-//   WARN；任一处缺失时降级为单项提示，不 FAIL、不崩脚本。
+// 0.27.0 修正真相源：子代理默认路由归官方「子智能体」设置的 defaultModel。
+// subagent-model-pin 0.6.0 起顶层 provider/model 被运行时忽略，不再作为一致性
+// 基准；只比较两个工具实例自己的 agentOptions 钉路（readonly / spike）。旧字段
+// 仍存在时只给一条迁移提示，绝不要求用户保留它们。
 
 // 取块体内某个嵌套段（如 agentOptions:）的路由字段。
 // 段从 `key:` 行之后开始，到第一个缩进 <= key 行缩进的非空非注释行为止。
@@ -409,7 +410,7 @@ const routeTextOf = (route) => route === null
   ? '缺失'
   : `${route.provider ?? '?'}/${route.model ?? '?'}${normEffort(route) === undefined ? '' : ` effort=${normEffort(route)}`}`
 
-// 三处钉路是否同一条路由：provider/model 必须相等，effort 按「未 pin = undefined」比较。
+// 两处工具钉路是否同一条路由：provider/model 必须相等，effort 按「未 pin = undefined」比较。
 function sameRoute(a, b) {
   return a.provider === b.provider && a.model === b.model && normEffort(a) === normEffort(b)
 }
@@ -458,14 +459,15 @@ function effectiveModelPinRoute(profileLines, modelPinBundleLines) {
 }
 
 /**
- * 比对三处钉路：readonly 工具、spike 工具、model-pin 顶层路由。
+ * 比对两个工具实例的钉路：readonly、spike。model-pin 顶层 provider/model 自
+ * 0.6.0 起被运行时忽略，只作为迁移提示，不参与一致性判定。
  * 纯函数：输入 yml 行数组，返回判定；不读盘、不打印。
  * @param profileLines - profile 的 cordis.patch.yml 行
  * @param bundleLines - dispatch-protocol 安装副本的行（可为 null）
  * @param modelPinBundleLines - subagent-model-pin 安装副本的行（可为 null）
  * @returns `{ level, status, routes }`：status ∈ aligned | drift | incomplete |
- *   override-without-pin；level ∈ pass | warn；routes 每项 `{ route, source, line }`
- *   （无钉路的覆盖段 route 为 null）或 null。
+ *   override-without-pin | model-pin-retired；level ∈ pass | warn；routes 每项
+ *   `{ route, source, line }`（无钉路的覆盖段 route 为 null）或 null。
  */
 export function assessRouteCoverage(profileLines, bundleLines, modelPinBundleLines) {
   const routes = {
@@ -473,18 +475,20 @@ export function assessRouteCoverage(profileLines, bundleLines, modelPinBundleLin
     spike: effectiveToolRoute(profileLines, bundleLines, 'tool-subagent-spike'),
     modelPin: effectiveModelPinRoute(profileLines, modelPinBundleLines),
   }
-  const entries = Object.values(routes)
+  const pins = [routes.readonly, routes.spike]
   const hasRoute = (entry) => entry !== null && entry.route !== null
     && entry.route.provider !== undefined && entry.route.model !== undefined
   // profile 覆盖段存在但缺 agentOptions：运行时该工具没有钉路，子代理继承父路由
   // （config 整体替换，bundle 默认不生效）。0.5.0 起 R4' 不再覆盖它，只剩「子代理
   // 跑父路由」的成本问题，所以只 WARN、不报一致性。
-  if (entries.some((entry) => entry !== null && entry.route === null)) {
+  if (pins.some((entry) => entry !== null && entry.route === null)) {
     return { level: 'warn', status: 'override-without-pin', routes }
   }
   // 其余缺失：降级为单项提示（readonly-tool / spike-tool 已各自断言安装副本，这里不重复 FAIL）。
-  if (!entries.every(hasRoute)) return { level: 'pass', status: 'incomplete', routes }
-  const aligned = entries.every((entry) => sameRoute(entry.route, entries[0].route))
+  if (!pins.every(hasRoute)) return { level: 'pass', status: 'incomplete', routes }
+  // 退役字段仍在：只提示迁移，不参与比较、不要求保留（0.27.0）。
+  if (routes.modelPin !== null) return { level: 'warn', status: 'model-pin-retired', routes }
+  const aligned = sameRoute(pins[0].route, pins[1].route)
   return { level: aligned ? 'pass' : 'warn', status: aligned ? 'aligned' : 'drift', routes }
 }
 
@@ -618,7 +622,7 @@ function readYmlLines(ymlPath) {
   }
 }
 
-/** route-coverage：三处钉路一致性，只 WARN（不一致不 FAIL、不崩脚本）。 */
+/** route-coverage：两处工具钉路一致性，只 WARN（不一致不 FAIL、不崩脚本）。 */
 function checkRouteCoverage(installedDir, ymlPath) {
   const profileLines = readYmlLines(ymlPath)
   if (profileLines === null) {
@@ -644,11 +648,15 @@ function checkRouteCoverage(installedDir, ymlPath) {
     pass('route-coverage', `钉路未取齐，降级为单项提示（readonly-tool / spike-tool 已各自断言安装副本）：${detail}`);
     return;
   }
-  if (status === 'aligned') {
-    pass('route-coverage', `三处钉路一致：${detail}`);
+  if (status === 'model-pin-retired') {
+    warn('route-coverage', `model-pin 顶层 provider/model 自 0.6.0 起被运行时忽略，不再作为一致性基准；子代理默认路由的真相源是官方「子智能体」设置的 defaultModel（旧字段可删，不删也不生效）：${detail}`);
     return;
   }
-  warn('route-coverage', `三处钉路不一致（不再互相踩踏，只是运维不统一；要统一就按 id 整段覆盖对应工具或 model-pin 顶层路由）：${detail}`);
+  if (status === 'aligned') {
+    pass('route-coverage', `两处工具钉路一致：${detail}`);
+    return;
+  }
+  warn('route-coverage', `两个工具实例的钉路不一致（不再互相踩踏，只是运维不统一；要统一就按 id 整段覆盖对应工具的 agentOptions）：${detail}`);
 }
 
 /** roles-migration：roles 表已退役；带 sandbox 的角色必须 FAIL（失效方向是放宽约束）。 */
