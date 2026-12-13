@@ -1,69 +1,48 @@
-// subagent-model-pin — default every subagent to a low-cost model route while
-// keeping an escape hatch: an explicit `provider`/`model` on the delegation call
-// wins, and the pin only fills in when nobody chose.
+// subagent-model-pin — 0.6.0 (DSH 0.3.x).
 //
-// Why the tool-call scan: the DSH event layer carries no record of *why* a child
-// route was chosen. `resolveChildAgentOptions()` merges the parent route into the
-// child options unconditionally, so at creation time a child explicitly
-// delegated to the parent's own route is indistinguishable from one that merely
-// inherited it. Comparing the resolved route with the parent route therefore
-// cannot work for the most common upgrade case (upgrading to the model the main
-// agent already runs). The delegating tool call is the only durable evidence: its
-// arguments keep the model-facing `provider`/`model`/`reasoning_effort` fields
-// exactly as the model wrote them, and the child's `subagent/descriptor` label
-// equals that call's `description`, so concurrent sibling delegations cannot
-// swap routes.
+// The official "子智能体 / subagents" setting now owns the default route for
+// plain delegated children (`defaultModel`), and the stock `subagent` tool
+// already consumes it. This plugin therefore no longer intercepts or re-selects
+// ordinary subagents: it keeps only the fallbacks the official capability does
+// not cover — `subagent_fork`, workflow children (no descriptor label) and
+// continuations that recorded no route — plus the top-level `sandbox` narrowing.
 //
-// 0.5.0 retired the role table and the label-prefix route tiers. A child whose
-// tool pins its own route at creation (`subagent_readonly`, `subagent_spike`,
-// any future tool with `agentOptions`) must never be re-selected here: it
-// carries a `subagent/descriptor` label and no delegating tool call matches it,
-// so the created handler keeps the creation-time route (R4' below).
-//
-// Why the injection instead of preset config: in the web/desktop profile the
-// top-level `tool-subagent` entry is disabled and the live tool is mounted inside
-// `preset-standard`, whose `plugins` list is plain config data — profile patches
-// cannot target it, and a patch `config` is replaced wholesale (no deep merge),
-// so `agentOptions` cannot be added there.
-//
-// Why created-time `agent.model.select()`: since 0.2.2 the loop fixes a step's
-// model at `preStep` start (`agent.model.current()`, before tools and prompt
-// assembly) and *throws* when an `agent/request` middleware proposes a different
-// provider/model/effort afterwards. The old request-level rewrite therefore
-// failed every child whose route was not already final at creation (workflow
-// children, cold resume, an uncommitted parent `tool/call`). `agent.model` is the
-// supported write path: `select()` appends a durable `model/selection` event, and
-// `agent/created` is admitted serially and awaited before the child's first
-// `preStep`, so one select here fixes the route for the whole session.
-//
-// Verified extension points (dsh app.asar, 0.2.2-rc.1):
-//   - `agent/created` fires serial with { agent, source, signal? }; root-level
-//     listeners receive it, and it runs before the child's first `preStep`.
-//   - Per-agent behavior is registered on `agent.ctx` and disposed with it.
-//   - `agent.model` is an AgentModel: `current()` (pending ?? lastUsed ?? the
-//     creation-time options) and `select({ provider, model, reasoningEffort? })`,
-//     which appends a durable `model/selection` event. `select()` validates no
-//     allow-list, so route validity stays the plugin's responsibility.
-//   - `agent/request` is a waterfall whose resolved value becomes the request
-//     config, but 0.2.2 throws when it changes provider/model/effort after step
-//     preparation — this plugin no longer registers on it.
-//   - Subagents carry `session.header.origin === 'subagent'`; the delegating
-//     session id is `session.header.parentSession`.
-//   - `ctx.on(name, listener, options)`; a boolean third argument means
-//     `{ prepend: true }`, i.e. outermost in the waterfall.
-//   - `sessions` is an injectable service; `session.requestHeader()?.config`
-//     exposes the route the parent actually last requested.
+// Host facts this file depends on (0.3.0-rc.1):
+//   - `subagentModelSelection.defaultRoute()` returns `{ provider, model }` or
+//     undefined; the service is optional and is read through `ctx.get()` so a
+//     missing service degrades instead of breaking plugin activation.
+//   - `agent/created` fires serially before the child's first `preStep`, and
+//     `agent.model.select()` is the supported write path (it appends a durable
+//     `model/selection` event). `agent.model.current()` projects the route the
+//     child was created with.
 //   - `session.snapshotEvents()` returns committed events: the child's
-//     `subagent/descriptor` (with `label`) and the parent's `tool/call` (with
-//     `name` and JSON-encoded `arguments`).
+//     `subagent/descriptor` (`mode`, `label`, and for continuable children
+//     `agentProvider` / `agentModel`), and the parent's `tool/call`
+//     (`name` plus the JSON-encoded model-facing `arguments`).
+//
+// Why the parent tool-call scan: the event layer carries no record of *why* a
+// child route was chosen, and `resolveChildAgentOptions()` merges the parent
+// route into the child unconditionally. The delegating call's arguments are the
+// only durable evidence of an explicit choice; its `description` equals the
+// child's descriptor label, so concurrent siblings cannot swap routes.
+//
+// `DELEGATION_TOOLS` below only answers "which tool/call names are delegation
+// calls". It does not mean these tools accept route arguments: `subagent_fork`
+// carries no `provider` / `model` / `reasoning_effort` fields, so it is always
+// explicit=false and lands in the fork fallback branch.
 
 import { appendFileSync } from 'node:fs'
 import { join } from 'node:path'
 import z from '@deepseek-ai/schemastery'
 import { SANDBOX_MODES, readOptionalString, readVolatile } from './lib/routes.mjs'
 
-/** Delegation tools whose arguments carry model-facing route fields. */
-const DELEGATION_TOOLS = new Set(['subagent', 'subagent_fork'])
+/**
+ * Delegation tool names recognised in the parent's `tool/call` events.
+ *
+ * Membership only identifies a delegation call; the branch decision is made on
+ * `data.name` (see the created handler below).
+ */
+export const DELEGATION_TOOLS = new Set(['subagent', 'subagent_fork'])
 
 /**
  * Log path, resolved per write so tests can redirect it and the file only
@@ -91,10 +70,9 @@ const sandboxSchema = z.union([
 /**
  * The retired role-table entry shape.
  *
- * Kept in the schema on purpose (0.5.0): old profiles still carry `roles`, and a
+ * Kept in the schema on purpose: old profiles still carry `roles`, and a
  * load-time rejection would take the whole plugin down. The field is accepted
- * and ignored at runtime — `apply()` warns once and never reads an entry. The
- * next major version removes the field (load-time error with migration advice).
+ * and ignored at runtime — `apply()` warns once and never reads an entry.
  */
 const roleSchema = z.object({
   match: z.string().required(),
@@ -107,18 +85,19 @@ const roleSchema = z.object({
 /**
  * Activation-time config schema.
  *
- * The four `.volatile()` fields are exactly the ones the Plugins-page config
- * card may write: the settings transport (`remote.settings.mutate`) refuses
- * non-volatile paths, and the Host updates volatile references in place when
- * the profile patch changes — no remount, no restart. Every read of a volatile
- * field must go through `readVolatile`/`readOptionalString` at call time.
- * `roles` (retired, ignored), `force`, `depth`, `sandbox` and
- * `injectDelegationDefaults` stay YAML-only by construction.
+ * 0.6.0 retires the routing fields: `provider`, `model`, `reasoningEffort`,
+ * `force` and `injectDelegationDefaults` are still accepted so old profiles and
+ * old settings documents keep loading, but they no longer drive any runtime
+ * decision. They stay `.volatile()` only so a settings document written by the
+ * 0.5.0 config card keeps resolving; nothing writes them any more.
+ *
+ * `debug`, `depth`, `sandbox` and `roles` keep their 0.5.0 semantics (`roles`
+ * accepted but ignored).
  */
 export const Config = z.object({
-  provider: z.string().default('').volatile(),
-  model: z.string().default('').volatile(),
-  reasoningEffort: z.string().default('').volatile(),
+  provider: z.string().volatile(),
+  model: z.string().volatile(),
+  reasoningEffort: z.string().volatile(),
   debug: z.boolean().default(false).volatile(),
   roles: z.array(roleSchema),
   force: z.boolean(),
@@ -128,16 +107,21 @@ export const Config = z.object({
 })
 
 /**
- * Read the child's own descriptor label.
+ * Read the child's own `subagent/descriptor`.
+ *
+ * Scans backwards because a fork seed may replay an ancestor descriptor before
+ * the child's own one; the last matching event belongs to this child.
  * @param agent - the newly created child agent.
- * @returns the delegation `description`, or undefined when unavailable.
+ * @returns the descriptor data object, or undefined when unavailable.
  */
-function readChildLabel(agent) {
+function readChildDescriptor(agent) {
   try {
     const events = agent?.session?.snapshotEvents?.() ?? []
     for (let i = events.length - 1; i >= 0; i--) {
       const event = events[i]
-      if (event?.type === 'subagent/descriptor' && typeof event.data?.label === 'string') return event.data.label
+      if (event?.type === 'subagent/descriptor' && event.data !== null && typeof event.data === 'object') {
+        return event.data
+      }
     }
   } catch {
     // fall through to unknown
@@ -146,36 +130,14 @@ function readChildLabel(agent) {
 }
 
 /**
- * Whether the calling session carries a recorded subagent model-selection
- * policy (0.4.0).
+ * Find the delegation call that produced this child.
  *
- * The settings plugin appends one durable `subagent/model-selection-policy`
- * event per session when the route whitelist is enabled. Injection below
- * equals an explicit route choice, and explicit choices are gated by that
- * policy: without a recorded one the delegation tool permits only the parent
- * route, so an injected pin would fail the delegation outright. The
- * created-time `select()` bypasses the whitelist, so skipping the injection
- * degrades descriptor consistency, never availability — this is what makes a
- * stock install (whitelist off by default) work without hand configuration.
- * @param agent - the calling agent on the `tools/execute` exec.
- * @returns true when a policy event is committed on the calling session.
- */
-function hasModelSelectionPolicy(agent) {
-  try {
-    const events = agent?.session?.snapshotEvents?.() ?? []
-    return events.some((event) => event?.type === 'subagent/model-selection-policy')
-  } catch {
-    return false
-  }
-}
-
-/**
- * Find the delegation call that produced this child and report whether it chose
- * a route explicitly.
+ * Only fields actually present in the model-facing arguments count as an
+ * explicit route: `subagent_fork` exposes none, so its calls are explicit=false.
  * @param parent - the delegating Session.
  * @param label - the child's descriptor label.
- * @returns true for an explicit route/effort field, false for a plain
- *   inheritance call, and undefined when no matching call can be found.
+ * @returns `{ explicit, name }` for the matching call, or undefined when no
+ *   matching committed call can be found.
  */
 function readDelegationChoice(parent, label) {
   if (label === undefined) return undefined
@@ -185,7 +147,7 @@ function readDelegationChoice(parent, label) {
       const event = events[i]
       if (event?.type !== 'tool/call') continue
       const data = event.data ?? {}
-      if (!DELEGATION_TOOLS.has(data.name)) continue
+      if (typeof data.name !== 'string' || !DELEGATION_TOOLS.has(data.name)) continue
       let args
       try {
         args = JSON.parse(data.arguments)
@@ -193,7 +155,10 @@ function readDelegationChoice(parent, label) {
         continue
       }
       if (args?.description !== label) continue
-      return args.provider !== undefined || args.model !== undefined || args.reasoning_effort !== undefined
+      const explicit = args.provider !== undefined
+        || args.model !== undefined
+        || args.reasoning_effort !== undefined
+      return { explicit, name: data.name }
     }
   } catch {
     // fall through to unknown
@@ -202,30 +167,12 @@ function readDelegationChoice(parent, label) {
 }
 
 /**
- * Read the top-level default route.
- *
- * The three fields are `.volatile()`, so they are re-read on every call: the
- * Plugins-page config card swaps the references in place and the next
- * delegation must see the new route without a restart.
- * @param config - plugin config.
- * @returns `{ provider, model, reasoningEffort }` with unset fields undefined.
- */
-function readDefaultRoute(config) {
-  return {
-    provider: readOptionalString(config?.provider),
-    model: readOptionalString(config?.model),
-    reasoningEffort: readOptionalString(config?.reasoningEffort),
-  }
-}
-
-/**
  * Narrow one child session to the top-level `sandbox` mode.
  *
  * The child's permission scope is fixed when the delegation starts and can
  * never be widened from inside; `session.append('sandbox/mode', …)` is the
  * durable write path and the last event wins, so appending here (before the
- * child's first tool call) confines it without touching the parent. The retired
- * role table no longer supplies a mode: `roles[].sandbox` is ignored.
+ * child's first tool call) confines it without touching the parent.
  * @param agent - the newly created child agent.
  * @param mode - the sandbox mode to append.
  * @param log - diagnostic sink.
@@ -251,8 +198,8 @@ function applyPinnedSandbox(agent, mode, log) {
  * `current()` projects `pending ?? lastUsed` and falls back to the route the
  * agent was constructed with. On resume the descriptor route was already
  * selected during setup (before `agent/created` is announced), so this is the
- * restored route; otherwise it is the creation-time route (explicit delegation
- * choice, else the parent route merged in by `resolveChildAgentOptions()`).
+ * restored route; otherwise it is the creation-time route (the official
+ * tool's choice, else the parent route merged in by `resolveChildAgentOptions`).
  * @param agent - the newly created child agent.
  * @returns `{ provider, model }`, or undefined when no route is recorded yet.
  */
@@ -263,12 +210,12 @@ function readCurrentRoute(agent) {
       return { provider: current.provider, model: current.model }
     }
   } catch {
-    // An unreadable model counts as "no route", so the pin still applies.
+    // An unreadable model counts as "no route", so the fallback still applies.
   }
   return undefined
 }
 
-/** Compare two routes by `(provider, model)` only, as the behavior matrix says. */
+/** Compare two routes by `(provider, model)` only. */
 function sameRoute(left, right) {
   return left !== undefined && right !== undefined
     && left.provider === right.provider && left.model === right.model
@@ -280,17 +227,57 @@ function routeText(route) {
 }
 
 /**
- * Whether the pin provider is registered with the LLM service.
+ * Read the official subagent default route through the optional service.
  *
- * The runtime exposes no synchronous provider/model *resolution*: `listModels`,
- * `resolveModelInfo` and `resolveCallConfig` all await an adapter. `listProviders()`
- * is the only synchronous query, and it covers the provider half — it names every
- * route an adapter is currently registered for. A model id cannot be checked
- * without awaiting an adapter, so "this model exists" stays the operator's
- * assertion (see README, "路由合法性"). Never blocks: an unanswerable query
- * (no llm service, an older surface) returns undefined and the pin proceeds.
+ * `subagentModelSelection` is deliberately not in `inject`: a missing service is
+ * the normal degradation path (no official default configured / older host), and
+ * the plugin must keep working without it. Every failure mode funnels into
+ * `undefined` plus a single migration-style warning per activation; later
+ * attempts only write debug logs.
  * @param ctx - the host context.
- * @param provider - the provider id the pin wants to select.
+ * @param onUnavailable - called with a short reason on the first failed read.
+ * @returns `{ provider, model }` or undefined.
+ */
+function readOfficialDefaultRoute(ctx, onUnavailable) {
+  let service
+  try {
+    service = ctx?.get?.('subagentModelSelection')
+  } catch (error) {
+    onUnavailable(`ctx.get threw: ${error?.message ?? error}`)
+    return undefined
+  }
+  if (service === undefined || service === null) {
+    onUnavailable('the subagentModelSelection service is not available')
+    return undefined
+  }
+  let route
+  try {
+    route = typeof service.defaultRoute === 'function' ? service.defaultRoute() : undefined
+  } catch (error) {
+    onUnavailable(`defaultRoute() threw: ${error?.message ?? error}`)
+    return undefined
+  }
+  if (route === undefined || route === null) {
+    onUnavailable('defaultRoute() returned undefined (no official default model configured)')
+    return undefined
+  }
+  if (typeof route.provider !== 'string' || route.provider.length === 0
+    || typeof route.model !== 'string' || route.model.length === 0) {
+    onUnavailable('defaultRoute() returned an unusable provider/model pair')
+    return undefined
+  }
+  // Only the route fields are taken over: reasoning effort is never carried.
+  return { provider: route.provider, model: route.model }
+}
+
+/**
+ * Whether the target provider is registered with the LLM service.
+ *
+ * `listProviders()` is the only synchronous query; a model id cannot be checked
+ * without awaiting an adapter, so "this model exists" stays the operator's
+ * responsibility. An unanswerable query returns undefined and the select proceeds.
+ * @param ctx - the host context.
+ * @param provider - the provider id the default route wants.
  * @returns true/false when the runtime can answer, undefined when it cannot.
  */
 function providerRegistered(ctx, provider) {
@@ -314,80 +301,55 @@ export function apply(ctx, config) {
     if (readVolatile(config?.debug) === true) writeLog(message)
   }
 
-  const provider = readOptionalString(config?.provider)
-  const model = readOptionalString(config?.model)
-  const depth = config?.depth
-  // `force: true` restores the old always-override behavior (no escape hatch).
-  const force = config?.force === true
-  // The only sandbox narrowing left (0.5.0): the top-level field, applied to
-  // every subagent at the configured depth. YAML-only, not volatile.
-  const sandbox = config?.sandbox
-
-  if (provider === undefined) throw new Error('subagent-model-pin: config.provider is required')
-  if (model === undefined) throw new Error('subagent-model-pin: config.model is required')
-  if (sandbox !== undefined && !SANDBOX_MODES.includes(sandbox)) {
-    throw new Error(`subagent-model-pin: config.sandbox must be one of ${SANDBOX_MODES.join(', ')}`)
-  }
-
-  // 0.5.0: the role table is retired. Old profiles keep loading (the schema
-  // still accepts `roles`), but every entry is ignored at runtime. Warn once per
-  // activation — a silent loss matters most for `roles[].sandbox`, whose failure
-  // direction is a *widened* sandbox.
-  const roles = readVolatile(config?.roles)
-  if (Array.isArray(roles) && roles.length > 0) {
+  const warn = (message) => {
     try {
-      ctx.logger?.warn?.('subagent-model-pin: roles 已退役——只读评审/勘察/spike 的路由与沙箱由 dispatch-protocol 的组合结构钉死；普通 subagent 角色分档删除，默认路由见顶层 provider/model；详见 README 版本历史 0.5.0')
+      ctx.logger?.warn?.(message)
     } catch {
       // A logger hiccup must never block activation.
     }
   }
 
-  log(`apply() called with provider=${provider} model=${model} effort=${readOptionalString(config?.reasoningEffort) ?? '-'} roles=${Array.isArray(roles) ? roles.length : 0} (retired, ignored) force=${force}`)
+  const depth = config?.depth
+  // The only sandbox narrowing left: the top-level field, applied to every
+  // subagent at the configured depth. YAML-only, not volatile.
+  const sandbox = config?.sandbox
 
-  // Fill the default route into the delegation arguments *before* the child is
-  // created. `subagent/descriptor.agentModel` snapshots the creation-time
-  // options and `continuation.resume()` rebuilds `agentOptions` from that
-  // descriptor, so a route chosen only later would leave both points describing
-  // a route that was never requested. Injecting here makes the descriptor, the
-  // first request and a cold resume agree. Workflow children and continuations
-  // carry no delegation arguments and still fall back to the `agent/created`
-  // select below.
-  //
-  // `exec.arguments` is deep-frozen by the tool registry, so the whole object
-  // is replaced instead of mutated. An explicit `provider`/`model` on the call
-  // is never overridden.
-  if (config?.injectDelegationDefaults !== false) {
-    ctx.on('tools/execute', async (exec, next) => {
-      try {
-        const args = exec?.arguments
-        const injectable = typeof exec?.name === 'string' && DELEGATION_TOOLS.has(exec.name)
-          && args !== null && typeof args === 'object' && !Array.isArray(args)
-          && args.provider === undefined && args.model === undefined
-        if (injectable) {
-          // 0.4.0: injection equals explicit selection, and explicit selection
-          // is gated by the session's model-selection policy. No policy → the
-          // tool would reject the injected route, so skip the injection and let
-          // the created-time select() pin the route instead (it bypasses the
-          // whitelist). Descriptor consistency is the only thing given up.
-          if (!hasModelSelectionPolicy(exec.agent)) {
-            log(`tools/execute inject skipped (no model-selection policy on the calling session) -> ${exec.name} label=${JSON.stringify(args.description)}`)
-          } else {
-            const route = readDefaultRoute(config)
-            exec.arguments = {
-              ...args,
-              provider: route.provider,
-              model: route.model,
-              ...(route.reasoningEffort === undefined ? {} : { reasoning_effort: route.reasoningEffort }),
-            }
-            log(`tools/execute inject ${route.provider}/${route.model} -> ${exec.name} label=${JSON.stringify(args.description)}`)
-          }
-        }
-      } catch (error) {
-        // Injection is best-effort: never block a delegation on it.
-        log(`tools/execute inject ERROR ${error?.message ?? error}`)
-      }
-      return next()
-    }, true)
+  if (sandbox !== undefined && !SANDBOX_MODES.includes(sandbox)) {
+    // `sandbox` stays the one load-time validation: its failure direction is a
+    // *widened* permission scope.
+    throw new Error(`subagent-model-pin: config.sandbox must be one of ${SANDBOX_MODES.join(', ')}`)
+  }
+
+  // 0.6.0: the routing fields are retired. Old profiles keep loading (the schema
+  // still accepts them), but they no longer decide any route. Warn once per
+  // activation, not per field — a silent loss matters most for users whose pin
+  // suddenly stopped applying.
+  const retiredRouteValues = [
+    readOptionalString(config?.provider),
+    readOptionalString(config?.model),
+    readOptionalString(config?.reasoningEffort),
+  ].filter((value) => value !== undefined)
+  const force = config?.force === true
+  const injectDefaults = config?.injectDelegationDefaults === true
+  if (retiredRouteValues.length > 0 || force || injectDefaults) {
+    warn('subagent-model-pin: provider/model/reasoningEffort/force/injectDelegationDefaults 已退役并被忽略——普通 subagent 的默认路由改由官方「子智能体」设置的 defaultModel 决定；本插件只保留 subagent_fork、workflow 与未记录路由的 continuation 兜底。请在设置页配置默认模型，详见 README「从 0.5.0 迁移」')
+  }
+
+  // 0.5.0: the role table is retired. Every entry is ignored at runtime.
+  const roles = readVolatile(config?.roles)
+  if (Array.isArray(roles) && roles.length > 0) {
+    warn('subagent-model-pin: roles 已退役——只读评审/勘察/spike 的路由与沙箱由 dispatch-protocol 的组合结构钉死；普通 subagent 角色分档删除，默认路由见官方「子智能体」设置；详见 README 版本历史 0.5.0')
+  }
+
+  log(`apply() called with depth=${String(depth)} sandbox=${String(sandbox)} roles=${Array.isArray(roles) ? roles.length : 0} (retired, ignored) retiredRoute=${retiredRouteValues.length > 0}`)
+
+  /** Warn once per activation when the official default route cannot be read. */
+  let defaultRouteWarned = false
+  const noteDefaultRouteUnavailable = (reason) => {
+    log(`defaultRoute unavailable (${reason}); keep the creation route`)
+    if (defaultRouteWarned) return
+    defaultRouteWarned = true
+    warn(`subagent-model-pin: 读不到官方「子智能体」默认模型（${reason}）；本次保留创建时的路由，未做兜底。请在设置页配置默认模型，详见 README。`)
   }
 
   /** Route the delegating session last requested; undefined when unknown. */
@@ -410,62 +372,93 @@ export function apply(ctx, config) {
     if (depth !== undefined && (header.delegationDepth ?? 0) !== depth) return
 
     const parentId = header.parentSession
-    const label = readChildLabel(agent)
-    const target = readDefaultRoute(config)
-    const explicit = readDelegationChoice(ctx.get('sessions')?.get?.(parentId), label)
-    const cur = readCurrentRoute(agent)
-    const parentRoute = readParentRoute(parentId)
-    log(`delegation label=${JSON.stringify(label)} explicit=${explicit} cur=${routeText(cur)} parent=${routeText(parentRoute)} default=${routeText(target)}`)
 
-    // Sandbox narrowing happens here, before the child's first tool call. The
-    // delegation tool carries no sandbox field, so the top-level `sandbox` is
-    // the only source left (the role table is retired).
+    // Sandbox narrowing happens here, before the child's first tool call. It is
+    // independent of the routing decision and of the official default route.
     if (sandbox !== undefined) applyPinnedSandbox(agent, sandbox, log)
 
-    // Select branch table (spec §4.2 of the 2026-11-25 structural-ownership
-    // design), first hit wins:
-    //   R2  force                              -> select the default route
-    //   R3  explicit === true                  -> keep (the call chose)
-    //   R4' label && explicit === undefined    -> keep (tool-pinned child)
-    //   R5  explicit === undefined && cur ≠ parent -> keep
-    //   R6' otherwise                          -> select the default route
-    // `explicit` is the only evidence of a model-facing choice: the arguments of
-    // the delegating tool call, matched to this child by descriptor label. Every
-    // keep branch must stay silent — no `model/selection` event.
-    const toolPinned = label !== undefined && explicit === undefined
-    const inheritedElsewhere = explicit === undefined && parentRoute !== undefined && !sameRoute(cur, parentRoute)
+    const parent = ctx.get('sessions')?.get?.(parentId)
+    const descriptor = readChildDescriptor(agent)
+    const label = typeof descriptor?.label === 'string' ? descriptor.label : undefined
+    const choice = readDelegationChoice(parent, label)
+    const cur = readCurrentRoute(agent)
+    const parentRoute = readParentRoute(parentId)
+    log(`delegation label=${JSON.stringify(label)} mode=${String(descriptor?.mode)} call=${choice === undefined ? '-' : `${choice.name} explicit=${choice.explicit}`} cur=${routeText(cur)} parent=${routeText(parentRoute)} recorded=${String(descriptor?.agentProvider !== undefined && descriptor?.agentModel !== undefined)}`)
+
+    /**
+     * The child only falls back when its current route still equals the parent
+     * route (i.e. it merely inherited it). An unknown parent route counts as
+     * "cannot prove inheritance": the fallback keeps the creation route, which
+     * matches the "宁可少覆盖，不误覆盖" rule.
+     */
+    const inheritedFromParent = sameRoute(cur, parentRoute)
+
+    /**
+     * Branch table (first hit wins):
+     *   R2  choice.name === 'subagent'        -> keep (official owns it)
+     *   R3  choice.name === 'subagent_fork'   -> explicit ? keep : fork fallback
+     *   R4  descriptor recorded a route       -> keep (continuation/resume)
+     *   R5  labelled, no matching call        -> continuable ? fallback : keep
+     *       (one-shot labelled children are tool-pinned: readonly/spike)
+     *       `mode` is a required v3 base field and must be one-shot|continuable
+     *       (dsh-subagent/lib/index.js:635-641, :694-696), so a descriptor
+     *       without it cannot prove a continuation: keep, do not fall back.
+     *   R6  workflow child (no label)         -> fallback
+     * fallback = current route equals the parent route -> select defaultRoute().
+     */
     let select = false
     let reason
-    if (force) {
-      // R2: `force: true` restores the old always-override behavior.
+    if (choice !== undefined && choice.name === 'subagent') {
+      // Official `subagent` consumes defaultModel itself; with an explicit
+      // route the official tool already applied it. Never re-select.
+      reason = 'official-subagent'
+    } else if (choice !== undefined && choice.name === 'subagent_fork') {
+      if (choice.explicit) {
+        reason = 'explicit'
+      } else if (inheritedFromParent) {
+        select = true
+        reason = 'fork'
+      } else {
+        reason = 'fork-route-differs'
+      }
+    } else if (choice !== undefined) {
+      // Unreachable while DELEGATION_TOOLS stays the only match source.
+      reason = 'unknown-delegation'
+    } else if (descriptor?.agentProvider !== undefined && descriptor?.agentModel !== undefined) {
+      // Continuation/resume: the descriptor already records the route to restore.
+      reason = 'recorded-route'
+    } else if (label !== undefined) {
+      if (descriptor?.mode === 'continuable' && inheritedFromParent) {
+        // A resumable child without a recorded route and no visible delegating
+        // call: cold resume. Fall back to the official default route.
+        select = true
+        reason = 'continuation'
+      } else if (descriptor?.mode === 'continuable') {
+        reason = 'continuation-route-differs'
+      } else {
+        // Tool-pinned child (readonly/spike), or a descriptor whose `mode` is
+        // missing/unknown and therefore not a legal 0.3.x v3 descriptor: its
+        // creation route is final.
+        reason = 'tool-pinned'
+      }
+    } else if (inheritedFromParent) {
+      // Workflow child: no descriptor label, inherited the parent route.
       select = true
-      reason = 'force'
-    } else if (explicit === true) {
-      // R3: an explicit choice on the delegation call always wins, even when it
-      // happens to equal the parent route (the upgrade-to-parent-model case).
-      reason = 'explicit'
-    } else if (toolPinned) {
-      // R4': a tool that pins its own route at creation (`subagent_readonly`,
-      // `subagent_spike`, any future `agentOptions` tool) has a descriptor label
-      // but no matching delegation call. Its creation-time route is final, and
-      // R5's parent-route comparison cannot see it when the pin equals the
-      // parent's route — that was the old R4 drift.
-      reason = 'tool-pinned'
-    } else if (inheritedElsewhere) {
-      // R5: no matching delegation call but the child already carries a route
-      // that differs from the parent's — keep that existing choice.
-      reason = 'route-differs'
-    } else if (sameRoute(cur, target)) {
-      // R6': the default path, already in place.
-      reason = 'already-default'
+      reason = 'workflow'
     } else {
-      // R6': the default path.
-      select = true
-      reason = 'default'
+      reason = 'workflow-route-differs'
     }
 
     if (!select) {
-      log(`keep ${routeText(cur)} (${reason}, explicit=${explicit})`)
+      log(`keep ${routeText(cur)} (${reason})`)
+      return
+    }
+
+    // Only read the official default route when a fallback actually applies, so
+    // a keep branch never produces a warning about an unconfigured setting.
+    const target = readOfficialDefaultRoute(ctx, noteDefaultRouteUnavailable)
+    if (target === undefined) {
+      log(`skip select (${reason}): no official default route`)
       return
     }
     if (typeof agent?.model?.select !== 'function') {
@@ -474,22 +467,18 @@ export function apply(ctx, config) {
     }
     // Route validity is ours: select() validates no allow-list. The provider
     // half is checkable synchronously; a provider that no adapter serves would
-    // only fail later at dispatch, so skip the pin and keep the inherited route.
+    // only fail later at dispatch, so skip the fallback and keep the inherited
+    // route.
     if (providerRegistered(ctx, target.provider) === false) {
       log(`skip select -> ${routeText(target)} (${reason}): provider "${target.provider}" is not registered with llm`)
       return
     }
 
-    const selection = {
-      provider: target.provider,
-      model: target.model,
-      // No effort field → the projection carries no effort → the request sends
-      // none, which matches the old middleware's "drop inherited effort" rule.
-      ...(target.reasoningEffort === undefined ? {} : { reasoningEffort: target.reasoningEffort }),
-    }
+    // Route fields only: reasoning effort is never carried over from the
+    // retired config, and the official default route carries none either.
     try {
-      agent.model.select(selection)
-      log(`select ${routeText(target)}${selection.reasoningEffort === undefined ? '' : ` effort=${selection.reasoningEffort}`} over ${routeText(cur)} (${reason}, explicit=${explicit})`)
+      agent.model.select({ provider: target.provider, model: target.model })
+      log(`select ${routeText(target)} over ${routeText(cur)} (${reason})`)
     } catch (error) {
       // Routing is best-effort: never break a delegation on it.
       log(`agent/created select ERROR ${error?.message ?? error}`)
