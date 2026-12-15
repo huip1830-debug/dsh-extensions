@@ -399,3 +399,10 @@ plugins/pending-sessions/
 - 改动文件：`plugins/pending-sessions/client.js`（CSS 三条 + `pillStateOf` / `summaryOf` 契约 + 药丸文字/类名 + 面板条目类名）、`plugins/pending-sessions/test.mjs`（重写既有药丸断言 + 新增 tone/summary 用例）、`locale/zh.json`、`locale/en.json`、`README.md`（行为表 + 人工验收 + 已知限制）、本 spec、`package.json`（0.4.0 → 0.5.0）。
 - 不新增持久化；通知/自动展开/拖动/位置逻辑不动。
 - **判级**：非 gated（无契约面、无外部环境；纯展示层 + 纯函数）；单文件 `client.js` 约 +50/−15 行、`test.mjs` 约 +40 行，非机械改写 → 全批；同文件单批串行，无并行写。免独立评审（非 gated），主控复跑冻结集成命令 + diff 自查。
+
+## 17. 修订（2026-12-15）：窗口栏安全区（storage v3）
+
+- **根因**：桌面端 `shell.overlay` 覆盖整帧（`dsh-client-ui-layout/src/client/AppFrame.module.css` `.overlayLayer{inset:0}`），Windows 顶部标题栏是 `.frame::before{-webkit-app-region:drag}` 的 Electron 拖窗区。旧钳制只留 8px 边距，`fy=0` 时药丸 top=8px 正好落进 40px 标题栏，指针事件被拖窗区吞掉，无法再次选中或拖动。
+- **修复**：`viewport` 增加可选 `insetTop`（取宿主发布的 `--dsh-frame-top-clearance`：Windows 40px / macOS 48px / 全屏与普通 Web 0）；`clampPosition`、`defaultPosition`、`fractionRange`、`positionToFraction`、`fractionToPosition`、`panelPlacement` 统一扣除顶部窗口栏；药丸与面板声明 `-webkit-app-region: no-drag`，覆盖网页层残留的拖窗区。
+- **存储 schema 升 v3**：v2 比例坐标（按整帧计算）与旧 `{left, top}` 像素偏好在首次测量后迁移，保持原像素位置；旧 top 落在顶部窗口栏内（`< insetTop + 8px`）的清空偏好并回落右下角默认锚点。写入形式为 `{ v: 3, fx, fy }`，key 不变。
+- **回归**：`test.mjs` 84 例新增 insetTop 钳制 / 比例往返 / 面板向上留空、v2 迁移保像素、标题栏内旧位置清空、Web/全屏照旧保持位置。

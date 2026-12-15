@@ -36,7 +36,10 @@
 // range ({ fx, fy }, 1/1 = bottom-right), the one explicit exception to "no
 // self-made persistent state". Every render converts the fraction back to
 // pixels with the current viewport + measured pill box, so a resize or a
-// maximize re-anchors the pill to the same relative spot. The expanded panel
+// maximize re-anchors the pill to the same relative spot. The movable range
+// starts below the desktop host's top window chrome (`--dsh-frame-top-clearance`;
+// the Windows caption row is 40px) because that band is an Electron drag region:
+// a pill placed there cannot be clicked or dragged again. The expanded panel
 // follows the pill's converted pixel position.
 
 window.__ModuleLoader__.load({
@@ -118,6 +121,10 @@ window.__ModuleLoader__.load({
       // right/bottom anchor so inline {left,top} can win. Before the first measure
       // the renderer supplies the old right:18/bottom:18 anchor inline instead.
       '.psess-root{position:absolute;z-index:5;font-size:13px;line-height:1.5}',
+      // Carve our own surfaces out of any window drag region they overlap. The
+      // Windows caption band is avoided by position math; this keeps the pill
+      // usable if a host chrome drag row (macOS) happens to sit underneath.
+      '.psess-root,.psess-root *{-webkit-app-region:no-drag}',
       '.psess-pill{display:inline-flex;align-items:center;gap:7px;padding:6px 13px;border-radius:999px;border:.5px solid var(--dsw-alias-border-l4);background:var(--dsw-alias-bg-layer-2);color:var(--dsw-alias-label-primary);box-shadow:0 6px 18px rgba(0,0,0,.18);cursor:pointer;font-family:inherit;font-size:13px;touch-action:none;transition:box-shadow .15s ease,transform .15s ease}',
       '.psess-pill:hover{background:var(--dsw-alias-interactive-bg-hover)}',
       '.psess-pillAlert{border-color:var(--dsw-alias-state-warn-primary)}',
@@ -619,8 +626,12 @@ window.__ModuleLoader__.load({
 
     /** localStorage key for the pill position preference (UI preference, not session state). */
     const POSITION_KEY = 'pending-sessions/pill-position'
-    /** Storage schema marker: 2 = { fx, fy } fractions; absent = legacy { left, top } pixels. */
-    const POSITION_VERSION = 2
+    /**
+     * Storage schema marker: 3 = { fx, fy } fractions of the movable area below
+     * the host's top window chrome; 2 = fractions of the whole overlay host
+     * (migrated on read); absent with { left, top } = legacy pixels.
+     */
+    const POSITION_VERSION = 3
     /** Gap kept between the pill/panel and every viewport edge. */
     const EDGE_MARGIN = 8
     /** Default anchor mirrors the old CSS right:18px / bottom:18px. */
@@ -640,6 +651,31 @@ window.__ModuleLoader__.load({
       return typeof value === 'number' && Number.isFinite(value)
     }
 
+    /** Host-published top window-chrome inset carried on the viewport object. */
+    function topInsetOf(viewport) {
+      if (viewport === null || typeof viewport !== 'object') return 0
+      const value = viewport.insetTop
+      return isFiniteNumber(value) && value > 0 ? value : 0
+    }
+
+    /**
+     * Vertical usable bounds after reserving the desktop host's top chrome.
+     * A viewport shorter than the chrome + pill collapses to the 8px top
+     * margin instead of producing a negative range; every position helper uses
+     * these same numbers so pixel <-> fraction stays exact.
+     */
+    function verticalMetrics(viewport, size) {
+      const view = viewport !== null && typeof viewport === 'object' ? viewport : {}
+      const box = size !== null && typeof size === 'object' ? size : {}
+      const viewHeight = Math.max(0, isFiniteNumber(view.height) ? view.height : 0)
+      const boxHeight = Math.max(0, isFiniteNumber(box.height) ? box.height : 0)
+      const range = Math.max(0, viewHeight - boxHeight - EDGE_MARGIN * 2)
+      const inset = Math.min(topInsetOf(viewport), range)
+      const minTop = inset + EDGE_MARGIN
+      const maxTop = Math.max(minTop, viewHeight - boxHeight - EDGE_MARGIN)
+      return { inset, minTop, maxTop, range: maxTop - minTop }
+    }
+
     /**
      * Clamp the pill's top-left into the viewport, keeping EDGE_MARGIN free on
      * every side. Free placement otherwise: no snapping to edges (spec §12.1).
@@ -654,18 +690,16 @@ window.__ModuleLoader__.load({
       const view = viewport !== null && typeof viewport === 'object' ? viewport : {}
       const box = size !== null && typeof size === 'object' ? size : {}
       const viewWidth = Math.max(0, isFiniteNumber(view.width) ? view.width : 0)
-      const viewHeight = Math.max(0, isFiniteNumber(view.height) ? view.height : 0)
       const boxWidth = Math.max(0, isFiniteNumber(box.width) ? box.width : 0)
-      const boxHeight = Math.max(0, isFiniteNumber(box.height) ? box.height : 0)
+      const vertical = verticalMetrics(viewport, size)
       // When the box is wider than the viewport, the left edge still stays on the
       // 8px margin instead of pushing the pill off-screen to the right.
       const maxLeft = Math.max(EDGE_MARGIN, viewWidth - boxWidth - EDGE_MARGIN)
-      const maxTop = Math.max(EDGE_MARGIN, viewHeight - boxHeight - EDGE_MARGIN)
       const rawLeft = isFiniteNumber(source.left) ? source.left : maxLeft
-      const rawTop = isFiniteNumber(source.top) ? source.top : maxTop
+      const rawTop = isFiniteNumber(source.top) ? source.top : vertical.maxTop
       return {
         left: Math.min(maxLeft, Math.max(EDGE_MARGIN, rawLeft)),
-        top: Math.min(maxTop, Math.max(EDGE_MARGIN, rawTop)),
+        top: Math.min(vertical.maxTop, Math.max(vertical.minTop, rawTop)),
       }
     }
 
@@ -696,12 +730,11 @@ window.__ModuleLoader__.load({
       const view = viewport !== null && typeof viewport === 'object' ? viewport : {}
       const box = size !== null && typeof size === 'object' ? size : {}
       const viewWidth = Math.max(0, isFiniteNumber(view.width) ? view.width : 0)
-      const viewHeight = Math.max(0, isFiniteNumber(view.height) ? view.height : 0)
       const boxWidth = Math.max(0, isFiniteNumber(box.width) ? box.width : 0)
-      const boxHeight = Math.max(0, isFiniteNumber(box.height) ? box.height : 0)
+      const vertical = verticalMetrics(viewport, size)
       return {
         width: Math.max(0, viewWidth - boxWidth - EDGE_MARGIN * 2),
-        height: Math.max(0, viewHeight - boxHeight - EDGE_MARGIN * 2),
+        height: vertical.range,
       }
     }
 
@@ -717,12 +750,17 @@ window.__ModuleLoader__.load({
      */
     function positionToFraction(pos, viewport, size) {
       const source = pos !== null && typeof pos === 'object' ? pos : {}
-      const range = fractionRange(viewport, size)
-      const left = isFiniteNumber(source.left) ? source.left : EDGE_MARGIN + range.width
-      const top = isFiniteNumber(source.top) ? source.top : EDGE_MARGIN + range.height
+      const view = viewport !== null && typeof viewport === 'object' ? viewport : {}
+      const box = size !== null && typeof size === 'object' ? size : {}
+      const viewWidth = Math.max(0, isFiniteNumber(view.width) ? view.width : 0)
+      const boxWidth = Math.max(0, isFiniteNumber(box.width) ? box.width : 0)
+      const vertical = verticalMetrics(viewport, size)
+      const horizontalRange = Math.max(0, viewWidth - boxWidth - EDGE_MARGIN * 2)
+      const left = isFiniteNumber(source.left) ? source.left : EDGE_MARGIN + horizontalRange
+      const top = isFiniteNumber(source.top) ? source.top : vertical.minTop + vertical.range
       return {
-        fx: range.width > 0 ? Math.min(1, Math.max(0, (left - EDGE_MARGIN) / range.width)) : 1,
-        fy: range.height > 0 ? Math.min(1, Math.max(0, (top - EDGE_MARGIN) / range.height)) : 1,
+        fx: horizontalRange > 0 ? Math.min(1, Math.max(0, (left - EDGE_MARGIN) / horizontalRange)) : 1,
+        fy: vertical.range > 0 ? Math.min(1, Math.max(0, (top - vertical.minTop) / vertical.range)) : 1,
       }
     }
 
@@ -739,10 +777,15 @@ window.__ModuleLoader__.load({
      */
     function fractionToPosition(fraction, viewport, size) {
       const source = fraction !== null && typeof fraction === 'object' ? fraction : {}
-      const range = fractionRange(viewport, size)
+      const view = viewport !== null && typeof viewport === 'object' ? viewport : {}
+      const box = size !== null && typeof size === 'object' ? size : {}
+      const viewWidth = Math.max(0, isFiniteNumber(view.width) ? view.width : 0)
+      const boxWidth = Math.max(0, isFiniteNumber(box.width) ? box.width : 0)
+      const horizontalRange = Math.max(0, viewWidth - boxWidth - EDGE_MARGIN * 2)
+      const vertical = verticalMetrics(viewport, size)
       const fx = isFiniteNumber(source.fx) ? Math.min(1, Math.max(0, source.fx)) : 1
       const fy = isFiniteNumber(source.fy) ? Math.min(1, Math.max(0, source.fy)) : 1
-      return { left: EDGE_MARGIN + range.width * fx, top: EDGE_MARGIN + range.height * fy }
+      return { left: EDGE_MARGIN + horizontalRange * fx, top: vertical.minTop + vertical.range * fy }
     }
 
     /** True when both the viewport and the pill box are measured enough to migrate. */
@@ -754,14 +797,19 @@ window.__ModuleLoader__.load({
 
     /**
      * Read the persisted pill position, always normalized to fractions (spec §13).
-     * - new format { v: 2, fx, fy }: returned as-is;
+     * - current format { v: 3, fx, fy }: returned as-is;
+     * - schema v2 { fx, fy } (measured against the whole overlay host, caption
+     *   band included): converted to v3 with the same pixel position. A v2
+     *   position whose pill top fell under the desktop host's top chrome is
+     *   dropped so the pill returns to its default bottom-right anchor — that
+     *   band is an Electron drag region and left the pill unclickable;
      * - legacy { left, top } pixels: converted once with the current viewport +
      *   pill box and written back; without a measurement it returns undefined so
      *   the caller retries after the first render;
      * - missing / malformed / unknown version: undefined, so the caller falls
      *   back to the bottom-right default and the pill never lands off-window.
-     * @param storageLike - a Storage-like { getItem, setItem } or anything.
-     * @param viewport - current overlay host { width, height } (for migration).
+     * @param storageLike - a Storage-like { getItem, setItem, removeItem } or anything.
+     * @param viewport - current overlay host { width, height, insetTop? } (for migration).
      * @param size - current pill { width, height } (for migration).
      * @returns { fx, fy } or undefined.
      */
@@ -781,12 +829,32 @@ window.__ModuleLoader__.load({
         return undefined
       }
       if (parsed === null || typeof parsed !== 'object' || Array.isArray(parsed)) return undefined
-      if (parsed.v !== undefined && parsed.v !== POSITION_VERSION) return undefined
-      if (isFiniteNumber(parsed.fx) && isFiniteNumber(parsed.fy)) return { fx: parsed.fx, fy: parsed.fy }
+      if (parsed.v !== undefined && parsed.v !== POSITION_VERSION && parsed.v !== 2) return undefined
+      if (isFiniteNumber(parsed.fx) && isFiniteNumber(parsed.fy)) {
+        const fraction = { fx: parsed.fx, fy: parsed.fy }
+        if (parsed.v === POSITION_VERSION) return fraction
+        // v2 (or the old version-less fraction) was measured against the whole
+        // overlay host, caption band included. Resolve it with the old geometry
+        // first, then either reset a caption-covered pill or re-express the
+        // same pixel position in the new usable-area fraction.
+        if (!measurable(viewport, size)) return undefined
+        const old = fractionToPosition(fraction, { width: viewport.width, height: viewport.height }, size)
+        if (old.top < topInsetOf(viewport) + EDGE_MARGIN) {
+          clearPosition(storageLike)
+          return undefined
+        }
+        const migrated = positionToFraction(old, viewport, size)
+        writePosition(storageLike, migrated)
+        return migrated
+      }
       if (!isFiniteNumber(parsed.left) || !isFiniteNumber(parsed.top)) return undefined
       // Legacy pixels need a real viewport + pill box; the first render has no
       // measurement yet, so the caller asks again once the pill is measured.
       if (!measurable(viewport, size)) return undefined
+      if (parsed.top < topInsetOf(viewport) + EDGE_MARGIN) {
+        clearPosition(storageLike)
+        return undefined
+      }
       const migrated = positionToFraction({ left: parsed.left, top: parsed.top }, viewport, size)
       writePosition(storageLike, migrated)
       return migrated
@@ -809,6 +877,30 @@ window.__ModuleLoader__.load({
       } catch {
         return false
       }
+    }
+
+    /**
+     * Forget the persisted position so the next render uses the default anchor.
+     * A Storage-like without removeItem is neutralized by writing an empty value
+     * (readPosition treats it as missing). Failures stay silent.
+     * @param storageLike - a Storage-like or anything.
+     * @returns true when the record was cleared (or neutralized).
+     */
+    function clearPosition(storageLike) {
+      if (storageLike === null || typeof storageLike !== 'object') return false
+      try {
+        if (typeof storageLike.removeItem === 'function') {
+          storageLike.removeItem(POSITION_KEY)
+          return true
+        }
+        if (typeof storageLike.setItem === 'function') {
+          storageLike.setItem(POSITION_KEY, '')
+          return true
+        }
+      } catch {
+        // clearing is best-effort
+      }
+      return false
     }
 
     /**
@@ -845,6 +937,9 @@ window.__ModuleLoader__.load({
       const panel = panelSize !== null && typeof panelSize === 'object' ? panelSize : {}
       const viewWidth = Math.max(0, isFiniteNumber(view.width) ? view.width : 0)
       const viewHeight = Math.max(0, isFiniteNumber(view.height) ? view.height : 0)
+      // Top chrome (Windows caption row / macOS top strip) is not part of the
+      // usable placement area: its drag region swallows pointer input.
+      const inset = Math.min(topInsetOf(viewport), viewHeight)
       const pillLeft = isFiniteNumber(source.left) ? source.left : 0
       const pillTop = isFiniteNumber(source.top) ? source.top : 0
       const pillWidth = Math.max(0, isFiniteNumber(source.width) ? source.width : 0)
@@ -856,9 +951,9 @@ window.__ModuleLoader__.load({
       const aligned = pillLeft + pillWidth - panelWidth
       const left = Math.min(maxLeft, Math.max(EDGE_MARGIN, aligned))
       // Lower half opens upwards, upper half (and the exact middle) downwards.
-      const direction = pillTop + pillHeight / 2 > viewHeight / 2 ? 'up' : 'down'
+      const direction = pillTop + pillHeight / 2 > inset + (viewHeight - inset) / 2 ? 'up' : 'down'
       const room = direction === 'up'
-        ? pillTop - PANEL_GAP - EDGE_MARGIN
+        ? pillTop - PANEL_GAP - EDGE_MARGIN - inset
         : viewHeight - (pillTop + pillHeight) - PANEL_GAP - EDGE_MARGIN
       const maxHeight = Math.max(0, Math.min(room, viewHeight * PANEL_MAX_RATIO))
       return { direction, left, offsetLeft: left - pillLeft, maxWidth, maxHeight }
@@ -1124,10 +1219,19 @@ window.__ModuleLoader__.load({
        */
       ensurePosition(viewport, size) {
         if (this.disposed || this.positionChecked) return
-        this.positionChecked = true
-        if (this.position !== undefined) return
+        if (this.position !== undefined) {
+          this.positionChecked = true
+          return
+        }
         const stored = readPosition(this.storage(), viewport, size)
-        if (stored === undefined) return
+        if (stored === undefined) {
+          // A v2 / legacy record can only be migrated or reset against a real
+          // measurement (pill box + host viewport); retry on the next render.
+          if (!measurable(viewport, size)) return
+          this.positionChecked = true
+          return
+        }
+        this.positionChecked = true
         this.position = stored
         this.publish()
       }
@@ -1224,21 +1328,44 @@ window.__ModuleLoader__.load({
       return t(KIND_LABEL_KEYS[kind] ?? 'kindPending')
     }
 
+    /**
+     * Top chrome height the desktop host reserves above app content, in CSS
+     * pixels. `--dsh-frame-top-clearance` is 40px on the Windows caption-row
+     * layout, 48px on macOS, and 0px in fullscreen / plain web
+     * (AppFrame.module.css `--dsh-frame-top-clearance`). Missing or malformed
+     * values fail open to 0.
+     */
+    function topClearanceOf() {
+      try {
+        if (typeof document === 'undefined' || document.documentElement === null) return 0
+        if (typeof window === 'undefined' || typeof window.getComputedStyle !== 'function') return 0
+        const raw = window.getComputedStyle(document.documentElement).getPropertyValue('--dsh-frame-top-clearance')
+        const value = parseFloat(raw)
+        return Number.isFinite(value) && value > 0 ? value : 0
+      } catch {
+        return 0
+      }
+    }
+
     /** Size of the overlay host the pill lives in; falls back to the window. */
     function hostViewportOf(node) {
+      const clearance = topClearanceOf()
       try {
         const root = node !== null && node !== undefined ? node.parentElement : null
         const host = root !== null ? root.parentElement : null
         if (host !== null) {
           const rect = host.getBoundingClientRect()
-          if (rect.width > 0 && rect.height > 0) return { width: rect.width, height: rect.height }
+          if (rect.width > 0 && rect.height > 0) {
+            // A host that already starts below the chrome needs no extra inset.
+            return { width: rect.width, height: rect.height, insetTop: Math.max(0, clearance - rect.top) }
+          }
         }
       } catch {
         // measurement is best-effort
       }
       const width = typeof window !== 'undefined' && isFiniteNumber(window.innerWidth) ? window.innerWidth : 0
       const height = typeof window !== 'undefined' && isFiniteNumber(window.innerHeight) ? window.innerHeight : 0
-      return { width, height }
+      return { width, height, insetTop: clearance }
     }
 
     /** Measured pill box; zeroes when the node is gone. */

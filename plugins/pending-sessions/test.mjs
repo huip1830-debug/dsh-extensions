@@ -570,6 +570,9 @@ const makeStorage = (initial = {}) => {
     setItem: (key, value) => {
       data.set(key, String(value))
     },
+    removeItem: (key) => {
+      data.delete(key)
+    },
   }
 }
 
@@ -601,10 +604,26 @@ test('clampPosition treats malformed input as "use the default corner"', () => {
   assert.deepEqual(clampPosition({ left: 100, top: 10 }, { width: 50, height: 100 }, { width: 200, height: 30 }), { left: 8, top: 10 })
 })
 
+test('the top window-chrome inset keeps the pill out of the titlebar band', () => {
+  const viewport = { width: 1000, height: 700, insetTop: 40 }
+  const size = { width: 120, height: 32 }
+  // The top stop is inset + 8px margin, never 8px from the overlay host's top.
+  assert.deepEqual(clampPosition({ left: 200, top: 0 }, viewport, size), { left: 200, top: 48 })
+  assert.deepEqual(clampPosition({ left: 200, top: -50 }, viewport, size), { left: 200, top: 48 })
+  assert.deepEqual(clampPosition({ left: 200, top: 5000 }, viewport, size), { left: 200, top: 660 })
+  // The default anchor is unaffected when there is room at the bottom.
+  assert.deepEqual(defaultPosition(viewport, size), { left: 862, top: 650 })
+  // A window shorter than the chrome + pill collapses to the top margin
+  // instead of producing a negative coordinate or an off-window pill.
+  const cramped = { width: 1000, height: 60, insetTop: 40 }
+  assert.deepEqual(fractionToPosition({ fx: 0.5, fy: 0 }, cramped, size), { left: 440, top: 20 })
+  assert.equal(clampPosition({ left: 0, top: 0 }, cramped, size).top, 20)
+})
+
 test('readPosition accepts a well-formed fraction preference', () => {
-  assert.deepEqual(readPosition(makeStorage({ [POSITION_KEY]: JSON.stringify({ v: 2, fx: 0.25, fy: 0.75 }) })), { fx: 0.25, fy: 0.75 })
+  assert.deepEqual(readPosition(makeStorage({ [POSITION_KEY]: JSON.stringify({ v: 3, fx: 0.25, fy: 0.75 }) })), { fx: 0.25, fy: 0.75 })
   // Extra fields are ignored and 0/1 are valid fractions.
-  assert.deepEqual(readPosition(makeStorage({ [POSITION_KEY]: '{"fx":0,"fy":1,"zoom":2}' })), { fx: 0, fy: 1 })
+  assert.deepEqual(readPosition(makeStorage({ [POSITION_KEY]: '{"v":3,"fx":0,"fy":1,"zoom":2}' })), { fx: 0, fy: 1 })
   assert.equal(readPosition(makeStorage()), undefined)
   assert.equal(readPosition(undefined), undefined)
   assert.equal(readPosition({}), undefined)
@@ -618,11 +637,55 @@ test('readPosition degrades to undefined for malformed or hostile storage', () =
   assert.equal(readPosition(raw('"text"')), undefined)
   assert.equal(readPosition(raw(JSON.stringify({ fx: '1', fy: 2 }))), undefined)
   assert.equal(readPosition(raw(JSON.stringify({ fx: 1 }))), undefined)
-  assert.equal(readPosition(raw(JSON.stringify({ v: 3, fx: 0.5, fy: 0.5 }))), undefined)
+  assert.equal(readPosition(raw(JSON.stringify({ v: 4, fx: 0.5, fy: 0.5 }))), undefined)
   assert.equal(readPosition(raw(JSON.stringify({ left: '1', top: 2 }))), undefined)
   assert.equal(readPosition(raw(JSON.stringify({ left: 1 }))), undefined)
   assert.equal(readPosition(raw('')), undefined)
   assert.equal(readPosition({ getItem() { throw new Error('denied') } }), undefined)
+})
+
+test('v2 fractions migrate to v3 with the same pixel position', () => {
+  const viewport = { width: 1000, height: 700, insetTop: 40 }
+  const size = { width: 120, height: 32 }
+  const storage = makeStorage({ [POSITION_KEY]: JSON.stringify({ v: 2, fx: 0.25, fy: 0.5 }) })
+  // v2 measured against the whole overlay host: top = 8 + 652 * 0.5 = 334.
+  // Without a measurement the migration is deferred, not guessed.
+  assert.equal(readPosition(storage), undefined)
+  assert.deepEqual(JSON.parse(storage.data.get(POSITION_KEY)), { v: 2, fx: 0.25, fy: 0.5 })
+  const migrated = readPosition(storage, viewport, size)
+  assert.equal(migrated.fx, 0.25)
+  assert.ok(Math.abs(migrated.fy - 286 / 612) < 1e-9) // (334 - 40 - 8) / (700 - 32 - 16 - 40)
+  // The one-time rewrite stores the new schema; the pixel position is stable.
+  assert.deepEqual(JSON.parse(storage.data.get(POSITION_KEY)), { v: 3, fx: 0.25, fy: migrated.fy })
+  assert.deepEqual(fractionToPosition(migrated, viewport, size), { left: 224, top: 334 })
+  // A version-less fraction pair is treated like v2 and migrated too.
+  const versionless = makeStorage({ [POSITION_KEY]: '{"fx":0.25,"fy":0.5,"zoom":2}' })
+  assert.deepEqual(readPosition(versionless, viewport, size), migrated)
+  assert.equal(JSON.parse(versionless.data.get(POSITION_KEY)).v, 3)
+})
+
+test('a saved v2 / pixel position under the titlebar resets to the default anchor', () => {
+  const viewport = { width: 1000, height: 700, insetTop: 40 }
+  const size = { width: 120, height: 32 }
+  // The reported stuck state: fy = 0 put the pill top at 8px, inside the
+  // 40px Windows caption band (an Electron drag region).
+  const fractions = makeStorage({ [POSITION_KEY]: JSON.stringify({ v: 2, fx: 0.88, fy: 0 }) })
+  assert.equal(readPosition(fractions, viewport, size), undefined)
+  assert.equal(fractions.data.has(POSITION_KEY), false)
+  // Partially overlapping the band is reset too: old top = 8 + 652 * 0.05.
+  const partial = makeStorage({ [POSITION_KEY]: JSON.stringify({ v: 2, fx: 0.5, fy: 0.05 }) })
+  assert.equal(readPosition(partial, viewport, size), undefined)
+  assert.equal(partial.data.has(POSITION_KEY), false)
+  // Legacy pixel preferences inside the band recover the same way.
+  const pixels = makeStorage({ [POSITION_KEY]: JSON.stringify({ left: 600, top: 20 }) })
+  assert.equal(readPosition(pixels, viewport, size), undefined)
+  assert.equal(pixels.data.has(POSITION_KEY), false)
+  // On a host with no top chrome (web / fullscreen) the same v2 position is
+  // valid and stays where it was.
+  const web = { width: 1000, height: 700 }
+  const onWeb = makeStorage({ [POSITION_KEY]: JSON.stringify({ v: 2, fx: 0.25, fy: 0.5 }) })
+  assert.deepEqual(readPosition(onWeb, web, size), { fx: 0.25, fy: 0.5 })
+  assert.equal(JSON.parse(onWeb.data.get(POSITION_KEY)).v, 3)
 })
 
 test('readPosition migrates the legacy { left, top } preference once the viewport is known', () => {
@@ -636,7 +699,7 @@ test('readPosition migrates the legacy { left, top } preference once the viewpor
   assert.equal(migrated.fx, 854 / 864)
   assert.equal(migrated.fy, 642 / 652)
   // Migration writes the new format back once, so later reads are direct.
-  assert.equal(storage.data.get(POSITION_KEY), JSON.stringify({ v: 2, fx: migrated.fx, fy: migrated.fy }))
+  assert.equal(storage.data.get(POSITION_KEY), JSON.stringify({ v: 3, fx: migrated.fx, fy: migrated.fy }))
   assert.deepEqual(readPosition(storage), migrated)
   // An off-window legacy value collapses into the corner instead of escaping.
   const off = makeStorage({ [POSITION_KEY]: JSON.stringify({ left: 5000, top: 5000 }) })
@@ -693,10 +756,29 @@ test('fraction helpers defend against a movable range <= 0 and malformed values'
   assert.deepEqual(positionToFraction({ left: 'x', top: NaN }, { width: 1000, height: 700 }, { width: 120, height: 32 }), { fx: 1, fy: 1 })
 })
 
+test('fraction round-trips start below the top window chrome', () => {
+  const viewport = { width: 1000, height: 700, insetTop: 40 }
+  const size = { width: 120, height: 32 }
+  // fy = 0 is the first safe row (40px chrome + 8px margin), not the window top.
+  assert.deepEqual(fractionToPosition({ fx: 0, fy: 0 }, viewport, size), { left: 8, top: 48 })
+  assert.deepEqual(fractionToPosition({ fx: 1, fy: 1 }, viewport, size), { left: 872, top: 660 })
+  assert.deepEqual(positionToFraction({ left: 8, top: 660 }, viewport, size), { fx: 0, fy: 1 })
+  const pixel = { left: 200, top: 300 }
+  const fraction = positionToFraction(pixel, viewport, size)
+  assert.equal(fraction.fx, (200 - 8) / 864)
+  assert.equal(fraction.fy, (300 - 48) / 612)
+  const back = fractionToPosition(fraction, viewport, size)
+  assert.ok(Math.abs(back.left - pixel.left) < 1e-9)
+  assert.ok(Math.abs(back.top - pixel.top) < 1e-9)
+  // Resize keeps the relative position inside the usable area.
+  const small = { width: 600, height: 400, insetTop: 40 }
+  assert.equal(fractionToPosition({ fx: 0.5, fy: 0.25 }, small, size).top, 48 + 312 * 0.25)
+})
+
 test('writePosition persists the fraction pair and storage failures stay silent', () => {
   const storage = makeStorage()
   assert.equal(writePosition(storage, { fx: 0.25, fy: 1 }), true)
-  assert.equal(storage.data.get(POSITION_KEY), JSON.stringify({ v: 2, fx: 0.25, fy: 1 }))
+  assert.equal(storage.data.get(POSITION_KEY), JSON.stringify({ v: 3, fx: 0.25, fy: 1 }))
   assert.deepEqual(readPosition(storage), { fx: 0.25, fy: 1 })
   assert.equal(writePosition({ setItem() { throw new Error('quota') } }, { fx: 1, fy: 1 }), false)
   assert.equal(writePosition({}, { fx: 1, fy: 1 }), false)
@@ -759,6 +841,18 @@ test('panelPlacement bounds the panel height by the room on the chosen side', ()
   // Room above = 150 - 16 = 134, capped at 60% of 200 = 120.
   assert.equal(panelPlacement({ left: 10, top: 150, width: 80, height: 20 }, { width: 200, height: 200 }, panel).maxHeight, 120)
   assert.equal(panelPlacement({ left: 0, top: 0, width: 0, height: 0 }, { width: 0, height: 0 }, panel).maxHeight, 0)
+})
+
+test('panelPlacement reserves the top window chrome on the upward side', () => {
+  const viewport = { width: 1000, height: 700, insetTop: 40 }
+  const panel = { width: 324, height: 300 }
+  // Usable vertical centre is 40 + (700 - 40) / 2 = 370.
+  assert.equal(panelPlacement({ left: 600, top: 355, width: 90, height: 30 }, viewport, panel).direction, 'down')
+  assert.equal(panelPlacement({ left: 600, top: 356, width: 90, height: 30 }, viewport, panel).direction, 'up')
+  // Room above = 400 - 8 gap - 8 margin - 40 chrome = 344.
+  const up = panelPlacement({ left: 600, top: 400, width: 90, height: 30 }, viewport, panel)
+  assert.equal(up.direction, 'up')
+  assert.equal(up.maxHeight, 344)
 })
 
 // --- notifications ----------------------------------------------------------
@@ -1266,7 +1360,7 @@ test('an empty status table projects nothing and keeps the one normal pill compo
 test('package manifest advertises the Host row, the client bundle and the patch', () => {
   const pkg = readJson('package.json')
   assert.equal(pkg.name, 'pending-sessions')
-  assert.equal(pkg.version, '0.7.0')
+  assert.equal(pkg.version, '0.7.1')
   assert.equal(pkg.engines.dsh, '>=0.3.0-rc.1')
   assert.equal(pkg.main, './plugin.mjs')
   assert.equal(pkg.exports['.'], './plugin.mjs')
