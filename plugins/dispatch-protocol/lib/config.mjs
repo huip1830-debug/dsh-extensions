@@ -88,6 +88,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { resolveWritePolicy } from './write-policy.mjs'
 import { DEFAULT_PROJECT_SWITCH } from './project.mjs'
+import { resolveBudgetConfig } from './budget-ledger.mjs'
 
 // 0.9.0 写入守卫的默认值同样从这里转出：README/配置表与测试都只认这一个入口。
 export {
@@ -318,6 +319,12 @@ export function resolveConfig(config = {}) {
   }
   const executor = { enabled: executorEnabled }
 
+  // 多代理预算治理阶段 1（spec 2026-12-19 §8.1）：`budget` 段由纯账本模块的
+  // `resolveBudgetConfig` 唯一解析并冻结；默认 enabled:true / mode:'observe'，
+  // 非法字段与阶段 2 的 remind/enforce 在加载期抛可读错误，不静默降级。
+  // 只新增返回键，不改 rules / footer / text / AUTO_TEXT 或任何既有默认值。
+  const budget = resolveBudgetConfig(source.budget)
+
   const numbered = rules.map((rule, index) => `${index + 1}. ${rule}`).join('\n')
   const text = [
     '## 派发纪律（DSH）',
@@ -371,5 +378,5 @@ export function resolveConfig(config = {}) {
   }
   const projectSwitch = { enabled: projectSwitchEnabled, path: projectSwitchPath }
 
-  return { enabled: source.enabled !== false, order, rules, footer, text, checkpoint, observation, readonlySandbox, waveWait, executor, writePolicy, log, projectSwitch }
+  return { enabled: source.enabled !== false, order, rules, footer, text, checkpoint, observation, readonlySandbox, waveWait, executor, budget, writePolicy, log, projectSwitch }
 }

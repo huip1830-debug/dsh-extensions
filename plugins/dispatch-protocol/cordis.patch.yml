@@ -25,6 +25,15 @@
           enabled: true       # stock 可用：只依赖宿主公开 subagents.rootOf / waitForTreeWork / tools.restrict，缺任一能力自动严格降级并保留 wait_agent；false 回滚到 0.28.0 等待行为
         executor:             # 0.30.0 精简执行角色：full 根代理可见 subagent_exec + dispatch-executor preset，普通批默认走它
           enabled: true       # 默认启用；false 回滚到 0.29.0（隐藏 subagent_exec、撤销 executor 角色 deny），与 waveWait 独立
+        # budget:             # 0.31.0 多代理预算治理阶段 1：默认 observe 只读账本；不新增模型工具、提醒、guard 或默认落盘
+        #   enabled: true     # false 时不注册任何预算监听、命令或诊断，不影响其它机制
+        #   mode: observe     # 阶段 1 只接受 observe；remind / enforce / breaker 属阶段 2，未实现且不可配置
+        #   limits:           # 以下为 stock 可调的待校准初值，不是普适最佳值
+        #     wallElapsedMs: 3600000
+        #     effectiveSteps: 300
+        #     tokens: { input: null, cacheRead: null, cacheWrite: null, output: null }   # 每桶 null 或正安全整数
+        #   thresholds: [0.5, 0.8, 1]   # 恰好 3 个严格递增且大于 0、不超过 1 的数
+        #   diagnostics: false          # true 仅追加系统 tmpdir 下插件命名 JSONL，写失败只 warn 并保内存
         # projectSwitch:        # 0.13.0 per-project switch: {"mode":"off"|"auto"|"shadow"|"full"} in a marker file
         #   enabled: true       # master switch; false restores 0.12.3 behavior (the marker file is never read)
         #   path: 'dispatch/protocol.json'   # marker file, session-cwd relative; missing/bad file falls back to auto (0.16.0)

@@ -42,6 +42,8 @@ import * as verifyInstall from './scripts/verify-install.mjs'
 // 0.27.0: the upgrade tool uses the host's real registry class, not a fake.
 import { AgentToolRegistry } from '@deepseek-ai/dsh-tools/pipeline'
 import { validateJsonSchemaValue } from '@deepseek-ai/dsh-tools'
+import './test-budget-ledger.mjs'
+import './test-budget-runtime.mjs'
 
 // Reminder behaviour is asserted from the harness messages. Decision logging
 // stays off so a test run never appends to the real `%TEMP%` decision log; the
@@ -3385,7 +3387,7 @@ test('0.28.0: a legacy top-level session.createdAt never anchors override freshn
 
 test('0.30.0/waveWait: the package declares the 0.3 host contract and ships a lockfile', () => {
   const manifest = JSON.parse(readFileSync(new URL('./package.json', import.meta.url), 'utf8'))
-  assert.equal(manifest.version, '0.30.0')
+  assert.equal(manifest.version, '0.31.0')
   assert.equal(manifest.engines?.dsh, '>=0.3.0-rc.1', 'the host gates old DSH versions before load')
   assert.equal(manifest.peerDependencies?.['@deepseek-ai/dsh-tools'], '>=0.3.0-rc.1',
     'the peer declaration shares the host instance')

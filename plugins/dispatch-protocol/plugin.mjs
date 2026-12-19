@@ -69,7 +69,15 @@ import {
   appendFileSync, existsSync, mkdirSync, readFileSync, renameSync, unlinkSync, writeFileSync,
 } from 'node:fs'
 import { dirname, join } from 'node:path'
+import { tmpdir } from 'node:os'
 import { AUTO_TEXT, resolveConfig, resolveRulesPreset } from './lib/config.mjs'
+import { createBudgetBook } from './lib/budget-ledger.mjs'
+import {
+  BUDGET_COMMAND_NAME, BUDGET_COMMAND_USAGE, BUDGET_DIAGNOSTICS_FILENAME,
+  agentStatusObservation, delegationEndObservation, delegationStartObservation,
+  formatBudgetSnapshot, parseBudgetCommand, parseToolCallData, sessionEventToObservation,
+  toolCallCacheKey,
+} from './lib/budget-runtime.mjs'
 import {
   EXECUTOR_DENY_TOOLS, EXECUTOR_PRESET_ID, EXECUTOR_TOOL_NAME, READONLY_SPIKE_DENY_TOOLS,
 } from './lib/executor.mjs'
@@ -1526,6 +1534,564 @@ function registerReadonlySandbox(ctx, config) {
   })
 }
 
+/**
+ * 多代理预算治理阶段 1（spec `2026-12-19-multi-agent-budget-governance-design.md`
+ * §4-8/§11.1/§12.1）：默认 observe 的薄宿主适配。
+ *
+ * 只做四件事：能力检测后创建纯内存账本；把宿主生命周期 / 会话事件经
+ * `lib/budget-runtime.mjs` 归一化为观察写进账本；注册人类命令 `/dispatch-budget`；
+ * 卸载时移除监听并释放内存。没有模型工具、没有 guard / steer / inject / followup /
+ * cancel、没有任何模型可见消息；默认 diagnostics:false 不落任何文件。
+ *
+ * 边界：
+ *   - 必需能力 `ctx.on` / `ctx.agents.get` / `subagents.rootOf` 任一缺失只 warn 一次，
+ *     不建账本、不注册监听或命令；`commands` 服务走独立 `ctx.inject`，它缺席只影响命令。
+ *   - root 只由 `subagents.rootOf(liveAgent)` 给出，绝不由 label / cwd / parentSession 猜。
+ *   - 注册时不枚举 `agents.list`，也不订阅 `agent/created`；只在真实的 session/status/
+ *     subagent-start 事件上惰性调用 `rootOf(liveAgent)` 并缓存。`agent/disposed` 只读
+ *     live 期间缓存的 root，缓存未命中直接跳过，绝不对已 disposed 的 Agent 调用 rootOf。
+ *   - `subagent/start` 时用 live parent 解析并缓存 `runId -> { rootId, agentId, startTime }`；
+ *     `subagent/end` 只读缓存，不在子代理 disposed 后补 rootOf。
+ *   - 每个回调整体 fail-open：内部异常吞掉并最多留一条诊断，绝不把异常抛回宿主。
+ * @param ctx - the plugin context.
+ * @param config - the resolved plugin config (`budget` section is read here).
+ */
+function registerBudget(ctx, config) {
+  let settings
+  try {
+    settings = config?.budget
+  } catch {
+    return
+  }
+  if (settings === undefined || settings === null || settings.enabled !== true) return
+
+  const cleanId = value => (typeof value === 'string' && value.trim() !== '' ? value.trim() : null)
+  const finiteTimestamp = (value) => {
+    if (typeof value === 'number' && Number.isFinite(value)) return value
+    if (typeof value === 'string' && value.trim() !== '') {
+      const parsed = Date.parse(value)
+      if (Number.isFinite(parsed)) return parsed
+    }
+    return undefined
+  }
+
+  let cleaned = false
+  const warned = new Set()
+  const diagnosticsEnabled = settings.diagnostics === true
+  const diagnosticPath = join(tmpdir(), BUDGET_DIAGNOSTICS_FILENAME)
+  const diagnosticRecords = []
+  let diagnosticsWarned = false
+  const warn = (message) => {
+    try {
+      ctx?.logger?.warn?.(`dispatch-protocol: budget: ${message}`)
+    } catch {
+      // diagnostics are advisory; never break the host
+    }
+  }
+  // diagnostics:true 只追加系统 tmpdir 下插件命名 JSONL；写失败只 warn 一次并保留内存，
+  // 绝不回落写 cwd。false 时此函数立即返回，账本不触碰任何文件。
+  const emitDiagnostic = (record) => {
+    if (!diagnosticsEnabled) return
+    try {
+      const entry = { time: Date.now(), ...record }
+      diagnosticRecords.push(entry)
+      appendFileSync(diagnosticPath, `${JSON.stringify(entry)}\n`)
+    } catch (error) {
+      if (diagnosticsWarned) return
+      diagnosticsWarned = true
+      warn(`diagnostics file unavailable at ${diagnosticPath} (${error?.message ?? String(error)}); keeping in-memory ledger only and not writing cwd`)
+    }
+  }
+  const noteOnce = (key, message, record) => {
+    if (warned.has(key)) return
+    warned.add(key)
+    warn(message)
+    if (record !== undefined) emitDiagnostic(record)
+  }
+
+  // ── 必需能力运行时检测：缺任一关键能力只 warn 一次，不建半账本 ──
+  const missing = []
+  const canSubscribe = typeof ctx?.on === 'function'
+  if (!canSubscribe) missing.push('ctx.on')
+  let agents
+  try {
+    agents = ctx?.agents
+  } catch {
+    agents = undefined
+  }
+  const canGetAgent = typeof agents?.get === 'function'
+  if (!canGetAgent) missing.push('ctx.agents.get')
+  let subagents
+  try {
+    subagents = optionalSubagents(ctx)
+  } catch {
+    subagents = undefined
+  }
+  const canRootOf = subagents !== undefined && subagents !== null && typeof subagents.rootOf === 'function'
+  if (!canRootOf) missing.push('subagents.rootOf')
+  if (missing.length > 0) {
+    noteOnce(
+      'capability',
+      `observe ledger unavailable: missing host capability ${missing.join(', ')}; no budget book, listeners or command registered`,
+      { kind: 'lifecycle', action: 'unavailable', missing },
+    )
+    return
+  }
+
+  let book
+  try {
+    book = createBudgetBook(settings)
+  } catch (error) {
+    noteOnce(
+      'book',
+      `cannot create ledger (${error?.message ?? String(error)}); observe disabled`,
+      { kind: 'lifecycle', action: 'unavailable', missing: ['book'] },
+    )
+    return
+  }
+
+  /** sessionId:callId -> { toolName, arguments }（原始 JSON 字符串），会话 disposed / 卸载清理。 */
+  const toolCalls = new Map()
+  /** runId -> { rootId, agentId, startTime }，只在 subagent/start 写入、卸载清理。 */
+  const runRoots = new Map()
+  /** live Agent 句柄 -> rootId，仅由 rootOf 填充，用于 disposed 边界（不用于猜 root）。 */
+  const agentRoots = new WeakMap()
+  /** ctx.on 返回的 disposer，卸载时逐一调用。 */
+  const listeners = []
+
+  const rootIdentityOf = (root) => {
+    try {
+      return cleanId(root?.session?.id) ?? cleanId(root?.id)
+    } catch {
+      return null
+    }
+  }
+  const rememberAgentRoot = (agent, rootId) => {
+    try {
+      if (typeof agent === 'object' && agent !== null) agentRoots.set(agent, rootId)
+    } catch {
+      // best-effort cache only
+    }
+  }
+  /** root 只认宿主 rootOf；缺失/抛错/无 id 跳过并只留一次诊断。 */
+  const resolveRootOf = (agent) => {
+    if (agent === undefined || agent === null) return null
+    let root
+    try {
+      root = subagents.rootOf(agent)
+    } catch (error) {
+      noteOnce(
+        'rootOf-throws',
+        `rootOf failed; event skipped (${error?.message ?? String(error)})`,
+        { kind: 'diagnostic', action: 'root-skipped', reason: 'rootOf-threw', detail: String(error?.message ?? error) },
+      )
+      return null
+    }
+    if (root === undefined || root === null) {
+      noteOnce(
+        'rootOf-empty',
+        'rootOf returned no root; event skipped',
+        { kind: 'diagnostic', action: 'root-skipped', reason: 'rootOf-empty' },
+      )
+      return null
+    }
+    const rootId = rootIdentityOf(root)
+    if (rootId === null) {
+      noteOnce(
+        'rootOf-invalid',
+        'rootOf returned a root without a usable id; event skipped',
+        { kind: 'diagnostic', action: 'root-skipped', reason: 'rootOf-invalid' },
+      )
+      return null
+    }
+    return { root, rootId }
+  }
+  /** 根自己的观测用 rootId 作 agentId（账本 rootActiveMs 以 scope id 查代理）；子代理用自身 handle id。 */
+  const canonicalAgentId = (agent, rootId, fallback) => {
+    try {
+      const ownSession = cleanId(agent?.session?.id)
+      if (ownSession !== null && ownSession === rootId) return rootId
+      return cleanId(agent?.id) ?? ownSession ?? fallback ?? rootId
+    } catch {
+      return fallback ?? rootId
+    }
+  }
+
+  // ── session/event：只观察已提交事件；tool/call 仅缓存配对参数，不进账本 ──
+  const onSessionEvent = (session, event) => {
+    if (cleaned) return
+    try {
+      if (event === null || typeof event !== 'object') return
+      const sessionId = cleanId(session?.id)
+      if (sessionId === null) return
+      const type = event.type
+      if (type === 'tool/call') {
+        const parsed = parseToolCallData(event.data)
+        if (parsed === null) return
+        const key = toolCallCacheKey(sessionId, parsed.callId)
+        if (key === null) return
+        const cached = { toolName: parsed.toolName }
+        if (parsed.arguments !== undefined) cached.arguments = parsed.arguments
+        toolCalls.set(key, cached)
+        return
+      }
+      if (type !== 'assistant/message' && type !== 'assistant/attempt' && type !== 'tool/result'
+        && type !== 'turn/start' && type !== 'turn/end') return
+      let agent
+      try {
+        agent = agents.get(sessionId)
+      } catch (error) {
+        noteOnce(
+          'agents-get',
+          `agents.get failed; event skipped (${error?.message ?? String(error)})`,
+          { kind: 'diagnostic', action: 'session-event-skipped', reason: 'agents-get-threw', detail: String(error?.message ?? error) },
+        )
+        return
+      }
+      if (agent === undefined || agent === null) return
+      const resolved = resolveRootOf(agent)
+      if (resolved === null) return
+      rememberAgentRoot(agent, resolved.rootId)
+      const agentId = canonicalAgentId(agent, resolved.rootId, sessionId)
+      const observation = sessionEventToObservation(event, {
+        rootId: resolved.rootId, agentId, sessionId, toolCalls,
+      })
+      if (observation !== null) book.apply(observation)
+    } catch (error) {
+      noteOnce(
+        'session-handler',
+        `session event skipped after internal error (${error?.message ?? String(error)})`,
+        { kind: 'diagnostic', action: 'session-event-skipped', reason: 'handler-threw', detail: String(error?.message ?? error) },
+      )
+    }
+  }
+
+  // ── agent/status：显式状态边界（活跃/空闲），交给账本归一化 ──
+  const onAgentStatus = (payload, maybeStatus) => {
+    if (cleaned) return
+    try {
+      if (payload === null || typeof payload !== 'object') return
+      const envelope = payload.agent !== undefined && payload.agent !== null
+      const agent = envelope ? payload.agent : payload
+      if (agent === undefined || agent === null) return
+      const status = envelope
+        ? (payload.status ?? payload.state ?? payload.value ?? maybeStatus)
+        : (maybeStatus ?? payload.status)
+      const resolved = resolveRootOf(agent)
+      if (resolved === null) return
+      rememberAgentRoot(agent, resolved.rootId)
+      const agentId = canonicalAgentId(agent, resolved.rootId)
+      const time = (envelope ? finiteTimestamp(payload.time) ?? finiteTimestamp(payload.at) : undefined) ?? Date.now()
+      const observation = agentStatusObservation({
+        rootId: resolved.rootId, agentId, status, time, seq: envelope ? payload.seq : undefined,
+      })
+      if (observation !== null) book.apply(observation)
+    } catch (error) {
+      noteOnce(
+        'agent-status-handler',
+        `agent/status handler skipped after internal error (${error?.message ?? String(error)})`,
+        { kind: 'diagnostic', action: 'lifecycle-skipped', reason: 'status-handler-threw', detail: String(error?.message ?? error) },
+      )
+    }
+  }
+
+  // ── agent/disposed：只读 live 期间缓存的 root 闭合活跃区间；未缓存则跳过，不调用 rootOf ──
+  const onAgentDisposed = (payload) => {
+    if (cleaned) return
+    try {
+      const agent = payload?.agent ?? payload
+      if (agent === undefined || agent === null) return
+      let rootId
+      try {
+        rootId = agentRoots.get(agent)
+      } catch {
+        rootId = undefined
+      }
+      if (rootId === undefined || rootId === null) return
+      const time = finiteTimestamp(payload?.time) ?? finiteTimestamp(payload?.at) ?? Date.now()
+      const agentId = canonicalAgentId(agent, rootId)
+      const observation = agentStatusObservation({ rootId, agentId, status: 'disposed', time })
+      if (observation !== null) book.apply(observation)
+      try {
+        const ownSession = cleanId(agent?.session?.id)
+        if (ownSession !== null) {
+          const prefix = `${ownSession}:`
+          for (const key of [...toolCalls.keys()]) {
+            if (key.startsWith(prefix)) toolCalls.delete(key)
+          }
+        }
+      } catch {
+        // cache cleanup is best effort
+      }
+      try {
+        agentRoots.delete(agent)
+      } catch {
+        // best effort
+      }
+    } catch (error) {
+      noteOnce(
+        'agent-disposed-handler',
+        `agent/disposed handler skipped after internal error (${error?.message ?? String(error)})`,
+        { kind: 'diagnostic', action: 'lifecycle-skipped', reason: 'disposed-handler-threw', detail: String(error?.message ?? error) },
+      )
+    }
+  }
+
+  // ── subagent/start：live parent -> rootOf -> 立刻缓存；start 本身是委派计数与工作事件 ──
+  const onSubagentStart = (info) => {
+    if (cleaned) return
+    try {
+      if (info === null || typeof info !== 'object') return
+      const runId = cleanId(info.runId)
+      if (runId === null) {
+        noteOnce(
+          'delegation-start-run',
+          'subagent/start without runId skipped',
+          { kind: 'diagnostic', action: 'delegation-start-skipped', reason: 'missing-runId' },
+        )
+        return
+      }
+      if (runRoots.has(runId)) return
+      const parentSessionId = cleanId(info.parentSessionId)
+      if (parentSessionId === null) {
+        noteOnce(
+          'delegation-start-parent',
+          'subagent/start without parentSessionId skipped',
+          { kind: 'diagnostic', action: 'delegation-start-skipped', reason: 'missing-parentSessionId', runId },
+        )
+        return
+      }
+      let parent
+      try {
+        parent = agents.get(parentSessionId)
+      } catch (error) {
+        noteOnce(
+          'agents-get-delegation',
+          `agents.get failed during subagent/start; skipped (${error?.message ?? String(error)})`,
+          { kind: 'diagnostic', action: 'delegation-start-skipped', reason: 'agents-get-threw', detail: String(error?.message ?? error) },
+        )
+        return
+      }
+      if (parent === undefined || parent === null) {
+        noteOnce(
+          'delegation-start-noparent',
+          'subagent/start parent is not live; skipped without guessing a root',
+          { kind: 'diagnostic', action: 'delegation-start-skipped', reason: 'parent-not-live', runId },
+        )
+        return
+      }
+      const resolved = resolveRootOf(parent)
+      if (resolved === null) return
+      const agentId = cleanId(info.id) ?? cleanId(info.childId)
+      const startTime = finiteTimestamp(info.startTime) ?? finiteTimestamp(info.time) ?? Date.now()
+      runRoots.set(runId, { rootId: resolved.rootId, agentId, startTime })
+      const observation = delegationStartObservation({
+        rootId: resolved.rootId, runId, agentId: agentId ?? undefined, time: startTime,
+      })
+      if (observation !== null) book.apply(observation)
+    } catch (error) {
+      noteOnce(
+        'subagent-start-handler',
+        `subagent/start handler skipped after internal error (${error?.message ?? String(error)})`,
+        { kind: 'diagnostic', action: 'delegation-start-skipped', reason: 'handler-threw', detail: String(error?.message ?? error) },
+      )
+    }
+  }
+
+  // ── subagent/end：只读 start 缓存；不在子代理 disposed 后补 rootOf ──
+  const onSubagentEnd = (info) => {
+    if (cleaned) return
+    try {
+      if (info === null || typeof info !== 'object') return
+      const runId = cleanId(info.runId)
+      if (runId === null) {
+        noteOnce(
+          'delegation-end-run',
+          'subagent/end without runId skipped',
+          { kind: 'diagnostic', action: 'delegation-end-skipped', reason: 'missing-runId' },
+        )
+        return
+      }
+      const cached = runRoots.get(runId)
+      if (cached === undefined) {
+        noteOnce(
+          'delegation-end-uncached',
+          'subagent/end for an uncached run skipped (no rootOf fallback)',
+          { kind: 'diagnostic', action: 'delegation-end-skipped', reason: 'uncached-run', runId },
+        )
+        return
+      }
+      const stopReason = info.stopReason ?? info.outcome ?? info.terminal?.stopReason ?? info.status
+      const endTime = finiteTimestamp(info.endTime) ?? finiteTimestamp(info.time) ?? Date.now()
+      const observation = delegationEndObservation({
+        rootId: cached.rootId, runId, agentId: cached.agentId ?? undefined, stopReason, time: endTime,
+      })
+      if (observation !== null) book.apply(observation)
+    } catch (error) {
+      noteOnce(
+        'subagent-end-handler',
+        `subagent/end handler skipped after internal error (${error?.message ?? String(error)})`,
+        { kind: 'diagnostic', action: 'delegation-end-skipped', reason: 'handler-threw', detail: String(error?.message ?? error) },
+      )
+    }
+  }
+
+  // ── /dispatch-budget：人类命令，只返回 {kind,text}；绝不 followup/steer/inject ──
+  const resolveCommandRoot = (agent) => {
+    if (agent === undefined || agent === null) {
+      return { error: '无法确定调用命令的 Agent；请在会话中运行 /dispatch-budget。' }
+    }
+    let root
+    try {
+      root = subagents.rootOf(agent)
+    } catch (error) {
+      return { error: `无法确定当前会话的 root（rootOf 失败：${error?.message ?? String(error)}）；命令未执行。` }
+    }
+    if (root === undefined || root === null) return { error: '无法确定当前会话的 root（rootOf 未返回）；命令未执行。' }
+    const rootId = rootIdentityOf(root)
+    if (rootId === null) return { error: '无法确定当前会话的 root（root 缺少 id）；命令未执行。' }
+    return { rootId }
+  }
+  const budgetCommandHandler = (invocation = {}) => {
+    try {
+      const { agent, rawInput } = invocation ?? {}
+      const parsed = parseBudgetCommand(rawInput)
+      if (parsed.action === 'invalid') return { kind: 'error', text: parsed.error }
+      const root = resolveCommandRoot(agent)
+      if (root.error !== undefined) return { kind: 'error', text: root.error }
+      const { rootId } = root
+      const now = Date.now()
+      if (parsed.action === 'text') {
+        return { kind: 'success', text: formatBudgetSnapshot(book.snapshot(rootId, now), { rootId, mode: settings.mode }) }
+      }
+      if (parsed.action === 'json') {
+        return { kind: 'success', text: JSON.stringify(book.snapshot(rootId, now)) }
+      }
+      if (parsed.action === 'reset') {
+        const snapshot = book.reset(rootId, { now, reason: parsed.reason })
+        if (snapshot === null) {
+          return { kind: 'error', text: `当前 root（${rootId}）尚无已观测账本，无可重置。` }
+        }
+        emitDiagnostic({
+          kind: 'intervention', action: 'reset', rootId, reason: parsed.reason,
+          fromEpoch: snapshot.epoch - 1, toEpoch: snapshot.epoch,
+        })
+        return {
+          kind: 'success',
+          text: `已重置当前 root（${rootId}）的预算账本：epoch ${snapshot.epoch}，原因：${parsed.reason}；coverage: observed-only。`,
+        }
+      }
+      if (parsed.action === 'bind') {
+        const bound = book.bindRequirement(rootId, parsed.requirementId)
+        emitDiagnostic({ kind: 'intervention', action: 'bind', rootId, requirementId: bound })
+        return {
+          kind: 'success',
+          text: `已将当前 root（${rootId}）显式绑定到需求 ${bound}；绑定后到达的事件同时进入 tree 与 requirement 两本独立账本。`,
+        }
+      }
+      return { kind: 'error', text: `无法识别的子命令。${BUDGET_COMMAND_USAGE}` }
+    } catch (error) {
+      return { kind: 'error', text: `预算命令执行失败：${error?.message ?? String(error)}` }
+    }
+  }
+
+  // ── 卸载清理：移除全部监听、释放 run/tool 缓存与账本；不取消任何子代理 ──
+  const cleanup = () => {
+    if (cleaned) return
+    cleaned = true
+    emitDiagnostic({ kind: 'lifecycle', action: 'unload', mode: settings.mode })
+    for (const entry of listeners.splice(0)) {
+      try {
+        if (typeof entry.dispose === 'function') entry.dispose()
+      } catch {
+        // listener disposal is best effort
+      }
+    }
+    try {
+      toolCalls.clear()
+    } catch {
+      // best effort
+    }
+    try {
+      runRoots.clear()
+    } catch {
+      // best effort
+    }
+    try {
+      book.dispose()
+    } catch {
+      // best effort
+    }
+  }
+
+  const subscribe = (name, handler) => {
+    try {
+      const dispose = ctx.on(name, handler)
+      listeners.push({ name, dispose })
+      return true
+    } catch (error) {
+      noteOnce(
+        `subscribe:${name}`,
+        `cannot subscribe ${name} (${error?.message ?? String(error)}); continuing with remaining budget listeners`,
+        { kind: 'diagnostic', action: 'subscribe-failed', event: name, detail: String(error?.message ?? error) },
+      )
+      return false
+    }
+  }
+  if (!subscribe('session/event', onSessionEvent)) {
+    cleanup()
+    return
+  }
+  subscribe('agent/disposed', onAgentDisposed)
+  subscribe('agent/status', onAgentStatus)
+  subscribe('subagent/start', onSubagentStart)
+  subscribe('subagent/end', onSubagentEnd)
+
+  // 命令服务是可选能力：ctx.inject(['commands']) 独立降级，不影响账本观察。
+  try {
+    if (typeof ctx?.inject === 'function') {
+      ctx.inject(['commands'], (cctx) => {
+        try {
+          const register = () => cctx.commands.register({
+            name: BUDGET_COMMAND_NAME,
+            description: '查看当前 root 的预算观测账本（observe 只读）；reset / bind 仅由用户显式发起',
+            input: { hint: '[json|reset <原因>|bind <requirement-id>]' },
+            handler: budgetCommandHandler,
+          })
+          if (typeof cctx.effect === 'function') return cctx.effect(register)
+          return register()
+        } catch (error) {
+          noteOnce(
+            'budget-command-register',
+            `/${BUDGET_COMMAND_NAME} unavailable: ${error?.message ?? String(error)}`,
+            { kind: 'diagnostic', action: 'command-unavailable', reason: 'register-failed', detail: String(error?.message ?? error) },
+          )
+          return undefined
+        }
+      })
+    } else {
+      emitDiagnostic({ kind: 'diagnostic', action: 'command-unavailable', reason: 'ctx.inject-missing' })
+    }
+  } catch (error) {
+    noteOnce(
+      'budget-command-inject',
+      `/${BUDGET_COMMAND_NAME} unavailable: ${error?.message ?? String(error)}`,
+      { kind: 'diagnostic', action: 'command-unavailable', reason: 'inject-failed', detail: String(error?.message ?? error) },
+    )
+  }
+
+  try {
+    if (typeof ctx?.effect === 'function') ctx.effect(() => cleanup, 'dispatch-protocol: budget observe cleanup')
+  } catch (error) {
+    noteOnce(
+      'budget-effect',
+      `budget cleanup hook unavailable (${error?.message ?? String(error)})`,
+      { kind: 'diagnostic', action: 'cleanup-hook-failed', detail: String(error?.message ?? error) },
+    )
+  }
+  emitDiagnostic({ kind: 'lifecycle', action: 'registered', mode: settings.mode })
+}
+
 export function apply(ctx, rawConfig) {
   const config = resolveConfig(rawConfig)
 
@@ -1593,6 +2159,10 @@ export function apply(ctx, rawConfig) {
   registerReadonlySandbox(ctx, config)
 
   registerReminders(ctx, config)
+
+  // 多代理预算治理阶段 1：默认 observe 的独立装配，不加入 refreshers、不改
+  // registry.set 或既有监听语义；budget.enabled:false 时不注册任何预算面。
+  registerBudget(ctx, config)
 }
 
 /**
