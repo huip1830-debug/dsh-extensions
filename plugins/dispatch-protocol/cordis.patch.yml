@@ -52,6 +52,10 @@
         name: 只读评审/勘察
         order: 90
         plugins:
+          - id: tool-registry-native
+            name: '@deepseek-ai/dsh-tool-registry-native'
+            config:
+              allow: [read, read_image, glob, grep]
           - id: persona
             name: '@deepseek-ai/dsh-persona'
             config:
@@ -103,6 +107,10 @@
         name: 只读实测（spike）
         order: 91
         plugins:
+          - id: tool-registry-native
+            name: '@deepseek-ai/dsh-tool-registry-native'
+            config:
+              allow: [read, read_image, glob, grep, bash, pwsh]
           - id: persona
             name: '@deepseek-ai/dsh-persona'
             config:
@@ -168,6 +176,10 @@
         name: 精简执行
         order: 92
         plugins:
+          - id: tool-registry-native
+            name: '@deepseek-ai/dsh-tool-registry-native'
+            config:
+              allow: [read, write, edit, apply_patch, read_image, glob, grep, job_list, job_output, job_kill, skill, send_message, bash, pwsh]
           - id: persona
             name: '@deepseek-ai/dsh-persona'
             config:

@@ -29,7 +29,8 @@ import {
   DEFAULT_PWSH_SHELL_PATTERN, readWorkdir, summarizeTurn,
 } from './lib/tool-calls.mjs'
 import {
-  EXECUTOR_DENY_TOOLS, EXECUTOR_PRESET_ID, EXECUTOR_REQUIRED_TOOLS, READONLY_SPIKE_DENY_TOOLS,
+  EXECUTOR_DENY_TOOLS, EXECUTOR_NATIVE_ALLOW, EXECUTOR_PRESET_ID, EXECUTOR_REQUIRED_TOOLS,
+  READONLY_NATIVE_ALLOW, READONLY_SPIKE_DENY_TOOLS, SPIKE_NATIVE_ALLOW,
 } from './lib/executor.mjs'
 import {
   DEFAULT_ALLOWLIST, DEFAULT_OVERRIDE_PATH, DEFAULT_WRITE_POLICY_MODE, resolveWritePolicy,
@@ -5666,15 +5667,18 @@ test('executor: config defaults to enabled and validates the section strictly', 
   assert.equal(DEFAULT_READONLY_SANDBOX_PRESETS.includes('dispatch-executor'), false)
 })
 
-test('executor: lib/executor.mjs exports exactly the six frozen constants and tool lists', async () => {
+test('executor: lib/executor.mjs exports exactly the nine frozen constants and tool lists', async () => {
   const mod = await import('./lib/executor.mjs')
   assert.deepEqual(Object.keys(mod).sort(), [
     'DELEGATION_AND_WORKFLOW_TOOLS',
     'EXECUTOR_DENY_TOOLS',
+    'EXECUTOR_NATIVE_ALLOW',
     'EXECUTOR_PRESET_ID',
     'EXECUTOR_REQUIRED_TOOLS',
     'EXECUTOR_TOOL_NAME',
+    'READONLY_NATIVE_ALLOW',
     'READONLY_SPIKE_DENY_TOOLS',
+    'SPIKE_NATIVE_ALLOW',
   ])
   assert.equal(mod.EXECUTOR_TOOL_NAME, 'subagent_exec')
   assert.equal(mod.EXECUTOR_PRESET_ID, 'dispatch-executor')
@@ -5687,6 +5691,11 @@ test('executor: lib/executor.mjs exports exactly the six frozen constants and to
   assert.deepEqual(mod.EXECUTOR_REQUIRED_TOOLS, [
     'read', 'write', 'edit', 'apply_patch', 'read_image', 'glob', 'grep',
     'job_list', 'job_output', 'job_kill', 'skill', 'send_message',
+  ])
+  assert.deepEqual(mod.READONLY_NATIVE_ALLOW, ['read', 'read_image', 'glob', 'grep'])
+  assert.deepEqual(mod.SPIKE_NATIVE_ALLOW, ['read', 'read_image', 'glob', 'grep', 'bash', 'pwsh'])
+  assert.deepEqual(mod.EXECUTOR_NATIVE_ALLOW, [
+    ...mod.EXECUTOR_REQUIRED_TOOLS, 'bash', 'pwsh',
   ])
   const expectedDeny = [
     'cua_run_code',
@@ -5702,6 +5711,34 @@ test('executor: lib/executor.mjs exports exactly the six frozen constants and to
   assert.deepEqual([...mod.EXECUTOR_DENY_TOOLS].sort(), [...expectedDeny].sort())
   assert.equal(new Set(mod.EXECUTOR_DENY_TOOLS).size, mod.EXECUTOR_DENY_TOOLS.length,
     'executor deny list has no duplicates')
+})
+
+test('executor: native allow lists exclude CUA and delegation tools and cover executor required tools', async () => {
+  const mod = await import('./lib/executor.mjs')
+  for (const [label, allow] of [
+    ['readonly', mod.READONLY_NATIVE_ALLOW],
+    ['spike', mod.SPIKE_NATIVE_ALLOW],
+    ['executor', mod.EXECUTOR_NATIVE_ALLOW],
+  ]) {
+    assert.equal(allow.includes('cua_run_code'), false, `${label}: CUA must not be allowed`)
+    for (const tool of mod.DELEGATION_AND_WORKFLOW_TOOLS) {
+      assert.equal(allow.includes(tool), false, `${label}: delegation/workflow tool ${tool} must not be allowed`)
+    }
+    for (const tool of mod.EXECUTOR_DENY_TOOLS) {
+      assert.equal(allow.includes(tool), false, `${label}: denied tool ${tool} must not be allowed`)
+    }
+  }
+  assert.deepEqual(mod.READONLY_NATIVE_ALLOW, ['read', 'read_image', 'glob', 'grep'])
+  assert.deepEqual(mod.SPIKE_NATIVE_ALLOW, ['read', 'read_image', 'glob', 'grep', 'bash', 'pwsh'])
+  for (const tool of mod.EXECUTOR_REQUIRED_TOOLS) {
+    assert.equal(mod.EXECUTOR_NATIVE_ALLOW.includes(tool), true, `executor allow covers ${tool}`)
+  }
+  for (const shell of ['bash', 'pwsh']) {
+    assert.equal(mod.EXECUTOR_NATIVE_ALLOW.includes(shell), true, `executor allow covers ${shell}`)
+    assert.equal(mod.READONLY_NATIVE_ALLOW.includes(shell), false, `readonly allow omits ${shell}`)
+  }
+  assert.equal(mod.EXECUTOR_NATIVE_ALLOW.includes('cua_run_code'), false)
+  assert.deepEqual(mod.EXECUTOR_NATIVE_ALLOW, [...mod.EXECUTOR_REQUIRED_TOOLS, 'bash', 'pwsh'])
 })
 
 test('executor: deny lists never contain required tools or platform shells', async () => {
@@ -5764,12 +5801,14 @@ test('executor: preset uses the required stock composition and platform shells',
   const preset = executorPatchRow(yml, 'preset-dispatch-executor')
   const entryIds = [...preset.matchAll(/^ {10}- id: (\S+)\s*$/gm)].map(match => match[1])
   assert.deepEqual(entryIds, [
-    'persona', 'agent-instructions', 'tool-fs', 'tool-fs-search', 'tool-bash', 'tool-pwsh',
+    'tool-registry-native', 'persona', 'agent-instructions', 'tool-fs', 'tool-fs-search',
+    'tool-bash', 'tool-pwsh',
     'tool-jobs', 'skill-filesystem', 'tool-skill', 'tool-subagent-control', 'compaction',
   ])
   const entryNames = [...preset.matchAll(/^ {12}name: (.+?)\s*$/gm)]
     .map(match => match[1].replace(/^'|'$/g, ''))
   assert.deepEqual(entryNames, [
+    '@deepseek-ai/dsh-tool-registry-native',
     '@deepseek-ai/dsh-persona',
     '@deepseek-ai/dsh-agent-instructions',
     '@deepseek-ai/dsh-tool-fs',
@@ -5782,6 +5821,12 @@ test('executor: preset uses the required stock composition and platform shells',
     '@deepseek-ai/dsh-tool-subagent-control',
     'cordis:group',
   ])
+
+  const native = executorPresetEntry(preset, 'tool-registry-native')
+  assert.match(native, /name: '@deepseek-ai\/dsh-tool-registry-native'/)
+  assert.ok(native.includes(
+    'allow: [read, write, edit, apply_patch, read_image, glob, grep, job_list, job_output, job_kill, skill, send_message, bash, pwsh]',
+  ), 'executor native root uses the exact frozen allow list')
 
   const persona = executorPresetEntry(preset, 'persona')
   assert.match(persona, /NEEDS_CONTEXT/)
@@ -5835,6 +5880,32 @@ test('executor: preset uses the required stock composition and platform shells',
   assert.match(compaction, /^\s*thresholdChars: 8192\s*$/m)
   assert.match(compaction, /^\s*headChars: 4096\s*$/m)
   assert.match(compaction, /^\s*tailChars: 1024\s*$/m)
+})
+
+test('executor: readonly, spike and executor presets each declare a direct native allow root first', () => {
+  const yml = executorPatchText()
+  const presets = [
+    ['preset-dispatch-readonly', READONLY_NATIVE_ALLOW],
+    ['preset-dispatch-spike', SPIKE_NATIVE_ALLOW],
+    ['preset-dispatch-executor', EXECUTOR_NATIVE_ALLOW],
+  ]
+  for (const [presetId, expectedAllow] of presets) {
+    const block = executorPatchRow(yml, presetId)
+    const directIds = [...block.matchAll(/^ {10}- id: (\S+)\s*$/gm)].map(match => match[1])
+    assert.equal(directIds[0], 'tool-registry-native',
+      `${presetId}: native root is the first direct plugin`)
+    assert.equal(directIds.filter(id => id === 'tool-registry-native').length, 1,
+      `${presetId}: native root is unique in the direct layer`)
+    const native = executorPresetEntry(block, 'tool-registry-native')
+    assert.match(native, /name: '@deepseek-ai\/dsh-tool-registry-native'/)
+    assert.ok(native.includes(`allow: [${expectedAllow.join(', ')}]`),
+      `${presetId}: allow uses the exact frozen list`)
+    assert.doesNotMatch(native, /cua_run_code|subagent|workflow/,
+      `${presetId}: native allow lists no CUA, delegation or workflow tool`)
+  }
+  const spike = executorPatchRow(yml, 'preset-dispatch-spike')
+  assert.match(spike, /^\s*disabled: !!js process\.platform === 'win32'\s*$/m)
+  assert.match(spike, /^\s*disabled: !!js process\.platform !== 'win32'\s*$/m)
 })
 
 test('executor: dispatch-spike keeps its shell behind the official platform conditions', () => {
@@ -6609,6 +6680,46 @@ function executorVerifyMutateTool(lines, transform) {
   return [...lines.slice(0, start + 1), ...transform(lines.slice(start + 1, end)), ...lines.slice(end)]
 }
 
+function executorVerifyWithNamedPresetBody(lines, presetId, transform) {
+  const { start, end } = executorVerifyBlockRange(lines, presetId)
+  const body = lines.slice(start + 1, end)
+  return [...lines.slice(0, start + 1), ...transform(body), ...lines.slice(end)]
+}
+
+function executorVerifyRemoveNamedPresetEntry(lines, presetId, entryId) {
+  return executorVerifyWithNamedPresetBody(lines, presetId, (body) => {
+    const entry = verifyInstall.findInsertBlock(body, entryId)
+    assert.ok(entry, `fixture preset entry ${entryId} must exist in ${presetId}`)
+    const start = entry.line - 1
+    const end = entry.line + entry.body.length
+    return [...body.slice(0, start), ...body.slice(end)]
+  })
+}
+
+function executorVerifyMutateNamedPresetEntry(lines, presetId, entryId, transform) {
+  return executorVerifyWithNamedPresetBody(lines, presetId, (body) => {
+    const entry = verifyInstall.findInsertBlock(body, entryId)
+    assert.ok(entry, `fixture preset entry ${entryId} must exist in ${presetId}`)
+    const start = entry.line - 1
+    const end = entry.line + entry.body.length
+    return [...body.slice(0, start + 1), ...transform(body.slice(start + 1, end)), ...body.slice(end)]
+  })
+}
+
+function executorVerifySetNativeAllow(lines, presetId, allow) {
+  return executorVerifyMutateNamedPresetEntry(lines, presetId, 'tool-registry-native', body =>
+    body.map(line => /^[ \t]*allow:/.test(line)
+      ? line.replace(/allow:.*$/, `allow: [${allow.join(', ')}]`)
+      : line))
+}
+
+function executorVerifyWrongNativeName(lines, presetId) {
+  return executorVerifyMutateNamedPresetEntry(lines, presetId, 'tool-registry-native', body =>
+    body.map(line => line.trim() === "name: '@deepseek-ai/dsh-tool-registry-native'"
+      ? line.replace('dsh-tool-registry-native', 'dsh-tool-other')
+      : line))
+}
+
 function executorVerifyCapture(fn) {
   const original = console.log
   const output = []
@@ -6911,4 +7022,134 @@ test('executor-verify: preset direct plugin list rejects extras and duplicates b
   assert.equal(commentsResult.status, 'ok')
   assert.deepEqual(commentsResult.missing, [])
   assert.deepEqual(commentsResult.duplicates, [])
+})
+
+test('executor-verify: readonly and spike native roots validate root, name, exact allow and direct uniqueness', () => {
+  const repo = executorVerifyRepoLines()
+  const ok = verifyInstall.assessReadonlySpikeRoots(repo)
+  assert.deepEqual(Object.keys(ok).sort(), ['level', 'missing', 'status'])
+  assert.equal(ok.level, 'pass')
+  assert.equal(ok.status, 'ok')
+  assert.deepEqual(ok.missing, [])
+
+  const noRoot = executorVerifyRemoveNamedPresetEntry(repo, 'preset-dispatch-readonly', 'tool-registry-native')
+  const noRootResult = verifyInstall.assessReadonlySpikeRoots(noRoot)
+  assert.equal(noRootResult.level, 'fail')
+  assert.equal(noRootResult.status, 'incomplete')
+  assert.ok(noRootResult.missing.some(detail =>
+    detail.includes('dispatch-readonly') && detail.includes('tool-registry-native')),
+  `expected missing readonly native root detail: ${noRootResult.missing.join(' | ')}`)
+
+  const wrongName = executorVerifyWrongNativeName(repo, 'preset-dispatch-spike')
+  const wrongNameResult = verifyInstall.assessReadonlySpikeRoots(wrongName)
+  assert.equal(wrongNameResult.status, 'incomplete')
+  assert.ok(wrongNameResult.missing.some(detail =>
+    detail.includes('dispatch-spike') && detail.includes('tool-registry-native') && detail.includes('name')),
+  `expected spike native name detail: ${wrongNameResult.missing.join(' | ')}`)
+
+  const duplicateRoot = executorVerifyWithNamedPresetBody(repo, 'preset-dispatch-spike', body => [
+    ...body,
+    '          - id: tool-registry-native',
+    "            name: '@deepseek-ai/dsh-tool-registry-native'",
+    '            config:',
+    `              allow: [${SPIKE_NATIVE_ALLOW.join(', ')}]`,
+  ])
+  const duplicateResult = verifyInstall.assessReadonlySpikeRoots(duplicateRoot)
+  assert.equal(duplicateResult.status, 'incomplete')
+  assert.ok(duplicateResult.missing.some(detail =>
+    detail.includes('dispatch-spike') && detail.includes('tool-registry-native') && detail.includes('重复')),
+  `expected duplicate spike native root detail: ${duplicateResult.missing.join(' | ')}`)
+
+  const extraCua = executorVerifySetNativeAllow(
+    repo, 'preset-dispatch-readonly', [...READONLY_NATIVE_ALLOW, 'cua_run_code'])
+  const extraCuaResult = verifyInstall.assessReadonlySpikeRoots(extraCua)
+  assert.equal(extraCuaResult.status, 'incomplete')
+  assert.ok(extraCuaResult.missing.some(detail =>
+    detail.includes('dispatch-readonly') && detail.includes('allow') && detail.includes('cua_run_code')),
+  `expected readonly extra CUA detail: ${extraCuaResult.missing.join(' | ')}`)
+
+  const missingRequired = executorVerifySetNativeAllow(
+    repo, 'preset-dispatch-spike', SPIKE_NATIVE_ALLOW.filter(tool => tool !== 'read_image'))
+  const missingRequiredResult = verifyInstall.assessReadonlySpikeRoots(missingRequired)
+  assert.equal(missingRequiredResult.status, 'incomplete')
+  assert.ok(missingRequiredResult.missing.some(detail =>
+    detail.includes('dispatch-spike') && detail.includes('allow') && detail.includes('read_image')),
+  `expected spike missing read_image detail: ${missingRequiredResult.missing.join(' | ')}`)
+})
+
+test('executor-verify: executor bundle validates native root, exact allow, extra CUA and missing required', () => {
+  const repo = executorVerifyRepoLines()
+  assert.equal(verifyInstall.assessExecutorBundle(repo).status, 'ok')
+
+  const noRoot = executorVerifyRemoveNamedPresetEntry(repo, 'preset-dispatch-executor', 'tool-registry-native')
+  const noRootResult = verifyInstall.assessExecutorBundle(noRoot)
+  assert.equal(noRootResult.level, 'fail')
+  assert.equal(noRootResult.status, 'incomplete')
+  assert.ok(noRootResult.missing.some(detail => detail.includes('tool-registry-native')),
+    `expected missing executor native root detail: ${noRootResult.missing.join(' | ')}`)
+
+  const wrongName = executorVerifyWrongNativeName(repo, 'preset-dispatch-executor')
+  const wrongNameResult = verifyInstall.assessExecutorBundle(wrongName)
+  assert.equal(wrongNameResult.status, 'incomplete')
+  assert.ok(wrongNameResult.missing.some(detail =>
+    detail.includes('tool-registry-native') && detail.includes('name')))
+
+  const duplicateRoot = executorVerifyWithNamedPresetBody(repo, 'preset-dispatch-executor', body => [
+    ...body,
+    '          - id: tool-registry-native',
+    "            name: '@deepseek-ai/dsh-tool-registry-native'",
+    '            config:',
+    `              allow: [${EXECUTOR_NATIVE_ALLOW.join(', ')}]`,
+  ])
+  const duplicateResult = verifyInstall.assessExecutorBundle(duplicateRoot)
+  assert.equal(duplicateResult.status, 'incomplete')
+  assert.ok(duplicateResult.missing.some(detail =>
+    detail.includes('tool-registry-native') && detail.includes('重复')),
+  `expected duplicate executor native root detail: ${duplicateResult.missing.join(' | ')}`)
+
+  const extraCua = executorVerifySetNativeAllow(
+    repo, 'preset-dispatch-executor', [...EXECUTOR_NATIVE_ALLOW, 'cua_run_code'])
+  const extraCuaResult = verifyInstall.assessExecutorBundle(extraCua)
+  assert.equal(extraCuaResult.status, 'incomplete')
+  assert.ok(extraCuaResult.missing.some(detail =>
+    detail.includes('tool-registry-native') && detail.includes('allow') && detail.includes('cua_run_code')),
+  `expected executor extra CUA detail: ${extraCuaResult.missing.join(' | ')}`)
+
+  const missingWrite = executorVerifySetNativeAllow(
+    repo, 'preset-dispatch-executor', EXECUTOR_NATIVE_ALLOW.filter(tool => tool !== 'write'))
+  const missingWriteResult = verifyInstall.assessExecutorBundle(missingWrite)
+  assert.equal(missingWriteResult.status, 'incomplete')
+  assert.ok(missingWriteResult.missing.some(detail =>
+    detail.includes('tool-registry-native') && detail.includes('allow') && detail.includes('write')),
+  `expected executor missing write detail: ${missingWriteResult.missing.join(' | ')}`)
+
+  const missingShell = executorVerifySetNativeAllow(
+    repo, 'preset-dispatch-executor', EXECUTOR_NATIVE_ALLOW.filter(tool => tool !== 'pwsh'))
+  const missingShellResult = verifyInstall.assessExecutorBundle(missingShell)
+  assert.equal(missingShellResult.status, 'incomplete')
+  assert.ok(missingShellResult.missing.some(detail =>
+    detail.includes('allow') && detail.includes('pwsh')))
+})
+
+test('executor-verify: checkReadonlySpikeRoots emits one PASS or FAIL line with readable detail', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'dispatch-protocol-readonly-spike-roots-'))
+  try {
+    const ymlPath = join(dir, 'cordis.patch.yml')
+    const repo = executorVerifyRepoLines()
+    writeFileSync(ymlPath, repo.join('\n'))
+    const okLines = executorVerifyCapture(() => verifyInstall.checkReadonlySpikeRoots(dir))
+    assert.equal(okLines.length, 1)
+    assert.match(okLines[0], /^\[PASS\] readonly-spike-roots — /)
+
+    const extraCua = executorVerifySetNativeAllow(
+      repo, 'preset-dispatch-readonly', [...READONLY_NATIVE_ALLOW, 'cua_run_code'])
+    writeFileSync(ymlPath, extraCua.join('\n'))
+    const failLines = executorVerifyCapture(() => verifyInstall.checkReadonlySpikeRoots(dir))
+    assert.equal(failLines.length, 1)
+    assert.match(failLines[0], /^\[FAIL\] readonly-spike-roots — /)
+    assert.match(failLines[0], /dispatch-readonly/)
+    assert.match(failLines[0], /cua_run_code/)
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
 })

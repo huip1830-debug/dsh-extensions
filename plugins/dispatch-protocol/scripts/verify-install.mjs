@@ -7,7 +7,9 @@
  *       0.21.0 `preset-dispatch-readonly` + `tool-subagent-readonly`、
  *       0.25.0 `preset-dispatch-spike` + `tool-subagent-spike`（均带 `agentOptions`
  *       路由钉），以及 0.30.0 `preset-dispatch-executor` + `tool-subagent-exec`
- *       （唯一 insert、stock 组合、条件 shell、persona/compaction 与无钉路五字段）。
+ *       （唯一 insert、stock 组合、条件 shell、persona/compaction 与无钉路五字段）；
+ *       三类 dispatch preset 的官方 native allow 根（direct 层唯一
+ *       `tool-registry-native`、name 与精确 allow）也纳入核验。
  *       profile 侧另核 0.25.0 的 roles 退役迁移（roles 表运行时忽略：
  *       纯路由角色是 WARN，带 `sandbox` 字段的角色失效方向是放宽约束，必须 FAIL）
  *       与 `readonlySandbox.presets` 是否仍收窄 spike。
@@ -26,8 +28,8 @@
  * 输出：每行 [PASS] <name> — <detail> / [WARN] <name> — <detail> /
  *       [FAIL] <name> — <detail>；WARN 只提示，不计 fail。检查项为
  *       installed-dir / version / files / readonly-tool / spike-tool /
- *       executor-bundle / whitelist-mode / route-coverage / roles-migration /
- *       presets-override
+ *       readonly-spike-roots / executor-bundle / whitelist-mode /
+ *       route-coverage / roles-migration / presets-override
  *       （whitelist-mode 恒 PASS，只把官方 defaultModel 真相源与 model-pin 0.6.0 的兜底边界说清；
  *       0.25.0 起 route-alignment
  *       退役——两份事实已由结构钉路消除，改为 route-coverage 的 WARN 级一致性
@@ -42,6 +44,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { EXECUTOR_NATIVE_ALLOW, READONLY_NATIVE_ALLOW, SPIKE_NATIVE_ALLOW } from '../lib/executor.mjs';
 
 const EM_DASH = '—'; // U+2014，输出格式固定为 "[PASS] name — detail"
 
@@ -687,7 +690,43 @@ function directPresetPluginIds(body) {
   return { foundPlugins, ids }
 }
 
+/** Read a native-root `config.allow` list (inline flow or block sequence). */
+function nativeAllowList(body) {
+  for (let i = 0; i < body.length; i += 1) {
+    const line = body[i]
+    const trimmed = line.trim()
+    if (trimmed === '' || trimmed.startsWith('#')) continue
+    const inline = line.match(/^([ \t]*)allow:[ \t]*\[(.*?)\][ \t]*(?:#.*)?$/)
+    if (inline !== null) {
+      const inner = inline[2].trim()
+      if (inner === '') return []
+      return inner.split(',').map(item => item.trim().replace(/^['"]|['"]$/g, '')).filter(Boolean)
+    }
+    const block = line.match(/^([ \t]*)allow:[ \t]*(?:#.*)?$/)
+    if (block === null) continue
+    const allowIndent = block[1].length
+    const values = []
+    for (let j = i + 1; j < body.length; j += 1) {
+      const next = body[j]
+      const nextTrimmed = next.trim()
+      if (nextTrimmed === '' || nextTrimmed.startsWith('#')) continue
+      const indentMatch = next.match(/^([ \t]*)/)
+      if (indentMatch[1].length <= allowIndent) break
+      const item = next.match(/^([ \t]*)-[ \t]*(\S+)[ \t]*(?:#.*)?$/)
+      if (item !== null) values.push(item[2].replace(/^['"]|['"]$/g, ''))
+    }
+    return values
+  }
+  return null
+}
+
+function sameAllowList(actual, expected) {
+  return Array.isArray(actual) && actual.length === expected.length
+    && actual.every((value, index) => value === expected[index])
+}
+
 const EXECUTOR_PRESET_PLUGINS = [
+  ['tool-registry-native', '@deepseek-ai/dsh-tool-registry-native'],
   ['persona', '@deepseek-ai/dsh-persona'],
   ['agent-instructions', '@deepseek-ai/dsh-agent-instructions'],
   ['tool-fs', '@deepseek-ai/dsh-tool-fs'],
@@ -828,6 +867,17 @@ export function assessExecutorBundle(lines) {
       missing.push(`preset 插件 ${id} 缺 name: ${name}`)
     }
   }
+  const executorNative = entries.get('tool-registry-native')
+  if (executorNative !== undefined) {
+    const allow = nativeAllowList(executorNative.body)
+    if (allow === null) {
+      missing.push('tool-registry-native 缺 config.allow')
+    } else if (!sameAllowList(allow, EXECUTOR_NATIVE_ALLOW)) {
+      missing.push(
+        `tool-registry-native allow 必须精确为 ${EXECUTOR_NATIVE_ALLOW.join(', ')}（实际 ${allow.join(', ')}）`,
+      )
+    }
+  }
 
   const persona = entries.get('persona')
   if (persona !== undefined) {
@@ -913,6 +963,57 @@ export function assessExecutorBundle(lines) {
   return missing.length === 0
     ? { level: 'pass', status: 'ok', preset, tool, missing, duplicates }
     : { level: 'fail', status: 'incomplete', preset, tool, missing, duplicates }
+}
+
+/**
+ * 0.30.0 readonly / spike preset 的官方 native allow 根核验。
+ * 纯函数：只读 cordis.patch.yml 行数组。
+ * @param lines - cordis.patch.yml 按行拆分的数组。
+ * @returns `{ level, status, missing }`：status 为 ok | missing | incomplete；
+ *   missing 为 native root 缺失/重复、name 或精确 allow 偏差的可读字符串。
+ */
+export function assessReadonlySpikeRoots(lines) {
+  const targets = [
+    ['preset-dispatch-readonly', 'dispatch-readonly', READONLY_NATIVE_ALLOW],
+    ['preset-dispatch-spike', 'dispatch-spike', SPIKE_NATIVE_ALLOW],
+  ]
+  const presets = targets.map(([presetId]) => findInsertBlock(lines, presetId))
+  if (presets.some(preset => preset === null)) {
+    return { level: 'fail', status: 'missing', missing: [] }
+  }
+  const missing = []
+  for (let index = 0; index < targets.length; index += 1) {
+    const [presetId, presetName, expectedAllow] = targets[index]
+    const preset = presets[index]
+    const { ids: directIds } = directPresetPluginIds(preset.body)
+    const nativeCount = directIds.filter(id => id === 'tool-registry-native').length
+    if (nativeCount === 0) {
+      missing.push(`${presetName} preset 直接层缺 tool-registry-native`)
+      continue
+    }
+    if (nativeCount > 1) {
+      missing.push(`${presetName} preset 直接层 tool-registry-native 重复（只允许一次）`)
+    }
+    const root = findInsertBlock(preset.body, 'tool-registry-native')
+    if (root === null) {
+      missing.push(`${presetName} preset 直接层缺 tool-registry-native`)
+      continue
+    }
+    if (!bodyNameIs(root.body, '@deepseek-ai/dsh-tool-registry-native')) {
+      missing.push(`${presetName} tool-registry-native 缺 name: @deepseek-ai/dsh-tool-registry-native`)
+    }
+    const allow = nativeAllowList(root.body)
+    if (allow === null) {
+      missing.push(`${presetName} tool-registry-native 缺 config.allow`)
+    } else if (!sameAllowList(allow, expectedAllow)) {
+      missing.push(
+        `${presetName} tool-registry-native allow 必须精确为 ${expectedAllow.join(', ')}（实际 ${allow.join(', ')}）`,
+      )
+    }
+  }
+  return missing.length === 0
+    ? { level: 'pass', status: 'ok', missing }
+    : { level: 'fail', status: 'incomplete', missing }
 }
 
 /** 逐条读 yml 行；不可读返回 null（0.25.0 新增项共用）。 */
@@ -1015,6 +1116,29 @@ function checkSpikeTool(installedDir) {
   );
 }
 
+/** readonly-spike-roots：readonly / spike preset 的官方 native allow 根核验。 */
+export function checkReadonlySpikeRoots(installedDir) {
+  const ymlPath = path.join(installedDir, 'cordis.patch.yml');
+  const lines = readYmlLines(ymlPath);
+  if (lines === null) {
+    fail('readonly-spike-roots', `无法读取 ${ymlPath}`);
+    return;
+  }
+  const { level, status, missing } = assessReadonlySpikeRoots(lines);
+  if (status === 'missing') {
+    fail('readonly-spike-roots', `未找到 "- id: preset-dispatch-readonly" 或 "- id: preset-dispatch-spike"（${ymlPath}）`);
+    return;
+  }
+  if (status === 'incomplete' || level === 'fail') {
+    fail('readonly-spike-roots', `readonly / spike native root 漂移：${missing.join('；')}（${ymlPath}）`);
+    return;
+  }
+  pass(
+    'readonly-spike-roots',
+    'preset-dispatch-readonly / preset-dispatch-spike 直接层唯一 tool-registry-native，name 与精确 native allow 匹配',
+  );
+}
+
 /** executor-bundle：唯一 insert、五字段无钉路与 stock 组合/条件 shell/persona/compaction 核验。 */
 export function checkExecutorBundle(installedDir) {
   const ymlPath = path.join(installedDir, 'cordis.patch.yml');
@@ -1095,6 +1219,7 @@ function main() {
   checkFiles(installedDir);
   checkReadonlyTool(installedDir);
   checkSpikeTool(installedDir);
+  checkReadonlySpikeRoots(installedDir);
   checkExecutorBundle(installedDir);
   checkWhitelistMode(ymlPath);
   checkRouteCoverage(installedDir, ymlPath);

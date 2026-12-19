@@ -25,10 +25,10 @@ plugins/
 |------|------|
 | [`subagent-model-pin`](plugins/subagent-model-pin/README.md) | 普通子代理的默认模型以官方「子智能体」设置 `defaultModel` 为真相源；本插件只为官方工具覆盖不到的 fork / workflow / continuation 兜底路由，并可收窄 `sandbox` / `depth` |
 | [`pending-sessions`](plugins/pending-sessions/README.md) | 右下角悬浮条：列出等你处理的会话（等批准/等回答/计划复核/未读回复），失焦时弹系统通知 |
-| [`dispatch-protocol`](plugins/dispatch-protocol/README.md) | 把派发纪律常驻注入系统提示词 + 子代理完成检查点 + 工具边界写入守卫 + `full` 根代理精简执行角色 `subagent_exec`（DSH 专属，不影响 Codex/OpenCode） |
+| [`dispatch-protocol`](plugins/dispatch-protocol/README.md) | 把派发纪律常驻注入系统提示词 + 子代理完成检查点 + 工具边界写入守卫 + `full` 根代理精简执行角色 `subagent_exec` + 三类 dispatch preset 官方 native allow 工具面（DSH 专属，不影响 Codex/OpenCode） |
 | [`git-board`](plugins/git-board/README.md) | 会话标题栏图标打开的项目同步与近期工作板（手动检查/同步，无自动探测；点击项目跳转工作区会话） |
 
-`pending-sessions` 0.7.0、`subagent-model-pin` 0.7.0 与 `git-board` 0.7.0 的 `engines.dsh` 统一为 `>=0.3.0-rc.1`（`dispatch-protocol` 自 0.28.0 起相同，当前为 0.30.0：`full` 根代理新增精简执行角色 `subagent_exec` + `dispatch-executor`，普通批默认走它，特殊能力显式回退原 `subagent` + `standard`；`executor.enabled` 默认 `true`、可设 `false` 回滚，与 `waveWait.enabled` 独立；只读/spike 收紧 CUA 与委派/workflow 工具，观测行新增 `executorDelegations`，详见[插件 README](plugins/dispatch-protocol/README.md)）：`0.3.0-rc.1` 自身、`0.3.0` 正式版与 `0.4+` 都落在声明范围内，`0.2.x` 与 `0.3.0-rc.0` 会在加载前被版本门拒绝（`git-board` 首次加版本门）。当前实测版本是 `0.3.0-rc.1`；这条声明只表达「允许安装与加载的范围」，不等于每个未来版本都已经验证，升级大版本前请按 DSH 升级指南回归本插件。升级插件不会自动改写 profile：其他设备上残留旧配置的 profile，由激活告警、`verify-install.mjs --profile <profile>` 与各插件 README 的迁移步骤引导清理。
+`pending-sessions` 0.7.0、`subagent-model-pin` 0.7.0 与 `git-board` 0.7.0 的 `engines.dsh` 统一为 `>=0.3.0-rc.1`（`dispatch-protocol` 自 0.28.0 起相同，当前为 0.30.0：`full` 根代理新增精简执行角色 `subagent_exec` + `dispatch-executor`，普通批默认走它，特殊能力显式回退原 `subagent` + `standard`；三类 dispatch preset 以官方 `tool-registry-native.allow` 静态冻结工具面，`cua_run_code` 与委派 / workflow 等未列工具不再出现（2026-12-19 按用户指示修订）；`executor.enabled` 默认 `true`、可设 `false`，只隐藏 `subagent_exec` / 撤动态角色 deny / 保留 `waveWait`，不恢复 0.29 角色工具面；观测行新增 `executorDelegations`，详见[插件 README](plugins/dispatch-protocol/README.md)）：`0.3.0-rc.1` 自身、`0.3.0` 正式版与 `0.4+` 都落在声明范围内，`0.2.x` 与 `0.3.0-rc.0` 会在加载前被版本门拒绝（`git-board` 首次加版本门）。当前实测版本是 `0.3.0-rc.1`；这条声明只表达「允许安装与加载的范围」，不等于每个未来版本都已经验证，升级大版本前请按 DSH 升级指南回归本插件。升级插件不会自动改写 profile：其他设备上残留旧配置的 profile，由激活告警、`verify-install.mjs --profile <profile>` 与各插件 README 的迁移步骤引导清理。
 
 ### 已归档（未安装、不进 CI）
 

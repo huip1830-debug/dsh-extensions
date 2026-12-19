@@ -1,9 +1,9 @@
 # full 档结构性降本：整波收集与执行角色工具面
 
-> 日期：2026-12-18
-> 状态：设计已获用户确认，待书面 spec 审阅；尚未进入实现。
+> 日期：2026-12-18（2026-12-19 按用户指示「按照 dsh 最佳实践」修订）
+> 状态：阶段 A（`0.29.0`）已完成离线回归、stock / 真机验收并闭合；阶段 B（`0.30.0`）运行面、核验器与测试已实现并经集成 / 独立终评，stock 实测发现 CUA own-scope 绕过 `restrict` 后，2026-12-19 按用户指示采用官方 `tool-registry-native` 静态 allow 修订（见 §5.3、§11）。修订后的 stock / 真机重验尚未执行，本文不宣称修订后 stock 已通过。
 > 基线：dispatch-protocol `0.28.0`；实测宿主 DSH `0.3.0-rc.4`。
-> 范围裁决：本次只优化 `full`；`balanced` 中间档是后续独立项目。两个机制分阶段交付，分别测试、验收与回滚。
+> 范围裁决：本次只优化 `full` 的提示词 / 等待机制；`balanced` 中间档是后续独立项目。两个机制分阶段交付，分别测试、验收与回滚；阶段 B 的 2026-12-19 native allow 修订属于同一 `0.30.0` 行为主题，不另起版本。
 
 ## 1. 问题与证据
 
@@ -43,6 +43,8 @@
 
 完全相同的 read / grep / glob / pwsh 调用在样本中很少，不能把“重复读取”当成主因。子代理的大量读取、修改、测试与评审多数是真实工作；本设计不硬砍这些动作。
 
+样本中的只读 / spike 工具面是修订前状态；0.30.0 stock 复测确认 CUA 由宿主在各 Agent own scope 直接 include，Agent 级 `restrict` 无法过滤，最终修订为官方 `tool-registry-native.allow` 静态白名单（§5.3 / §11），不在本文预写修订后的 schema 数字或 stock 通过结论。
+
 ### 1.3 与既有成本设计的关系
 
 `2026-10-27-dispatch-cost-redesign.md` 已通过规则调整处理评审重跑、微批启动与长输出问题。本设计处理其后仍存在的两个结构缺口：主控等待仍消耗模型步，执行角色仍继承过宽工具面。既有权责、契约、评审与集成语义不变。
@@ -67,7 +69,7 @@
 1. 多个必要子代理仍完整执行，但主控按“波次”恢复，不再逐次等待通知。
 2. 普通编码批使用与任务匹配的精简工具面；特殊能力任务保留 `standard` 通道。
 3. 独立评审、窄验证、集成验收、写入约束与提交权不被跳过。
-4. 两个机制可以独立证明收益、独立回滚；`auto` / `off` / `shadow` 行为不变。
+4. 两个机制分别证明收益、分别回滚：阶段 A 的 `waveWait.enabled` / 阶段 B 的 `executor.enabled` 独立；阶段 A 保留 `auto` / `off` / `shadow` 的等待行为不变。阶段 B 的三类 dispatch preset 使用静态官方 `tool-registry-native.allow`，readonly / spike 的窄工具面在 `auto` / `off` / `shadow` 与 `executor.enabled: false` 下同样生效，不回退 0.29 的 CUA / 委派面（完整恢复旧角色须退到 `0.29.0`）。
 
 ### 2.2 非目标
 
@@ -75,7 +77,7 @@
 - 不压缩既有规则正文，不设子代理硬步数上限，不提高 compaction 激进程度。
 - 不减少必要的执行批、勘察、独立评审、测试或集成验证。
 - 不强制 `agent/pre-step` 拒绝回合，不取消正常长回合，不吞并或改写完成通知。
-- 不接管官方子代理创建、模型路由、白名单与 preset 恢复语义。
+- 不接管官方子代理创建、模型路由与 preset 恢复语义；不对工具注册表做私有 disposer 或 monkey-patch。三类 dispatch preset 的静态工具面按官方先例使用 `@deepseek-ai/dsh-tool-registry-native` 的 `config.allow` 白名单。
 - 不缓存或禁止代码变化后的集成复跑，不自动执行用户项目的集成命令。
 
 ## 3. 分阶段交付
@@ -83,9 +85,9 @@
 | 阶段 | 目标版本 | 唯一行为主题 | 回滚开关 |
 |---|---|---|---|
 | A | `0.29.0` | 整波收集 `dispatch_collect` + `full` 根代理隐藏 `wait_agent` | `waveWait.enabled: false` |
-| B | `0.30.0` | `dispatch-executor` / `subagent_exec` + 三类 dispatch 角色工具面收紧 | `executor.enabled: false` |
+| B | `0.30.0` | `dispatch-executor` / `subagent_exec` + 三类 dispatch preset 官方 `tool-registry-native.allow` 静态白名单与动态角色 deny（inherited 防御） | `executor.enabled: false`（只隐藏 `subagent_exec`、撤动态角色 deny、保留 `waveWait`；不恢复 0.29 readonly / spike 的 CUA / 委派面；完整恢复旧角色须退 `0.29.0`） |
 
-阶段 A 完成离线回归、stock 冒烟、真机波次验收后再进入阶段 B。两个阶段不合并提交，不用一次综合实测代替各自的归因验收。
+阶段 A 已按本协议完成离线回归、stock 冒烟与真机波次验收并闭合。阶段 B 首次集成与独立终评通过后，stock 实测发现 CUA own-scope 不受 `restrict` 过滤；2026-12-19 按用户指示修订为官方 native allow（§5.3 / §11）。修订后的全量集成、独立评审与 stock / 真机重验由主控另行执行并留存记录，本文不预写通过结论。
 
 ## 4. 阶段 A：整波收集
 
@@ -204,6 +206,8 @@ agent.ctx.tools.restrict({ deny: ['wait_agent'] })
 
 普通编码、文档、窄验证与失败修复批默认走 `subagent_exec`。需要 CUA、Office 工作区依赖、Web、插件管理或其它特殊能力的批次，派发方显式使用原 `subagent` + `standard`；该回退不是违规，也不减少评审义务。
 
+三类 dispatch preset（readonly / spike / executor）均按 §5.3 在 preset 根层用官方 `tool-registry-native.allow` 固定工具面；`executor.enabled` 只控制 `subagent_exec` 的 root 可见性与动态角色 deny，不改变 readonly / spike 的静态白名单。
+
 ### 5.2 executor 工具边界
 
 preset 使用 stock 自带插件组合，保留：
@@ -224,27 +228,39 @@ preset 使用 stock 自带插件组合，保留：
 
 缺任一特殊能力时返回主控，不得让子代理自行扩大工具面。需要这些能力的任务从一开始就走 `standard`。
 
-### 5.3 既有 readonly / spike 收紧
+2026-12-19 修订：executor preset 的 `plugins:` 直接层首项声明唯一 `tool-registry-native`（`@deepseek-ai/dsh-tool-registry-native`），`config.allow` 精确为 `EXECUTOR_NATIVE_ALLOW = EXECUTOR_REQUIRED_TOOLS + bash + pwsh`（`lib/executor.mjs` 导出；`verify-install` 核验）。该官方静态 allow 过滤 own + inherited 的声明与执行，未列工具（含 CUA、嵌套委派、workflow、goal / schedule / todo / web / plugin-manager / ask-user / present / cordis_inspect 等）在 preset 根层即不可用，调用返回 `UNKNOWN_TOOL`。`bash` / `pwsh` 同时 allow 不代表同时提供，官方平台条件仍保证当前平台恰好一种 shell 可用。缺任一必需工具或宿主共享能力（如 `read_image`）时子代理停报 `NEEDS_CONTEXT`；切 `standard` 也未必恢复该宿主共享能力，不能假装环境缺失已被回退解决。
 
-复用 `readChildPreset(agent)` 的结构判定，不读 label。仅在项目为 `full` 且 `executor.enabled` 时，对三类 dispatch 角色安装 Agent 级 deny：
+### 5.3 官方 native allow 与动态角色 deny（2026-12-19 修订）
 
-| preset | 额外移除 |
+**根因与决定**：0.30.0 stock 实测三类 dispatch preset 的 `request/header` 仍出现 `cua_run_code`。宿主 `dsh-cua` 在各 Agent own scope include 私有 PTC registry（`dsh-cua/src/tool-registration.ts:108-139`），而 `ToolsService` restrictions 只过滤 inherited（`dsh-tools/src/index.ts:305-319,347-360`），因此 Agent 级 role deny 对 own-scope CUA 无效。按用户 2026-12-19 指示「按照 dsh 最佳实践」，采用官方 Chat preset 先例（`dsh-web-app/presets/chat.patch.yml:23-26`）：三个 dispatch preset 的 `plugins:` 直接层首项各声明唯一 `tool-registry-native`（`@deepseek-ai/dsh-tool-registry-native`），用静态 `config.allow` 过滤 own + inherited 的声明与执行；不使用私有 disposer 或 monkey-patch。
+
+| preset | 官方 native allow（静态冻结名单，`lib/executor.mjs` 导出） |
 |---|---|
-| `dispatch-readonly` | `cua_run_code`、所有委派与 workflow 工具 |
-| `dispatch-spike` | `cua_run_code`、所有委派与 workflow 工具 |
-| `dispatch-executor` | §5.2 的非执行工具及宿主全局泄漏进来的同名工具 |
+| `dispatch-readonly` | `READONLY_NATIVE_ALLOW`：`read`、`read_image`、`glob`、`grep` |
+| `dispatch-spike` | `SPIKE_NATIVE_ALLOW`：`read`、`read_image`、`glob`、`grep`、`bash`、`pwsh` |
+| `dispatch-executor` | `EXECUTOR_NATIVE_ALLOW`：`EXECUTOR_REQUIRED_TOOLS`（§5.2）+ `bash` + `pwsh` |
 
-deny 接受尚未注册的名字，可覆盖后加载的宿主工具；但不承诺覆盖别的插件在同一 Agent scope 直接注册的同名定义。stock 冒烟必须检查实际 `request/header`，不能只检查 patch 文本。
+`bash` / `pwsh` 同时出现在 spike / executor 的 allow 列表不代表同时提供：官方 `disabled: !!js process.platform === 'win32'` / `disabled: !!js process.platform !== 'win32'` 平台条件仍保证当前平台恰好一种 shell 可用。
 
-`readonlySandbox` 不把 executor 加进只读 preset 列表：executor 是写角色，沙箱仍继承委派时的权限。文件白名单与写入纪律保持现有提示词口径，本阶段不新增第二套路径权限系统。
+**影响**：CUA 与所有未列入 allow 的工具（委派 / workflow / 目标与定时任务 / 插件管理 / Web / ask-user / present / `cordis_inspect` 等）在 preset root 层消失，实际调用亦返回 `UNKNOWN_TOOL`。readonly / spike 的静态窄工具面是 preset 固有属性，在 `auto` / `off` / `shadow` 与 `executor.enabled: false` 下同样生效，不再恢复 0.29 的 CUA / 委派面。`executor.enabled: false` 只隐藏 `subagent_exec`、撤销动态角色 deny 并保留阶段 A `waveWait`；完整恢复 0.29 的三类角色工具面必须退回 `0.29.0` 版本。CUA 独立 prompt guidance 可能仍有残留，本机制判据是真机请求 header 与实际调用结果（`UNKNOWN_TOOL`），不宣称 prompt 零残留。
+
+**动态角色 deny（保留为 inherited 防御，不作为 CUA own-scope 的依赖）**：复用 `readChildPreset(agent)` 的结构判定（`header.agentPreset` 优先、最新 `agent-preset/selected` 事件回退，不读 label）。仅在 `executor.enabled === true`、项目 `full`、`origin === 'subagent'` 且 preset 命中时安装：
+
+| preset | 动态额外移除（inherited 防御） |
+|---|---|
+| `dispatch-readonly` | `READONLY_SPIKE_DENY_TOOLS`：`cua_run_code`、所有委派与 workflow 工具 |
+| `dispatch-spike` | 同 readonly |
+| `dispatch-executor` | §5.2 的非执行工具（`EXECUTOR_DENY_TOOLS`，不含必需工具 / `send_message` / `job_*` / `bash` / `pwsh`） |
+
+动态 deny 接受尚未注册的 inherited 名字并覆盖后加载的 inherited 工具，但不承诺覆盖别的插件在同一 Agent scope 直接注册的同名定义；own-scope 的过滤由官方 native allow 负责。动态 deny 只约束 inherited 工具面，不是沙箱；`readonlySandbox` 不把 executor 加进只读 preset 列表——executor 是写角色，沙箱仍继承委派时权限；文件白名单与写入纪律保持现有提示词口径，本阶段不新增第二套路径权限系统。stock 冒烟必须检查实际 `request/header` 与 `UNKNOWN_TOOL`，不能只检查 patch 文本或 role deny 是否 applied。
 
 ### 5.4 生命周期与降级
 
-- preset 与 `subagent_exec` 通过本 bundle 的 `cordis.patch.yml` 新增 `insert` 行，id 唯一。
-- 角色 deny 在 `agent/created`、恢复与 `agent/pre-step` 幂等刷新；离开 `full` 或 `executor.enabled:false` 时恢复旧工具面，最迟下一步生效。
+- preset、`subagent_exec` 与 `tool-registry-native` 均通过本 bundle 的 `cordis.patch.yml` 新增 `insert` 行；各 preset 直接层 `tool-registry-native` 唯一且位于首项，静态 `config.allow` 由 `verify-install.mjs` 与 `lib/executor.mjs` 同一真相核验。
+- 动态角色 deny 在 `agent/created`、恢复与 `agent/pre-step` 幂等刷新；离开 `full`、`executor.enabled:false`、角色变化、`agent/disposed` 或卸载时撤销动态角色 deny（恢复 inherited 面），最迟下一步生效；preset 静态 `tool-registry-native.allow` 始终生效，不随 `executor.enabled:false` 撤销。
 - `subagent_exec` 不可见或 preset 加载失败时，原 `subagent` + `standard` 仍可用；记录诊断并继续会话。
-- 缺少某个可选 deny 目标不是错误；缺少 executor 必需能力时该批停报，由主控改用 `standard`，不静默换路由。
-- `executor.enabled:false` 恢复阶段 A 结束时的全部行为。
+- 缺少某个可选 deny 目标不是错误；缺少 executor 必需能力或宿主共享能力（如 `read_image`）时该批停报 `NEEDS_CONTEXT`，由主控显式改用 `standard`；切 `standard` 也未必恢复宿主共享能力，不静默换路由、不假装环境缺失已解决。
+- `executor.enabled:false` 只隐藏 `subagent_exec`、撤销动态角色 deny、保留阶段 A 的 `dispatch_collect` / `wait_agent` 行为；不恢复 0.29 的 readonly / spike CUA / 委派工具面（静态 native allow 仍在）；完整恢复旧角色须退 `0.29.0`。
 
 ## 6. 观测与成本判定
 
@@ -287,21 +303,24 @@ deny 接受尚未注册的名字，可覆盖后加载的宿主工具；但不承
 
 ### 7.3 阶段 B 离线回归
 
-1. patch 中 executor preset / tool 均为唯一 insert；package files 与 verify-install 覆盖新增运行面；没有新增 UI 文案时不制造 locale 键。
+1. patch 中 executor preset / tool 均为唯一 insert；三类 preset 直接层首项各含唯一 `tool-registry-native`（`@deepseek-ai/dsh-tool-registry-native`）；package files 与 verify-install 覆盖新增运行面与三份原生 allow；没有新增 UI 文案时不制造 locale 键。
 2. `subagent_exec` 的 provider / preset / modelSelection 契约正确；无本机路由默认值。
-3. executor 必需能力存在，禁用能力不出现在实际工具表；平台 shell 在 Windows / Linux 各有一种可用。
-4. readonly / spike 的 CUA 与委派工具消失，原 read / grep / glob 及 spike shell 保留。
-5. 非 full、子代理与 `executor.enabled:false` 不暴露 `subagent_exec`；切档与卸载恢复。
-6. 观测计数去重正确，`subagent_exec` 同时进入 `delegations` 与 `executorDelegations`。
-7. 阶段 A 全部回归继续通过。
+3. executor 必需能力存在，禁用能力不出现在实际工具表；平台 shell 在 Windows / Linux 各有一种可用。`EXECUTOR_NATIVE_ALLOW` 精确覆盖全部必需工具 + `bash` + `pwsh`，不含 CUA / 委派 / workflow / 其它禁用项。
+4. 三类 dispatch preset 的 `tool-registry-native.allow` 精确等于冻结名单：readonly 为 `read` / `read_image` / `glob` / `grep`，spike 另加 `bash` / `pwsh`，executor 为必需工具 + `bash` / `pwsh`；CUA 与所有未列工具在 preset root 层 / 实际 header 消失，实际调用 `UNKNOWN_TOOL`。
+5. 动态角色 deny 仅在 full + `executor.enabled` 下叠加为 inherited 防御（readonly / spike 额外移除 `cua_run_code` 与委派 / workflow，executor 移除全部非执行工具，不 deny 必需工具 / `send_message` / `job_*` / `bash` / `pwsh`）；离开 full / `executor.enabled:false` / preset 变化 / disposed / unload 撤销动态 deny，但静态 native allow 在 `auto` / `off` / `shadow`、executor disabled 与子代理上始终生效。
+6. 非 full、子代理与 `executor.enabled:false` 不暴露 `subagent_exec`；`executor.enabled:false` 保留阶段 A waveWait / collect 行为，不恢复 0.29 readonly / spike 的 CUA / 委派面；完整恢复旧角色须退 0.29。
+7. 观测计数去重正确，`subagent_exec` 同时进入 `delegations` 与 `executorDelegations`（失败也计、不计 collect；自定义 `delegationTools` 排除时 `executorDelegations` 仍计数；旧行缺字段 = 未记录）。
+8. 阶段 A 全部回归继续通过；`verify-install` 的 `executor-bundle` 与 `readonly-spike-roots` 核验 native root / name / 精确 allow / direct 层唯一，既有 `readonly-tool` / `spike-tool` / `route-coverage` 不变。
 
 ### 7.4 阶段 B stock / 真机
 
+> 本节是待执行验收条目；2026-12-19 native allow 修订后尚未重验，不预写新的 schema 数字或 stock 通过结论。
+
 1. 用 `subagent_exec` 完成一次真实小文件修改与窄测试，最终正文自动回传。
-2. 检查 executor `request/header`：所需工具齐全，无 §5.2 禁用工具；记录 schema 字节数并与样本 standard 的 41539 字节对照。
+2. 检查 executor / readonly / spike 实际 `request/header`：所需工具齐全且无 CUA、委派、workflow 等未列工具；记录 schema 字节数并与同 profile 的 `standard` 对照，待重验记录。
 3. 检查官方 `defaultModel` 被采用；显式路由仍按官方授权规则处理。
 4. 用原 `subagent` + `standard` 启动特殊能力批，确认回退通道未被禁用。
-5. readonly / spike 各启动一次，实际工具表符合 §5.3。
+5. readonly / spike / executor 各启动一次，确认 native allow 过滤 own + inherited：CUA 与未列工具不出现在实际 header，调用返回 `UNKNOWN_TOOL`；spike 在当前平台恰好一种 shell；动态 role deny 作为 inherited 防御仍生效。检查 `auto` / `off` / `shadow` 与 `executor.enabled:false` 下 readonly / spike 静态窄面仍生效；CUA 独立 prompt guidance 可能仍有残留，判据是实际 header 与 `UNKNOWN_TOOL`。
 6. gated 变更仍使用 `subagent_readonly` 终评，主控仍跑集成命令并留存退出码。
 
 ### 7.5 每阶段集成检查
@@ -323,9 +342,11 @@ node plugins/dispatch-protocol/scripts/verify-install.mjs --profile <临时profi
 | 子代理等待主控决策导致整波死等 | agent-message 立即提前返回；不吞原消息 |
 | 宿主 wait 不可取消 | 取消只脱离插件等待并清理本地监听；宿主只读 Promise 自然 settle，不取消子代理 |
 | 隐藏 wait 后模型直接结束回合 | 这是允许路径；完成通知可唤醒，验收证明无结果丢失 |
-| executor 缺特殊工具 | 派发方选择 standard；子代理停报而不是扩大范围 |
-| 工具限制被同 scope 注册绕过 | stock 实测 request/header；文档只承诺 inherited 工具面，不声称绝对安全边界 |
-| 精简工具面影响 KV 前缀 | 每个角色工具集在会话内稳定；模式切换只影响后续步骤，接受一次切换成本 |
+| executor 缺特殊工具或宿主共享能力 | 派发方从任务入口选择 standard；缺必需工具 / 共享能力（如 `read_image`）时子代理停报 `NEEDS_CONTEXT` 而不是扩大范围；切 standard 也未必恢复共享能力，不能假装已解决 |
+| CUA own-scope 绕过 Agent 级 deny（原方案失效） | 2026-12-19 修订：三类 dispatch preset 直接层首项声明官方 `tool-registry-native`，静态 `config.allow` 过滤 own + inherited 声明与执行；动态 role deny 仅作 inherited 防御。判据为实际 `request/header` 与调用 `UNKNOWN_TOOL`，不宣称 CUA 独立 prompt guidance 零残留 |
+| 动态 deny 被同 scope 注册绕过 | 动态 deny 不承诺覆盖别的插件在同一 Agent scope 直接注册的同名定义；own-scope 工具面由官方 native allow 负责，仍以实际 request/header 与执行结果为真相 |
+| 精简工具面影响 KV 前缀 | 每个角色工具集在会话内稳定；静态 native allow 是 preset 固有属性，模式切换只影响后续步骤，接受一次切换成本 |
+| `executor.enabled:false` 不能完整回滚 0.29 角色工具面 | 开关只隐藏 `subagent_exec`、撤销动态 role deny、保留阶段 A waveWait；readonly / spike 的静态 native allow 在 auto/off/shadow/disabled 下仍生效，完整恢复旧角色须退回 0.29 |
 | 总 token 降幅不稳定 | 以空调用消除、每波收集和工具面实测为证据，不承诺固定百分比 |
 
 ## 9. 已否决方案
@@ -336,7 +357,15 @@ node plugins/dispatch-protocol/scripts/verify-install.mjs --profile <临时profi
 4. **缓存集成结果或禁止所有复跑**：代码变化后的复跑是质量保障，不能当作空转删除。
 5. **硬限制子代理步数或加强 compaction**：样本未证明真实工作无效，直接限制会牺牲 full 质量。
 6. **本次同时实现 balanced**：会扩大判级、写入守卫、UI 与验收面，用户已明确延期。
+7. **只靠动态 Agent 级 deny 收紧只读 / spike**：stock 实测证明 CUA 由宿主在各 Agent own scope include，ToolsService restrictions 只过滤 inherited，动态 deny 无法隐藏 CUA；按用户 2026-12-19 指示改用官方 `tool-registry-native.allow`，不采用私有 disposer 或 monkey-patch 截获工具注册。
 
 ## 10. 设计冻结结论
 
-本次 frozen scope 是阶段 A 与阶段 B 两项 full-only 结构优化；默认 auto 不变，balanced 不在本版。质量保障的数量与责任不因优化减少。后续实现计划必须先拆出阶段 A 的失败测试与最小实现，阶段 A 验收完成后才能开始阶段 B。
+本次 frozen scope 是阶段 A 与阶段 B 两项结构优化：阶段 A 的 collect 可见性与等待改进仅作用于 full 根代理，阶段 A 已验收闭合；阶段 B 的 `subagent_exec` 可见性仍只给 `executor.enabled` + full 精确 live root，但其三类 dispatch preset 的官方 `tool-registry-native.allow` 是静态 preset 属性，在 auto/off/shadow 与 `executor.enabled:false` 下同样约束 readonly / spike 工具面。默认 auto 的提示词、提级与升级语义不变，balanced 不在本版。质量保障的数量与责任不因优化减少。2026-12-19 按用户指示对阶段 B 做官方 native allow 修订（§5.3 / §11）；修订后的全量集成、独立评审与 stock / 真机重验以主控记录为准，本文不宣称修订后 stock 已通过。
+
+## 11. 2026-12-19 用户指示修订：官方 native allow
+
+- **触发与根因**：0.30.0 首次 stock 实测中，readonly / spike / executor 的 `request/header` 仍携带 `cua_run_code`。根因是 `dsh-cua` 在各 Agent own scope include 私有 PTC registry（`dsh-cua/src/tool-registration.ts:108-139`），而 `ToolsService` restrictions 只过滤 inherited 工具（`dsh-tools/src/index.ts:305-319,347-360`），因此原 Agent 级 role deny 无法隐藏 own-scope CUA。
+- **用户指示**：2026-12-19「按照 dsh 最佳实践」。采用官方 Chat preset 先例（`dsh-web-app/presets/chat.patch.yml:23-26`）：`dispatch-readonly` / `dispatch-spike` / `dispatch-executor` 的 `plugins:` 直接层首项各声明唯一 `tool-registry-native`（`@deepseek-ai/dsh-tool-registry-native`），`config.allow` 分别精确为冻结名单 `READONLY_NATIVE_ALLOW`（`read` / `read_image` / `glob` / `grep`）、`SPIKE_NATIVE_ALLOW`（再加 `bash` / `pwsh`）、`EXECUTOR_NATIVE_ALLOW`（`EXECUTOR_REQUIRED_TOOLS` + `bash` / `pwsh`）。官方平台条件仍保证 spike / executor 当前平台恰好一种 shell；`bash` / `pwsh` 同时出现在 allow 中不代表同时提供。
+- **语义**：`tool-registry-native.allow` 静态过滤 own + inherited 工具的声明与执行；CUA 与所有未列工具（委派 / workflow / 目标定时 / 插件管理 / Web / ask-user / present / `cordis_inspect` 等）在 preset root 层消失，实际调用返回 `UNKNOWN_TOOL`。动态角色 deny 保留，仅在 `executor.enabled` + full + origin=subagent + 结构 preset 命中时叠加为 inherited 防御。readonly / spike 的静态窄工具面在 `auto` / `off` / `shadow` 与 `executor.enabled:false` 下仍生效；`executor.enabled:false` 只隐藏 `subagent_exec`、撤销动态角色 deny、保留阶段 A `waveWait`，不恢复 0.29 的 CUA / 委派面；完整恢复 0.29 三类角色工具面须退回 `0.29.0`。CUA 独立 prompt guidance 可能仍有残留，判据是实际 `request/header` 与调用结果 `UNKNOWN_TOOL`，不宣称 prompt 零残留。
+- **核验与状态**：`lib/executor.mjs` 新增 `READONLY_NATIVE_ALLOW` / `SPIKE_NATIVE_ALLOW` / `EXECUTOR_NATIVE_ALLOW` 三个导出（原六导出与名单不变）；`cordis.patch.yml` 三处直接层 native root；`verify-install.mjs` 的 `executor-bundle` 核 executor native root / name / 精确 allow / direct 层唯一，新增 `assessReadonlySpikeRoots(lines)` 与 `checkReadonlySpikeRoots` 单项 `readonly-spike-roots` 核 readonly / spike。修订后的全量集成、独立评审与 stock / 真机重验由主控另行记录，本文不预写新的 schema 数字、不宣称修订后 stock 已通过。
