@@ -70,9 +70,7 @@ import {
 } from 'node:fs'
 import { dirname, join } from 'node:path'
 import { AUTO_TEXT, resolveConfig, resolveRulesPreset } from './lib/config.mjs'
-import {
-  EXECUTOR_DENY_TOOLS, EXECUTOR_PRESET_ID, EXECUTOR_TOOL_NAME, READONLY_SPIKE_DENY_TOOLS,
-} from './lib/executor.mjs'
+import { EXECUTOR_TOOL_NAME } from './lib/executor.mjs'
 import { DEFAULT_PROJECT_SWITCH, PROJECT_MODES, readProjectMode, readProjectPolicy, writeProjectMode } from './lib/project.mjs'
 import { callTouchesFile, summarizeTurn } from './lib/tool-calls.mjs'
 import { evaluateWritePolicy, normalizePath, renderDenyText, toCwdRelative } from './lib/write-policy.mjs'
@@ -1272,147 +1270,12 @@ function registerExecutorVisibility(ctx, config) {
   return refresh
 }
 
-/**
- * 0.30.0：三类 dispatch 子代理角色的 Agent 级 deny。
- *
- * 仅在 executor 开启、项目 full、origin=subagent 且 readChildPreset 命中时安装；
- * readonly/spike 用 READONLY_SPIKE_DENY_TOOLS，executor 用 EXECUTOR_DENY_TOOLS。
- * 每 Agent 每角色至多一层，preset 改变先撤旧再装新；root 不按 preset 被 deny。
- * @param ctx - plugin context.
- * @param config - resolved plugin config.
- * @returns `refresh(agent)`; no-op when executor is disabled.
- */
-function registerExecutorRoles(ctx, config) {
-  const noRefresh = () => {}
-  if (!config.executor.enabled) return noRefresh
-  const states = new Map()
-  const denyByPreset = new Map([
-    ['dispatch-readonly', READONLY_SPIKE_DENY_TOOLS],
-    ['dispatch-spike', READONLY_SPIKE_DENY_TOOLS],
-    [EXECUTOR_PRESET_ID, EXECUTOR_DENY_TOOLS],
-  ])
-  const entryFor = (agent) => {
-    let entry = states.get(agent)
-    if (entry === undefined) {
-      entry = {
-        active: false,
-        preset: undefined,
-        dispose: null,
-        blockedKey: undefined,
-        unavailableReasons: new Set(),
-      }
-      states.set(agent, entry)
-    }
-    return entry
-  }
-  const logUnavailable = (agent, entry, reason, { warn = true, error } = {}) => {
-    if (entry.unavailableReasons.has(reason)) return
-    entry.unavailableReasons.add(reason)
-    recordDecision(config.log, agent, { kind: 'executor-role', decision: 'unavailable', reason })
-    if (warn) {
-      const detail = error?.message === undefined ? '' : `: ${error.message}`
-      warnExecutor(ctx, `executor role unavailable for agent ${agent?.id ?? '?'} (${reason})${detail}`)
-    }
-  }
-  const restore = (agent, entry, reason) => {
-    if (!entry.active) return
-    const dispose = entry.dispose
-    entry.dispose = null
-    entry.active = false
-    entry.preset = undefined
-    entry.blockedKey = undefined
-    if (typeof dispose === 'function') {
-      try {
-        dispose()
-      } catch (error) {
-        warnExecutor(ctx, `cannot restore executor role for agent ${agent?.id ?? '?'}: ${error?.message ?? String(error)}`)
-      }
-    }
-    recordDecision(config.log, agent, { kind: 'executor-role', decision: 'restored', reason })
-  }
-  const evaluate = (agent) => {
-    const session = agent?.session
-    const header = session?.header
-    if (header?.origin !== 'subagent') return { active: false, reason: 'not-subagent' }
-    const cwd = header?.cwd
-    if (typeof cwd !== 'string' || cwd.trim() === '') return { active: false, reason: 'cwd-unavailable' }
-    let mode
-    try {
-      mode = readProjectPolicy(cwd, config.projectSwitch).mode
-    } catch {
-      mode = undefined
-    }
-    if (mode !== 'full') {
-      return { active: false, reason: mode === undefined ? 'project-unavailable' : `project-${mode}` }
-    }
-    const preset = readChildPreset(agent)
-    if (preset === undefined) return { active: false, reason: 'no-preset' }
-    const deny = denyByPreset.get(preset)
-    if (deny === undefined) return { active: false, reason: 'preset-not-role' }
-    return { active: true, preset, deny }
-  }
-  const sameKey = (left, right) => left !== undefined && left.length === right.length
-    && left.every((value, index) => value === right[index])
-  const refresh = (agent) => {
-    if (agent === undefined || agent === null) return
-    try {
-      const target = evaluate(agent)
-      let entry = states.get(agent)
-      if (!target.active) {
-        if (entry?.active) {
-          const reason = target.reason === 'preset-not-role' || target.reason === 'no-preset'
-            ? 'preset-changed'
-            : target.reason
-          restore(agent, entry, reason)
-        }
-        return
-      }
-      if (entry === undefined) entry = entryFor(agent)
-      if (entry.active && entry.preset !== target.preset) restore(agent, entry, 'preset-changed')
-      if (entry.active) return
-      const restrict = restrictFnOf(agent)
-      const key = [restrict, target.preset, target.deny]
-      if (sameKey(entry.blockedKey, key)) return
-      if (restrict === undefined) {
-        entry.blockedKey = key
-        logUnavailable(agent, entry, 'restrict-unavailable')
-        return
-      }
-      try {
-        const dispose = restrict.call(agent.ctx.tools, { deny: target.deny })
-        if (typeof dispose !== 'function') throw new Error('tools.restrict() returned no disposer')
-        entry.active = true
-        entry.preset = target.preset
-        entry.dispose = dispose
-        entry.blockedKey = undefined
-        entry.unavailableReasons.clear()
-        recordDecision(config.log, agent, { kind: 'executor-role', decision: 'applied' })
-      } catch (error) {
-        entry.blockedKey = key
-        logUnavailable(agent, entry, 'restrict-failed', { error })
-      }
-    } catch {
-      // role refresh is advisory and must never break a host event
-    }
-  }
-
-  if (typeof ctx?.on === 'function') {
-    ctx.on('agent/disposed', ({ agent } = {}) => {
-      if (agent === undefined || agent === null) return
-      const entry = states.get(agent)
-      if (entry === undefined) return
-      if (entry.active) restore(agent, entry, 'agent-disposed')
-      states.delete(agent)
-    })
-  }
-  ctx.effect(() => () => {
-    for (const [agent, entry] of [...states]) {
-      if (entry.active) restore(agent, entry, 'plugin-unload')
-    }
-    states.clear()
-  }, 'dispatch-protocol: executor role cleanup')
-  return refresh
-}
+// 0.30.1: deleted registerExecutorRoles (the readonly/spike/executor Agent-level
+// dynamic deny state machine and its `executor-role` decision log). In the rc.4
+// isolated lab ablation, native-only and both produced byte-identical role tool
+// schemas and identical positive/negative calls; the static native allow roots in
+// cordis.patch.yml own the role tool surface. The root visibility coordinator
+// above and waveWait's wait_agent deny stay independent and untouched.
 
 /**
  * Wire the single composite visibility refresh: history agents plus
@@ -1571,12 +1434,10 @@ export function apply(ctx, rawConfig) {
   const refreshUpgradeTool = registerUpgradeTool(ctx, config, () => refreshRef.current)
   const refreshWaveWait = registerWaveWait(ctx, config)
   const refreshExecutorVisibility = registerExecutorVisibility(ctx, config)
-  const refreshExecutorRoles = registerExecutorRoles(ctx, config)
   const refreshAgent = registerAgentVisibilityRefresh(ctx, [
     refreshUpgradeTool,
     refreshWaveWait,
     refreshExecutorVisibility,
-    refreshExecutorRoles,
   ])
   refreshRef.current = refreshAgent
 

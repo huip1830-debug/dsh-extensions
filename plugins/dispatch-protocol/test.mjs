@@ -29,8 +29,8 @@ import {
   DEFAULT_PWSH_SHELL_PATTERN, readWorkdir, summarizeTurn,
 } from './lib/tool-calls.mjs'
 import {
-  EXECUTOR_DENY_TOOLS, EXECUTOR_NATIVE_ALLOW, EXECUTOR_PRESET_ID, EXECUTOR_REQUIRED_TOOLS,
-  READONLY_NATIVE_ALLOW, READONLY_SPIKE_DENY_TOOLS, SPIKE_NATIVE_ALLOW,
+  EXECUTOR_NATIVE_ALLOW, EXECUTOR_PRESET_ID, EXECUTOR_REQUIRED_TOOLS,
+  READONLY_NATIVE_ALLOW, SPIKE_NATIVE_ALLOW,
 } from './lib/executor.mjs'
 import {
   DEFAULT_ALLOWLIST, DEFAULT_OVERRIDE_PATH, DEFAULT_WRITE_POLICY_MODE, resolveWritePolicy,
@@ -39,6 +39,7 @@ import {
   assessPresetsOverride, assessRolesMigration, assessRouteCoverage, assessSpikeTool,
 } from './scripts/verify-install.mjs'
 import * as verifyInstall from './scripts/verify-install.mjs'
+import './test-stock-ablation.mjs'
 // 0.27.0: the upgrade tool uses the host's real registry class, not a fake.
 import { AgentToolRegistry } from '@deepseek-ai/dsh-tools/pipeline'
 import { validateJsonSchemaValue } from '@deepseek-ai/dsh-tools'
@@ -3385,7 +3386,7 @@ test('0.28.0: a legacy top-level session.createdAt never anchors override freshn
 
 test('0.30.0/waveWait: the package declares the 0.3 host contract and ships a lockfile', () => {
   const manifest = JSON.parse(readFileSync(new URL('./package.json', import.meta.url), 'utf8'))
-  assert.equal(manifest.version, '0.30.0')
+  assert.equal(manifest.version, '0.30.1')
   assert.equal(manifest.engines?.dsh, '>=0.3.0-rc.1', 'the host gates old DSH versions before load')
   assert.equal(manifest.peerDependencies?.['@deepseek-ai/dsh-tools'], '>=0.3.0-rc.1',
     'the peer declaration shares the host instance')
@@ -5667,98 +5668,83 @@ test('executor: config defaults to enabled and validates the section strictly', 
   assert.equal(DEFAULT_READONLY_SANDBOX_PRESETS.includes('dispatch-executor'), false)
 })
 
-test('executor: lib/executor.mjs exports exactly the nine frozen constants and tool lists', async () => {
+// 0.30.1: test-owned frozen oracle for the retired dynamic role deny lists. The
+// production module no longer exports them; the static native allow lists must
+// still exclude every tool named here.
+const FROZEN_DELEGATION_AND_WORKFLOW_TOOLS = [
+  'subagent', 'subagent_fork', 'subagent_readonly', 'subagent_spike', 'subagent_exec', 'workflow',
+]
+const FROZEN_READONLY_SPIKE_DENY_TOOLS = [
+  'cua_run_code', ...FROZEN_DELEGATION_AND_WORKFLOW_TOOLS,
+]
+const FROZEN_EXECUTOR_DENY_TOOLS = [
+  'cua_run_code',
+  'create_goal', 'get_goal', 'update_goal',
+  'schedule_create', 'schedule_edit', 'schedule_list', 'schedule_view',
+  'todo_write', 'plugin_manager', 'workflow',
+  'subagent', 'subagent_fork', 'subagent_readonly', 'subagent_spike', 'subagent_exec',
+  'list_subagent_models', 'dispatch_collect', 'dispatch_upgrade_full',
+  'wait_agent', 'list_agents', 'interrupt_agent',
+  'ask_user_question', 'web_search', 'web_fetch',
+  'present', 'load_workspace_dependencies', 'cordis_inspect',
+]
+const FROZEN_READONLY_NATIVE_ALLOW = ['read', 'read_image', 'glob', 'grep']
+const FROZEN_SPIKE_NATIVE_ALLOW = ['read', 'read_image', 'glob', 'grep', 'bash', 'pwsh']
+const FROZEN_EXECUTOR_REQUIRED_TOOLS = [
+  'read', 'write', 'edit', 'apply_patch', 'read_image', 'glob', 'grep',
+  'job_list', 'job_output', 'job_kill', 'skill', 'send_message',
+]
+const FROZEN_EXECUTOR_NATIVE_ALLOW = [...FROZEN_EXECUTOR_REQUIRED_TOOLS, 'bash', 'pwsh']
+
+test('executor: lib/executor.mjs exports exactly the six surviving constants and tool lists', async () => {
   const mod = await import('./lib/executor.mjs')
   assert.deepEqual(Object.keys(mod).sort(), [
-    'DELEGATION_AND_WORKFLOW_TOOLS',
-    'EXECUTOR_DENY_TOOLS',
     'EXECUTOR_NATIVE_ALLOW',
     'EXECUTOR_PRESET_ID',
     'EXECUTOR_REQUIRED_TOOLS',
     'EXECUTOR_TOOL_NAME',
     'READONLY_NATIVE_ALLOW',
-    'READONLY_SPIKE_DENY_TOOLS',
     'SPIKE_NATIVE_ALLOW',
   ])
   assert.equal(mod.EXECUTOR_TOOL_NAME, 'subagent_exec')
   assert.equal(mod.EXECUTOR_PRESET_ID, 'dispatch-executor')
-  assert.deepEqual(mod.DELEGATION_AND_WORKFLOW_TOOLS, [
-    'subagent', 'subagent_fork', 'subagent_readonly', 'subagent_spike', 'subagent_exec', 'workflow',
-  ])
-  assert.deepEqual(mod.READONLY_SPIKE_DENY_TOOLS, [
-    'cua_run_code', ...mod.DELEGATION_AND_WORKFLOW_TOOLS,
-  ])
-  assert.deepEqual(mod.EXECUTOR_REQUIRED_TOOLS, [
-    'read', 'write', 'edit', 'apply_patch', 'read_image', 'glob', 'grep',
-    'job_list', 'job_output', 'job_kill', 'skill', 'send_message',
-  ])
-  assert.deepEqual(mod.READONLY_NATIVE_ALLOW, ['read', 'read_image', 'glob', 'grep'])
-  assert.deepEqual(mod.SPIKE_NATIVE_ALLOW, ['read', 'read_image', 'glob', 'grep', 'bash', 'pwsh'])
-  assert.deepEqual(mod.EXECUTOR_NATIVE_ALLOW, [
-    ...mod.EXECUTOR_REQUIRED_TOOLS, 'bash', 'pwsh',
-  ])
-  const expectedDeny = [
-    'cua_run_code',
-    'create_goal', 'get_goal', 'update_goal',
-    'schedule_create', 'schedule_edit', 'schedule_list', 'schedule_view',
-    'todo_write', 'plugin_manager', 'workflow',
-    'subagent', 'subagent_fork', 'subagent_readonly', 'subagent_spike', 'subagent_exec',
-    'list_subagent_models', 'dispatch_collect', 'dispatch_upgrade_full',
-    'wait_agent', 'list_agents', 'interrupt_agent',
-    'ask_user_question', 'web_search', 'web_fetch',
-    'present', 'load_workspace_dependencies', 'cordis_inspect',
-  ]
-  assert.deepEqual([...mod.EXECUTOR_DENY_TOOLS].sort(), [...expectedDeny].sort())
-  assert.equal(new Set(mod.EXECUTOR_DENY_TOOLS).size, mod.EXECUTOR_DENY_TOOLS.length,
-    'executor deny list has no duplicates')
+  assert.deepEqual(mod.EXECUTOR_REQUIRED_TOOLS, FROZEN_EXECUTOR_REQUIRED_TOOLS)
+  assert.deepEqual(mod.READONLY_NATIVE_ALLOW, FROZEN_READONLY_NATIVE_ALLOW)
+  assert.deepEqual(mod.SPIKE_NATIVE_ALLOW, FROZEN_SPIKE_NATIVE_ALLOW)
+  assert.deepEqual(mod.EXECUTOR_NATIVE_ALLOW, FROZEN_EXECUTOR_NATIVE_ALLOW)
+  for (const retired of [
+    'DELEGATION_AND_WORKFLOW_TOOLS', 'READONLY_SPIKE_DENY_TOOLS', 'EXECUTOR_DENY_TOOLS',
+  ]) {
+    assert.equal(Object.hasOwn(mod, retired), false, `${retired} is retired in 0.30.1`)
+  }
 })
 
-test('executor: native allow lists exclude CUA and delegation tools and cover executor required tools', async () => {
+test('executor: static native allow lists match the frozen exact names and exclude all retired deny tools', async () => {
   const mod = await import('./lib/executor.mjs')
-  for (const [label, allow] of [
-    ['readonly', mod.READONLY_NATIVE_ALLOW],
-    ['spike', mod.SPIKE_NATIVE_ALLOW],
-    ['executor', mod.EXECUTOR_NATIVE_ALLOW],
-  ]) {
-    assert.equal(allow.includes('cua_run_code'), false, `${label}: CUA must not be allowed`)
-    for (const tool of mod.DELEGATION_AND_WORKFLOW_TOOLS) {
-      assert.equal(allow.includes(tool), false, `${label}: delegation/workflow tool ${tool} must not be allowed`)
-    }
-    for (const tool of mod.EXECUTOR_DENY_TOOLS) {
-      assert.equal(allow.includes(tool), false, `${label}: denied tool ${tool} must not be allowed`)
+  const allowed = [
+    ['readonly', mod.READONLY_NATIVE_ALLOW, FROZEN_READONLY_NATIVE_ALLOW],
+    ['spike', mod.SPIKE_NATIVE_ALLOW, FROZEN_SPIKE_NATIVE_ALLOW],
+    ['executor', mod.EXECUTOR_NATIVE_ALLOW, FROZEN_EXECUTOR_NATIVE_ALLOW],
+  ]
+  const frozenForbidden = [...new Set([
+    ...FROZEN_READONLY_SPIKE_DENY_TOOLS, ...FROZEN_EXECUTOR_DENY_TOOLS,
+  ])]
+  for (const [label, allow, expected] of allowed) {
+    assert.deepEqual(allow, expected, `${label}: exact frozen allow list, in order`)
+    assert.equal(new Set(allow).size, allow.length, `${label}: allow list has no duplicates`)
+    for (const tool of frozenForbidden) {
+      assert.equal(allow.includes(tool), false, `${label}: ${tool} must stay outside the static allow`)
     }
   }
-  assert.deepEqual(mod.READONLY_NATIVE_ALLOW, ['read', 'read_image', 'glob', 'grep'])
-  assert.deepEqual(mod.SPIKE_NATIVE_ALLOW, ['read', 'read_image', 'glob', 'grep', 'bash', 'pwsh'])
-  for (const tool of mod.EXECUTOR_REQUIRED_TOOLS) {
+  for (const tool of FROZEN_EXECUTOR_REQUIRED_TOOLS) {
     assert.equal(mod.EXECUTOR_NATIVE_ALLOW.includes(tool), true, `executor allow covers ${tool}`)
   }
   for (const shell of ['bash', 'pwsh']) {
     assert.equal(mod.EXECUTOR_NATIVE_ALLOW.includes(shell), true, `executor allow covers ${shell}`)
+    assert.equal(mod.SPIKE_NATIVE_ALLOW.includes(shell), true, `spike allow covers ${shell}`)
     assert.equal(mod.READONLY_NATIVE_ALLOW.includes(shell), false, `readonly allow omits ${shell}`)
   }
-  assert.equal(mod.EXECUTOR_NATIVE_ALLOW.includes('cua_run_code'), false)
   assert.deepEqual(mod.EXECUTOR_NATIVE_ALLOW, [...mod.EXECUTOR_REQUIRED_TOOLS, 'bash', 'pwsh'])
-})
-
-test('executor: deny lists never contain required tools or platform shells', async () => {
-  const mod = await import('./lib/executor.mjs')
-  for (const tool of mod.EXECUTOR_REQUIRED_TOOLS) {
-    assert.equal(mod.EXECUTOR_DENY_TOOLS.includes(tool), false, `${tool} must stay visible to executor`)
-    assert.equal(mod.READONLY_SPIKE_DENY_TOOLS.includes(tool), false,
-      `${tool} must not be denied twice on readonly/spike`)
-  }
-  for (const shell of ['bash', 'pwsh']) {
-    assert.equal(mod.EXECUTOR_DENY_TOOLS.includes(shell), false, `${shell} must not be denied by executor`)
-    assert.equal(mod.READONLY_SPIKE_DENY_TOOLS.includes(shell), false, `${shell} must not be denied on spike`)
-  }
-  for (const tool of mod.DELEGATION_AND_WORKFLOW_TOOLS) {
-    assert.equal(mod.READONLY_SPIKE_DENY_TOOLS.includes(tool), true,
-      `${tool} must be denied to readonly/spike`)
-  }
-  assert.equal(mod.READONLY_SPIKE_DENY_TOOLS.includes('cua_run_code'), true)
-  assert.equal(mod.EXECUTOR_DENY_TOOLS.includes('send_message'), false)
-  assert.equal(mod.EXECUTOR_DENY_TOOLS.includes('read_image'), false)
 })
 
 test('executor: cordis.patch.yml inserts the executor preset and tool once with stock fields only', () => {
@@ -6003,7 +5989,8 @@ test('executor: summarizeTurn counts subagent_exec in delegations and executorDe
 })
 
 // ---------------------------------------------------------------------------
-// 0.30.0 阶段 B1b：root visibility、三类角色 deny 与 observeTurn 接线。
+// 0.30.0 阶段 B1b：root visibility 与 observeTurn 接线；0.30.1 起动态角色 deny
+// 层已删除，这里保留并强化「不再安装角色层、独立 deny 不变」的回归。
 
 function waitRestrictions(h, agent) {
   return h.restrictions.filter(record =>
@@ -6021,16 +6008,40 @@ function visibilityRestrictions(h, agent) {
     && (agent === undefined || record.agent === agent))
 }
 
-function roleRestrictions(h, agent) {
+// 0.30.1: every scoped restriction the plugin still installs is one of the two
+// independent single-tool denies: waveWait's wait_agent and root visibility's
+// subagent_exec. Anything else (in particular a retired multi-tool role deny or
+// a role layer carrying wait_agent) is a regression.
+function unexpectedRestrictions(h, agent) {
   return h.restrictions.filter((record) => {
     const deny = record.filter?.deny
-    if (!Array.isArray(deny)) return false
-    const readonly = deny.length === READONLY_SPIKE_DENY_TOOLS.length
-      && deny.every((tool, index) => tool === READONLY_SPIKE_DENY_TOOLS[index])
-    const executor = deny.length === EXECUTOR_DENY_TOOLS.length
-      && deny.every((tool, index) => tool === EXECUTOR_DENY_TOOLS[index])
-    return (readonly || executor) && (agent === undefined || record.agent === agent)
+    const known = Array.isArray(deny) && deny.length === 1
+      && (deny[0] === 'wait_agent' || deny[0] === 'subagent_exec')
+    return !known && (agent === undefined || record.agent === agent)
   })
+}
+
+// 0.30.1: the role tool surface is the static native allow in cordis.patch.yml.
+// Assert each preset's exact frozen list straight from the bundle text, without
+// reading the production constants, so an executor.enabled change can never be
+// mistaken for a change of the static role faces.
+function assertFrozenStaticRoleSurfaces() {
+  const yml = executorPatchText()
+  for (const [presetId, expectedAllow] of [
+    ['preset-dispatch-readonly', FROZEN_READONLY_NATIVE_ALLOW],
+    ['preset-dispatch-spike', FROZEN_SPIKE_NATIVE_ALLOW],
+    ['preset-dispatch-executor', FROZEN_EXECUTOR_NATIVE_ALLOW],
+  ]) {
+    const block = executorPatchRow(yml, presetId)
+    const directIds = [...block.matchAll(/^ {10}- id: (\S+)\s*$/gm)].map(match => match[1])
+    assert.equal(directIds[0], 'tool-registry-native', `${presetId}: native root stays first`)
+    assert.equal(directIds.filter(id => id === 'tool-registry-native').length, 1,
+      `${presetId}: native root stays unique in the direct layer`)
+    const native = executorPresetEntry(block, 'tool-registry-native')
+    assert.match(native, /name: '@deepseek-ai\/dsh-tool-registry-native'/)
+    assert.ok(native.includes(`allow: [${expectedAllow.join(', ')}]`),
+      `${presetId}: static native allow stays exactly ${expectedAllow.join(', ')}`)
+  }
 }
 
 function executorPresetChild(h, id, preset, cwd, parent = 'parent-executor') {
@@ -6297,7 +6308,7 @@ test('executor: visibility fails open and blocks retries when restrict is missin
   }
 })
 
-test('executor: roles apply exact deny lists to readonly, spike and executor children only', () => {
+test('executor: full role children get no dynamic deny layer; only independent visibility applies', () => {
   const dir = mkdtempSync(join(tmpdir(), 'dispatch-protocol-executor-roles-'))
   try {
     const cwd = fullProject(join(dir, 'project'))
@@ -6323,56 +6334,36 @@ test('executor: roles apply exact deny lists to readonly, spike and executor chi
       {}, 's-ex-role-root', cwd)
     h.created(root)
 
-    for (const [label, child] of [['readonly', readonly], ['spike', spike]]) {
-      assert.equal(visibilityRestrictions(h, child).length, 1,
-        `${label}: one separate subagent_exec visibility deny`)
-      const roles = roleRestrictions(h, child)
-      assert.equal(roles.length, 1, `${label}: one role layer`)
-      assert.deepEqual(roles[0].filter, { deny: READONLY_SPIKE_DENY_TOOLS })
-      assert.equal(roles[0].disposed, 0)
-      for (const tool of ['cua_run_code', 'subagent', 'subagent_fork', 'subagent_readonly',
-        'subagent_spike', 'subagent_exec', 'workflow']) {
-        assert.equal(roles[0].filter.deny.includes(tool), true, `${label}: denies ${tool}`)
-      }
-      for (const tool of ['read', 'grep', 'glob', 'bash', 'pwsh']) {
-        assert.equal(roles[0].filter.deny.includes(tool), false, `${label}: keeps ${tool}`)
-      }
+    for (const [label, child] of [
+      ['readonly', readonly], ['spike', spike], ['executor', exec],
+      ['standard', standard], ['labeled', labeled],
+    ]) {
+      const visibility = visibilityRestrictions(h, child)
+      assert.equal(visibility.length, 1,
+        `${label}: the independent subagent_exec visibility deny still applies to every subagent`)
+      assert.deepEqual(visibility[0].filter, { deny: ['subagent_exec'] })
+      assert.equal(visibility[0].disposed, 0)
+      assert.deepEqual(unexpectedRestrictions(h, child), [],
+        `${label}: no dynamic role deny layer is installed in full mode`)
+      assert.deepEqual(waitRestrictions(h, child), [],
+        `${label}: waveWait is off and no layer smuggles wait_agent`)
     }
-
-    assert.equal(visibilityRestrictions(h, exec).length, 1,
-      'executor child still carries the independent visibility deny')
-    const execRoles = roleRestrictions(h, exec)
-    assert.equal(execRoles.length, 1)
-    assert.deepEqual(execRoles[0].filter, { deny: EXECUTOR_DENY_TOOLS })
-    for (const tool of EXECUTOR_REQUIRED_TOOLS) {
-      assert.equal(execRoles[0].filter.deny.includes(tool), false, `executor role keeps ${tool}`)
-    }
-    for (const tool of ['bash', 'pwsh', 'send_message', 'job_list', 'job_output', 'job_kill']) {
-      assert.equal(execRoles[0].filter.deny.includes(tool), false, `executor role never denies ${tool}`)
-    }
-    for (const tool of ['cua_run_code', 'web_search', 'wait_agent', 'list_agents', 'dispatch_collect']) {
-      assert.equal(execRoles[0].filter.deny.includes(tool), true, `executor role denies ${tool}`)
-    }
-
-    assert.equal(visibilityRestrictions(h, standard).length, 1)
-    assert.equal(roleRestrictions(h, standard).length, 0,
-      'standard children are not role-denied')
-    assert.equal(visibilityRestrictions(h, labeled).length, 1)
-    assert.equal(roleRestrictions(h, labeled).length, 0,
-      'the role key is the preset, never the label text')
-    assert.equal(visibilityRestrictions(h, root).length, 0)
-    assert.equal(roleRestrictions(h, root).length, 0,
-      'a root is never denied by the role preset')
+    assert.equal(visibilityRestrictions(h, root).length, 0, 'a full root stays visible')
+    assert.deepEqual(unexpectedRestrictions(h, root), [], 'a root is never role-denied')
+    assert.equal(h.warnings.length, 0, 'normal role children emit no executor diagnostic')
 
     const rows = readRows(log)
-    assert.equal(rows.filter(row => row.kind === 'executor-role' && row.decision === 'applied').length, 3)
-    assert.equal(rows.filter(row => row.kind === 'executor-role').every(row => row.decision === 'applied'), true)
+    assert.deepEqual(rows.filter(row => row.kind === 'executor-role'), [],
+      'the executor-role decision kind is retired: no applied/restored/unavailable rows')
+    assert.equal(rows.some(row => row.session === 's-ex-role-ro' || row.session === 's-ex-role-exec'), false,
+      'hidden role children write no decision rows')
+    assertFrozenStaticRoleSurfaces()
   } finally {
     rmSync(dir, { recursive: true, force: true })
   }
 })
 
-test('executor: role changes dispose old layers, restore on leaving full, and clean up on disposal and unload', async () => {
+test('executor: role-preset changes and mode switches never install a role layer; visibility cleanup stays independent', async () => {
   const dir = mkdtempSync(join(tmpdir(), 'dispatch-protocol-executor-role-change-'))
   try {
     const cwd = fullProject(join(dir, 'project'))
@@ -6384,79 +6375,47 @@ test('executor: role changes dispose old layers, restore on leaving full, and cl
       { origin: 'subagent', parentSession: 'parent-role' }, 's-ex-role-change', cwd)
     plugin.apply(h.ctx, { log, waveWait: { enabled: false } })
     h.created(child)
-    assert.equal(roleRestrictions(h, child).length, 1)
-    assert.equal(roleRestrictions(h, child)[0].disposed, 0)
-    assert.equal(visibilityRestrictions(h, child).length, 1)
-    const roleRows = () => readRows(log)
-      .filter(row => row.kind === 'executor-role')
-      .map(row => [row.decision, row.reason])
-    assert.deepEqual(roleRows(), [['applied', undefined]])
+    const visibility = visibilityRestrictions(h, child)
+    assert.equal(visibility.length, 1, 'child carries exactly one independent visibility deny')
+    assert.deepEqual(visibility[0].filter, { deny: ['subagent_exec'] })
+    assert.equal(visibility[0].disposed, 0)
+    // Subagents start hidden and write no transition rows, so the log may not exist.
+    const roleRows = () => existsSync(log)
+      ? readRows(log).filter(row => row.kind === 'executor-role')
+      : []
+    const onlyVisibility = (stage) => {
+      assert.equal(visibilityRestrictions(h, child).length, 1, `${stage}: one visibility deny`)
+      assert.equal(visibility[0].disposed, 0, `${stage}: visibility deny is never revoked for a subagent`)
+      assert.deepEqual(unexpectedRestrictions(h, child), [], `${stage}: no role deny layer appears`)
+      assert.deepEqual(waitRestrictions(h, child), [], `${stage}: waveWait deny stays absent`)
+      assert.deepEqual(roleRows(), [], `${stage}: no executor-role decision rows`)
+    }
+    onlyVisibility('created as readonly')
 
-    const toExecutor = { type: 'agent-preset/selected', data: { agentPreset: EXECUTOR_PRESET_ID } }
-    events.push(toExecutor)
-    h.sessionEvent({ id: 's-ex-role-change' }, toExecutor)
-    let roles = roleRestrictions(h, child)
-    assert.equal(roles.length, 2)
-    assert.equal(roles[0].disposed, 1, 'the old role layer is disposed on preset change')
-    assert.equal(roles[1].disposed, 0)
-    assert.deepEqual(roles[1].filter, { deny: EXECUTOR_DENY_TOOLS })
-    assert.deepEqual(roleRows(), [
-      ['applied', undefined], ['restored', 'preset-changed'], ['applied', undefined],
-    ])
+    for (const preset of [EXECUTOR_PRESET_ID, 'standard', 'dispatch-spike']) {
+      const event = { type: 'agent-preset/selected', data: { agentPreset: preset } }
+      events.push(event)
+      h.sessionEvent({ id: 's-ex-role-change' }, event)
+      onlyVisibility(`preset -> ${preset}`)
+    }
 
     await h.preStep(child)
     h.created(child)
-    assert.equal(roleRestrictions(h, child).length, 2, 'repeated refresh stacks no role layer')
-    assert.equal(roleRows().length, 3)
-    assert.equal(visibilityRestrictions(h, child).length, 1)
-
-    const toStandard = { type: 'agent-preset/selected', data: { agentPreset: 'standard' } }
-    events.push(toStandard)
-    h.sessionEvent({ id: 's-ex-role-change' }, toStandard)
-    roles = roleRestrictions(h, child)
-    assert.equal(roles.length, 2)
-    assert.equal(roles[1].disposed, 1, 'switching to standard restores the old role')
-    assert.deepEqual(roleRows().at(-1), ['restored', 'preset-changed'])
-    assert.equal(roleRows().length, 4)
-
-    const toSpike = { type: 'agent-preset/selected', data: { agentPreset: 'dispatch-spike' } }
-    events.push(toSpike)
-    h.sessionEvent({ id: 's-ex-role-change' }, toSpike)
-    roles = roleRestrictions(h, child)
-    assert.equal(roles.length, 3)
-    assert.equal(roles[2].disposed, 0)
-    assert.deepEqual(roles[2].filter, { deny: READONLY_SPIKE_DENY_TOOLS })
-    assert.deepEqual(roleRows().at(-1), ['applied', undefined])
-    assert.equal(roleRows().length, 5)
+    onlyVisibility('repeated refresh')
 
     assert.equal(runCommand(h, 'auto', child).kind, 'success')
-    roles = roleRestrictions(h, child)
-    assert.equal(roles.length, 3)
-    assert.equal(roles[2].disposed, 1, 'leaving full restores the active role deny')
-    assert.deepEqual(roleRows().at(-1), ['restored', 'project-auto'])
-    assert.equal(roleRows().length, 6)
-    assert.equal(visibilityRestrictions(h, child).length, 1)
-
+    onlyVisibility('project auto')
     assert.equal(runCommand(h, 'full', child).kind, 'success')
-    roles = roleRestrictions(h, child)
-    assert.equal(roles.length, 4)
-    assert.equal(roles[3].disposed, 0)
-    assert.deepEqual(roles[3].filter, { deny: READONLY_SPIKE_DENY_TOOLS })
-    assert.deepEqual(roleRows().at(-1), ['applied', undefined])
-    assert.equal(roleRows().length, 7)
-    assert.equal(visibilityRestrictions(h, child).length, 1)
+    onlyVisibility('project back to full')
 
     h.disposed(child)
-    assert.equal(roleRestrictions(h, child)[3].disposed, 1)
-    assert.equal(visibilityRestrictions(h, child)[0].disposed, 1,
-      'disposal also disposes the visibility layer')
-    assert.deepEqual(roleRows().at(-1), ['restored', 'agent-disposed'])
+    assert.equal(visibility[0].disposed, 1, 'disposal disposes the visibility deny')
+    assert.deepEqual(roleRows(), [])
     h.disposed(child)
-    assert.equal(roleRestrictions(h, child)[3].disposed, 1)
-    assert.equal(visibilityRestrictions(h, child)[0].disposed, 1)
-    assert.equal(roleRows().length, 8)
+    assert.equal(visibility[0].disposed, 1, 'repeated disposal is a no-op')
     h.unload()
-    assert.equal(roleRows().length, 8)
+    assert.equal(visibility[0].disposed, 1, 'unload does not double-dispose a removed agent')
+    assert.deepEqual(roleRows(), [])
 
     const log2 = join(dir, 'unload.jsonl')
     const h2 = harness()
@@ -6466,23 +6425,20 @@ test('executor: role changes dispose old layers, restore on leaving full, and cl
       { origin: 'subagent', parentSession: 'parent-unload' }, 's-ex-role-unload', cwd)
     plugin.apply(h2.ctx, { log: log2, waveWait: { enabled: false } })
     h2.created(child2)
-    const roles2 = roleRestrictions(h2, child2)
-    assert.equal(roles2.length, 1)
-    assert.equal(visibilityRestrictions(h2, child2).length, 1)
+    const saved = visibilityRestrictions(h2, child2)
+    assert.equal(saved.length, 1)
+    assert.deepEqual(unexpectedRestrictions(h2, child2), [],
+      'an executor-preset child gets no dynamic role deny before unload')
     h2.unload()
-    assert.equal(roles2[0].disposed, 1, 'unload restores the saved role deny')
-    assert.equal(visibilityRestrictions(h2, child2)[0].disposed, 1,
-      'unload disposes the visibility deny')
-    assert.deepEqual(readRows(log2)
-      .filter(row => row.kind === 'executor-role')
-      .map(row => [row.decision, row.reason]),
-    [['applied', undefined], ['restored', 'plugin-unload']])
+    assert.equal(saved[0].disposed, 1, 'unload disposes the only saved restriction, the visibility deny')
+    assert.equal(existsSync(log2), false, 'no role or visibility transition rows are written')
+    assertFrozenStaticRoleSurfaces()
   } finally {
     rmSync(dir, { recursive: true, force: true })
   }
 })
 
-test('executor: disabled executor still hides every agent and installs no roles', () => {
+test('executor: disabled executor still hides every agent, installs no role layer and leaves static role surfaces unchanged', () => {
   const dir = mkdtempSync(join(tmpdir(), 'dispatch-protocol-executor-disabled-'))
   try {
     const cwd = fullProject(join(dir, 'project'))
@@ -6498,20 +6454,26 @@ test('executor: disabled executor still hides every agent and installs no roles'
     assert.equal(denials.length, 1, 'a full root is still hidden when executor is disabled')
     assert.deepEqual(denials[0].filter, { deny: ['subagent_exec'] })
     assert.equal(denials[0].disposed, 0)
+    assert.deepEqual(unexpectedRestrictions(h, root), [],
+      'disabled executor changes only subagent_exec visibility, never another root restriction')
 
     const { child } = executorPresetChild(h, 's-ex-off-child', 'dispatch-readonly', cwd)
     h.created(child)
     assert.equal(visibilityRestrictions(h, child).length, 1)
-    assert.equal(roleRestrictions(h, child).length, 0,
-      'the role mechanism is not installed when executor is disabled')
+    assert.deepEqual(unexpectedRestrictions(h, child), [],
+      'no dynamic role deny is installed for any executor.enabled value')
+    assert.equal(h.restrictions.filter(record => record.agent === child).length, 1,
+      'the child carries only the independent visibility deny')
     assert.equal(readRows(log).filter(row => row.kind === 'executor-visibility').length, 0,
       'hidden roots begin silent')
+    assert.equal(readRows(log).some(row => row.kind === 'executor-role'), false)
+    assertFrozenStaticRoleSurfaces()
   } finally {
     rmSync(dir, { recursive: true, force: true })
   }
 })
 
-test('executor: waveWait disabled leaves visibility and roles active', () => {
+test('executor: waveWait disabled leaves root visibility active and installs no dynamic role layer', () => {
   const dir = mkdtempSync(join(tmpdir(), 'dispatch-protocol-executor-wavewait-off-'))
   try {
     const cwd = fullProject(join(dir, 'project'))
@@ -6523,23 +6485,27 @@ test('executor: waveWait disabled leaves visibility and roles active', () => {
     assert.equal(h.included.length, 1, 'waveWait disabled includes only the upgrade registry')
     assert.equal(waitRestrictions(h, root).length, 0)
     assert.equal(visibilityRestrictions(h, root).length, 0)
+    assert.deepEqual(unexpectedRestrictions(h, root), [])
     assert.deepEqual(readRows(log)
       .filter(row => row.kind === 'executor-visibility')
       .map(row => [row.decision, row.reason]), [['applied', undefined]])
 
     const { child } = executorPresetChild(h, 's-ex-ww-off-child', 'dispatch-readonly', cwd)
     h.created(child)
-    assert.equal(visibilityRestrictions(h, child).length, 1)
-    const roles = roleRestrictions(h, child)
-    assert.equal(roles.length, 1)
-    assert.deepEqual(roles[0].filter, { deny: READONLY_SPIKE_DENY_TOOLS })
+    assert.equal(visibilityRestrictions(h, child).length, 1,
+      'visibility stays active for subagents while waveWait is off')
+    assert.deepEqual(unexpectedRestrictions(h, child), [],
+      'waveWait off installs no role layer and no wait_agent deny')
+    assert.equal(waitRestrictions(h, child).length, 0)
     assert.equal(h.included.length, 1, 'waveWait stays disabled without a collect registry')
+    assert.deepEqual(readRows(log).filter(row => row.kind === 'executor-role'), [])
+    assertFrozenStaticRoleSurfaces()
   } finally {
     rmSync(dir, { recursive: true, force: true })
   }
 })
 
-test('executor: role restrict failures downgrade, log unavailable once and block retries', async () => {
+test('executor: a broken restrict on a role child only degrades visibility and never logs executor-role', async () => {
   const dir = mkdtempSync(join(tmpdir(), 'dispatch-protocol-executor-role-unavailable-'))
   try {
     for (const mode of ['missing', 'throws']) {
@@ -6557,28 +6523,30 @@ test('executor: role restrict failures downgrade, log unavailable once and block
         child.ctx.tools = {
           restrict() {
             restrictCalls += 1
-            throw new Error('role restrict refused')
+            throw new Error('visibility restrict refused')
           },
         }
       }
       plugin.apply(h.ctx, { log, waveWait: { enabled: false } })
       const expected = mode === 'missing' ? 'restrict-unavailable' : 'restrict-failed'
-      let rows = readRows(log).filter(row => row.kind === 'executor-role')
-      assert.deepEqual(rows.map(row => [row.decision, row.reason]), [['unavailable', expected]],
-        `${mode}: role failure degrades without breaking the session`)
-      assert.equal(roleRestrictions(h, child).length, 0)
-      const warnCount = () => h.warnings
-        .filter(line => /executor role unavailable/.test(line) && line.includes(expected)).length
-      assert.equal(warnCount(), 1)
+      const visibilityRows = () => readRows(log).filter(row => row.kind === 'executor-visibility')
+      assert.deepEqual(visibilityRows().map(row => [row.decision, row.reason]),
+        [['unavailable', expected]], `${mode}: only the visibility mechanism reports the degradation`)
+      assert.equal(readRows(log).some(row => row.kind === 'executor-role'), false)
+      assert.equal(h.restrictions.length, 0, `${mode}: fail-open installs no restriction at all`)
+      assert.equal(h.warnings.filter(line => /executor visibility unavailable/.test(line)
+        && line.includes(expected)).length, 1)
+      assert.equal(h.warnings.some(line => /executor role/.test(line)), false,
+        `${mode}: the retired role mechanism emits no diagnostic`)
       const callsAfterApply = restrictCalls
 
       await h.preStep(child)
       await h.preStep(child)
       h.created(child)
-      assert.equal(restrictCalls, callsAfterApply, `${mode}: blockedKey prevents repeated failures`)
-      rows = readRows(log).filter(row => row.kind === 'executor-role')
-      assert.equal(rows.length, 1, `${mode}: role unavailable is deduped`)
-      assert.equal(warnCount(), 1)
+      assert.equal(restrictCalls, callsAfterApply, `${mode}: visibility blockedKey prevents retries`)
+      assert.equal(visibilityRows().length, 1, `${mode}: unavailable is deduped`)
+      assert.equal(h.restrictions.length, 0)
+      assert.equal(readRows(log).some(row => row.kind === 'executor-role'), false)
     }
   } finally {
     rmSync(dir, { recursive: true, force: true })

@@ -1,6 +1,6 @@
 {
   "name": "dispatch-protocol",
-  "version": "0.30.0",
+  "version": "0.30.1",
   "private": true,
   "type": "module",
   "description": "DSH profile plugin: inject always-on delegation discipline into the system prompt, independent of which skills the model loads",
@@ -25,6 +25,7 @@
     "plugin.mjs",
     "client.js",
     "test.mjs",
+    "test-stock-ablation.mjs",
     "cordis.patch.yml",
     "lib/",
     "locale/",

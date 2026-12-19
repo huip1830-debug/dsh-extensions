@@ -24,7 +24,7 @@
         waveWait:             # 0.29.0 full 根代理整波收集：dispatch_collect 只给 full 根代理，正常生效时隐藏 wait_agent
           enabled: true       # stock 可用：只依赖宿主公开 subagents.rootOf / waitForTreeWork / tools.restrict，缺任一能力自动严格降级并保留 wait_agent；false 回滚到 0.28.0 等待行为
         executor:             # 0.30.0 精简执行角色：full 根代理可见 subagent_exec + dispatch-executor preset，普通批默认走它
-          enabled: true       # 默认启用；false 回滚到 0.29.0（隐藏 subagent_exec、撤销 executor 角色 deny），与 waveWait 独立
+          enabled: true       # 默认启用；只控制 full 根代理的 subagent_exec 可见性。false 对所有 Agent 隐藏它并保留 waveWait；不撤销 preset 的静态 native allow（0.30.1 起无动态角色层，配置/schema 不变）
         # projectSwitch:        # 0.13.0 per-project switch: {"mode":"off"|"auto"|"shadow"|"full"} in a marker file
         #   enabled: true       # master switch; false restores 0.12.3 behavior (the marker file is never read)
         #   path: 'dispatch/protocol.json'   # marker file, session-cwd relative; missing/bad file falls back to auto (0.16.0)
