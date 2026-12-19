@@ -1,6 +1,6 @@
 # dispatch-protocol
 
-把「派发纪律」注入 DSH 系统提示词：`full` 档下主控只做控制面、执行面一律派发、契约先冻结，并在工具边界拦住越界写入；默认 `auto` 只注入一段提级提示，由用户确认后再升档。0.29.0 起 `full` 根代理用 `dispatch_collect` 一次收齐同一波子代理，正常生效时不再逐个调用 `wait_agent` 等待；0.30.0 起 `full` 根代理还默认可见精简执行角色 `subagent_exec`（`dispatch-executor` preset），普通编码 / 文档 / 窄验证 / 失败修复批默认走它，需要特殊能力时显式回退原 `subagent` + `standard`；三类 dispatch preset 同时用官方 `tool-registry-native.allow` 静态冻结工具面（2026-12-19 按用户指示「按照 dsh 最佳实践」修订）。0.31.0 起默认对多代理树做只读预算观测：已观测的 token 四桶、有效步、尝试、墙钟与委派结果只记在进程内存，用人类命令 `/dispatch-budget` 查看；不发提醒、不拦截调用、默认不落盘。
+把「派发纪律」注入 DSH 系统提示词：`full` 档下主控只做控制面、执行面一律派发、契约先冻结，并在工具边界拦住越界写入；默认 `auto` 只注入一段提级提示，由用户确认后再升档。0.29.0 起 `full` 根代理用 `dispatch_collect` 一次收齐同一波子代理，正常生效时不再逐个调用 `wait_agent` 等待；0.30.0 起 `full` 根代理还默认可见精简执行角色 `subagent_exec`（`dispatch-executor` preset），普通编码 / 文档 / 窄验证 / 失败修复批默认走它，需要特殊能力时显式回退原 `subagent` + `standard`；三类 dispatch preset 同时用官方 `tool-registry-native.allow` 静态冻结工具面（2026-12-19 按用户指示「按照 dsh 最佳实践」修订）。
 
 ## 适用场景
 
@@ -57,8 +57,6 @@ dsh plugin --profile desktop add "https://github.com/huip1830-debug/dsh-extensio
 
 规则面只在 `DEFAULT_RULES` / `BUSINESS_RULES` 的**既有派发条款**（规则 1）补一句：普通编码 / 文档 / 窄验证 / 失败修复批默认用 `subagent_exec`；需要 CUA、Office 工作区依赖、Web、插件管理或其它特殊能力时显式用原 `subagent` + `standard`，回退不违规且不减少评审。`AUTO_TEXT` 逐字节不变，自定义 `rules` 不被覆写；`DEFAULT_DELEGATION_TOOLS` 自动加入 `subagent_exec` 并继承到默认 `writePolicy.delegationTools`，用户自定义的 `delegationTools` 列表不被自动扩写。观测行新增 `executorDelegations`：默认名单下每次 `subagent_exec` 调用同时让 `delegations` 与 `executorDelegations` 各加 1（失败调用也计），不计 `collectCalls`；自定义名单排除它时 `executorDelegations` 仍独立计数并让该回合写观测行。旧观测行没有 `executorDelegations`，按「未记录」处理，不是零。`waveWait.enabled` 与 `executor.enabled` 两个开关及各自状态表 / disposer / 决定日志完全独立；`executor.enabled: false` 只隐藏 `subagent_exec`、撤销动态角色 deny 并保留阶段 A 的 `dispatch_collect` / `wait_agent` 行为，**不**恢复 0.29 的 readonly / spike CUA / 委派工具面（静态 native allow 是 preset 固有属性，在 `auto` / `off` / `shadow` 与 disabled 下始终生效；完整恢复旧角色须退到 0.29.0）。`verify-install.mjs` 的 `executor-bundle` 核验 executor 唯一 insert、五字段无钉路、stock 组合与 native root / 精确 allow / direct 层唯一（`scripts/verify-install.mjs#assessExecutorBundle`），新增 `readonly-spike-roots` 核验 readonly / spike native root、name、精确 allow 与直接层唯一（`scripts/verify-install.mjs#assessReadonlySpikeRoots`）；不改既有 `readonly-tool` / `spike-tool` / `route-coverage` 的真相源。2026-12-19 修订后的最终离线、独立评审、stock 与真机验收已完成，已执行结果见「验证」节；不承诺固定百分比，可选负向 allowlist 未做。
 
-**从 0.30.0 升级到 0.31.0**：新增多代理预算治理阶段 1，默认 `budget.enabled: true`、`budget.mode: observe`。它只在内存里维护每个 root 会话树的只读观测账本，并新增人类命令 `/dispatch-budget`；不新增模型可见工具或预设行，不改变系统提示词、`AUTO_TEXT`、四档、写入守卫、`checkpoint`、`waveWait` 或 `executor`，不发提醒、不拦截、默认不写预算文件。旧配置不写 `budget` 段时按默认值启用观测；profile 覆盖仍按整段 `config` 替换，需要定制时把整段 `budget` 抄全。`remind` / `enforce` / `breaker` 属阶段 2，本版未实现且不可配置；非法预算配置在加载期报可读错误。阶段 1 的离线回归、stock 与真机验收分别记录，后两者以实际执行结果为准，本文不声称它们已经通过。
-
 ## 四档与项目策略
 
 | 档位 | 提示词段 | 写入守卫 | 完成检查点 | 观测行 |
@@ -107,72 +105,6 @@ dsh plugin --profile desktop add "https://github.com/huip1830-debug/dsh-extensio
 
 `AUTO_TEXT` 逐字节不变，自定义 `rules` 不被覆写；默认规则第 3 条与 `business` 预设第 3 条写入同一等待纪律，`dispatch_collect` 的工具 description 自身说明使用时机，不依赖默认规则才可用。0.30.0 只在 `DEFAULT_RULES` / `BUSINESS_RULES` 的既有派发条款（规则 1）补普通批默认 `subagent_exec` 与特殊能力显式回退原 `subagent` + `standard` 的一句；`AUTO_TEXT` 仍逐字节不变，自定义 `rules` 仍不被覆写。
 
-## 多代理预算观测（0.31.0 阶段 1：observe）
-
-**用户收益**：多代理一批跑下来，主控和子代理各消耗了多少 token、走了多少步、等了多久，过去只能事后翻日志拼。0.31.0 默认在进程内存里给每个 root 会话树记一本只读账：把已提交的助手用量、工具结果、委派与活跃边界归约到树根，用人类命令 `/dispatch-budget` 随时查看哪一轴接近或越过待校准的初值、哪些 token 桶其实是 `unknown`。它只让用量可见，不会自动省钱、发提醒或拦住任何调用；下面的上限与阈值都是待校准的 stock 可调初值，不是普适最佳值，也不是质量判据。
-
-**阶段 1 只做 observe**：默认 `budget.enabled: true`、`budget.mode: observe`。账本只订阅宿主的 `session/event`（只取宿主已提交的事件）与 `agent/status`、`agent/disposed`、`subagent/start`、`subagent/end`，不订阅 `agent/created`；只新增人类命令 `/dispatch-budget`。不新增模型可见工具或预设行，不改变系统提示词，不发 `steer` / `inject` / `followup`、不取消子代理、不注册工具 guard、不拒绝调用。默认不写任何预算文件：账本只在内存里，卸载、关闭或重启后清空。`budget.enabled: false` 时不探测预算能力、不注册监听、命令或诊断，也不影响提示词、四档、写入守卫、检查点、`waveWait` 与 `executor`。
-
-**未实现、不可配置（阶段 2）**：`remind`、`enforce`、重复失败熔断 `breaker`、只读的 `wouldReject` 影子判定、根提醒、新增委派拒绝与探测许可都属后续阶段，本版没有实现，也没有可启用它们的配置值或开关；模型可见的预算查询工具同样未提供。`budget.mode` 只接受 `observe`，写入 `remind` / `enforce` 会在加载期报「阶段 1 未实现，请改 observe」；写入 `breaker` 或其它未知预算键也会在加载期报错，不会静默降级成 observe。阈值到达只记录在账本里，不会变成消息或拦截。
-
-**只覆盖加载后的已观测事件**：`coverage` 固定为 `observed-only`。插件注册时不枚举现存 Agent、不订阅 `agent/created`，也不预热 root 缓存；不伪造加载前的活跃或历史，卸载重装或重启同样从零开始。root 只在真实事件到达时惰性解析并缓存：`session/event` 的已提交工作事件、`agent/status`、`subagent/start` 才用 `subagents.rootOf(liveAgent)` 解析结构 root；`agent/disposed` 只读 live 期间缓存的 root，缓存未命中直接跳过，绝不对已销毁的 Agent 调用 `rootOf`。只有宿主提交且可见的事件才计入，事件归属只认 `subagents.rootOf(liveAgent)` 给出的结构 root，归约进对应 root 树；root 无法解析的事件跳过并只留去重诊断，绝不按 label、cwd 或 parentSession 猜。出进程叶子、直接启动绕过宿主事件管线的调用、宿主不上报的 usage 都不可见或记为 `unknown`。因此它不是完整账单，也不是全局硬上限；`unknown` 只说明存在观测缺口，不能当作零，也不能据此断言没有消耗。子代理的委派关系只认 `subagent/start` / `subagent/end`：开始时用仍在运行的父代理解析 root 并缓存，结束时只读缓存，不在子代理销毁后补查。
-
-### `/dispatch-budget`：人类命令
-
-在会话里直接输入；它只把 `{kind, text}` 回执返回给用户，不向任何模型发消息，也不进入提示词。参数解析大小写不敏感，`reset` / `bind` 后的参数取该行剩余非空文本。
-
-| 用法 | 行为 |
-|---|---|
-| `/dispatch-budget` | 无参或纯空白：返回当前 root 的中文可读账本；尚无已观测事件时明确显示「尚无已观测事件」与 `observed-only`，不显示一串假零 |
-| `/dispatch-budget json` | 返回当前 root 快照的 JSON 文本，字段见下表；尚无快照时为 `null` |
-| `/dispatch-budget reset <原因>` | 仅由用户显式重置当前 root 的 tree 账本：原因必须非空，开新 epoch，清计数、阈值、失败、collect 段、进展与活跃记录，并在内存审计里留下 `reset` 的旧 / 新 epoch 与原因；旧 epoch 的迟到或重放事件不会污染新 epoch，已见幂等身份与当前 requirement 绑定保留。其它 root 与已绑定的 requirement 独立账本不随之清零；当前 root 尚无已观测账本时返回错误 |
-| `/dispatch-budget bind <requirement-id>` | 仅由用户显式把当前 root 绑定到需求 id；空 id 报错。绑定只保存显式绑定关系与 `bind` / `rebind` 审计，不物化尚无已应用事件的账本：在首个事件被应用之前，tree 与 requirement 快照均为 `null`，`reset` 报当前 root 尚无已观测账本；首个后续事件到达后两本账本才可见，并保留该绑定。绑定只影响此后到达的事件：它们同时进入 tree 与 requirement 两本独立账本，不把绑定时已有的 tree 历史回放进去，也不按文本猜归属。重复绑定同一 id 幂等；改绑另一 id 记 `rebind` 审计。其它 root 不受影响 |
-
-示例（尖括号是占位符，不是实测数据；关键词不区分大小写）：
-
-```text
-/dispatch-budget
-/dispatch-budget json
-/dispatch-budget reset 用户确认：下一需求重开
-/dispatch-budget bind REQ-2026-01
-```
-
-`reset` 成功回执会说明当前 root、新 epoch、所填原因与 `coverage: observed-only`；`bind` 成功回执会说明当前 root、需求 id，以及此后事件同时进入两本账本——即使当前 root 尚无已应用事件，`bind` 也只登记绑定与审计而不创建账本，待首个后续事件到达后两本快照才可见。未知子命令、缺少原因或 id、非字符串参数、无法确定调用命令的 Agent、`rootOf` 失败或未返回 root，都返回可读的 `{kind: 'error', text}`，不抛宿主错误。无参与 `json` 展示的都是当前 root 的 tree 快照；requirement 独立账本由纯模块 `snapshotRequirement(requirementId, now)` 读取，命令没有单独的 requirement 视图。
-
-### 快照字段与 unknown 口径
-
-快照是普通 JSON 的只读深拷贝副本，修改它不会回写账本；查询只加评估 `reached` / `exceeded` 的只读结果，不改变观测计数。
-
-| 字段 | 含义 |
-|---|---|
-| `scope` | `{kind, id}`：`tree` 的 id 是 root 会话 id；`requirement` 的 id 是显式绑定的需求 id |
-| `epoch` | 从 1 起，每次 `reset` 加 1；新 root 各自从 1 起，互不影响 |
-| `coverage` | 固定 `observed-only`：只覆盖插件加载后观测到的事件，不含加载前历史 |
-| `requirementId` | root 快照上的当前绑定；未绑定为 `null`。requirement 快照用 `scope.id` 标识，不带此字段 |
-| `wallElapsedMs` | 树墙钟：从首个有 root 归属的工作事件到查询时刻，包含人类离开的空档；尚无工作事件或时间未知为 `null` |
-| `rootActiveMs` | 根代理活跃时长：只累加有显式 `agent/status` 或 `turn/start`、`turn/end` 边界的区间；开端未知为 `null`，仍活跃时累加到当前时刻 |
-| `agentActiveSum` | 所有已观测代理 `activeMs` 之和；尚无已观测代理或任一代理 `activeMs` 未知时为 `null`。它是活跃时间之和，可以超过墙钟，绝不是墙钟 |
-| `agents` | 已观测代理列表，每项 `{id, active, activeMs}`；`active` 可为 `true` / `false` / `null`，活跃区间按显式 `agent/status` 与 `turn/start`、`turn/end` 两个来源取并集：`turn/end` 不会提前关闭仍为 running 的 status 区间，`agent/disposed` 强制清空全部来源并闭合活跃区间 |
-| `effectiveSteps` | 已观测 `assistant/message` 条数，整棵树累计 |
-| `attempts` | 已观测 `assistant/attempt` 尝试次数，与有效步分开；带显式 usage 的尝试只计尝试与对应 token，不增加有效步 |
-| `usage` | `input` / `cacheRead` / `cacheWrite` / `output` 四桶各自独立，加宿主原样上报的 `totalTokens`；每项 `{status, value, observedSubtotal}` |
-| `delegations` | `{started, completed, errored, aborted}`：只认显式的 `subagent/start` 与 `subagent/end`。`stopReason` 为 `completed` 计 completed，为 `aborted` 计 aborted，`error` / `max-tokens` / `refusal` / 缺失或其它值归 errored，未知不冒充 aborted；没有终态不推断 aborted。start / end 本身不是代理活跃时长边界 |
-| `failures` | 真实工具失败指纹列表，每项 `{fingerprint, tool, arguments, error, consecutive, firstTime, lastTime}`；阶段 1 只观察连续次数，不熔断、不拒绝 |
-| `collect` | `{timeoutStreak, reads, totalReads}`：`reads` 分别统计 `read` / `dispatch_collect` / `wait_agent` / `job_output`，`timeoutStreak` 只反映连续 `dispatch_collect` 超时，不是 breaker |
-| `attribution` | 只按显式 `phase` 归因：`implementation` / `verification` / `integration` / `unknown` 各有 `effectiveSteps` / `attempts` / `usage`；`verificationToImplementationRatio` 只在实现与验证两侧四桶都 known 且实现四桶之和大于 0 时给出数值，否则为 `null` |
-| `progress` | 只认显式进展证据：`status` 为 `known` 或 `unknown`，另有 `firstArtifactAt` / `firstArtifactBasis` / `lastProgressAt` / `lastProgressBasis`；不按工具名或参数猜产物 |
-| `thresholds` | `{reached, exceeded, audit}`：按轴记录首次到达各配置阈值、达到或超过 100%，以及对应审计条目；observe 下不产生任何外部动作 |
-| `interventions` | 显式干预记录：`reset` 带 `time` / `reason` / `fromEpoch` / `toEpoch`；`bind` / `rebind` 带 `time` / `requirementId` / `previousRequirementId` |
-| `limits` | 当前生效的上限 `{wallElapsedMs, effectiveSteps, tokens}`；某轴为 `null` 表示不设该轴上限 |
-
-**token 口径（unknown 不补零）**：只有贡献事件明确给出非负有限数值才算该桶已知，明确的上报 `0` 是 known；缺失、非法或未上报的桶记为 `unknown`，不补零。缺少 usage 的 `assistant/attempt` 仍计一次尝试，其各 token 桶按未知贡献处理，不伪造 `token=0`。一个桶只要有任何贡献未知，整桶 `status` 就是 `unknown`、`value` 为 `null`，但 `observedSubtotal` 仍保留已观测到的 known 部分供诊断；全部贡献已知后 `value` 等于该小计。宿主 `inputTokens` / `cacheReadTokens` / `cacheWriteTokens` / `outputTokens` 分别映射为 `input` / `cacheRead` / `cacheWrite` / `output`；`reasoningTokens` 不并入 `output`。`totalTokens` 独立同构展示，不填补四个逻辑桶，不参与阈值；某桶未知或未配置上限时不评估该轴。
-
-**工具结果、取消与 collect 的纯文本边界**：`tool/call` 只缓存原始参数，`tool/result` 用 `message.toolCallId` 优先配对，配对不到的结果直接忽略，不按结果文本猜工具名。真实失败的主要信号是宿主 `message.isError === true`（或结果顶层 `isError === true`），或结构化 `status` / `outcome` 明确为 `failure`；失败指纹由工具身份、规范化参数与抹去时间戳 / 随机 id 等易变装饰后的错误文本组成，不同错误原因不合并。同一工具身份加同一规范化参数的真实成功清除该调用的失败证据，无关调用不清零。取消或策略拒绝只认结构化标记（如 `cancelled` / `rejected` / `source.kind` 等）、开头为已知错误名 `AbortError` / `CancelledError` / `CanceledError` 的结果，以及本插件写入守卫固定的 `[dispatch-protocol] 拦截：` 前缀；**不会**因为普通输出文本里出现 cancelled、取消、denied 等词就当作取消，文本里出现 timeout 也不影响 collect 计数。`read` / `dispatch_collect` / `wait_agent` / `job_output` 是合法重复读取，只在 `collect.reads` 计数，即使失败也不进入 `failures`。对 `dispatch_collect`，只有明确超时证据才递增 `timeoutStreak`：结构化 `timeout: true` / `timedOut: true` / `status: 'timeout'`，或本插件渲染文本 `dispatch_collect status: timeout`；明确非超时的成功 `settled` / `message` / `idle`、非错误的 `timeout: false` / `timedOut: false`，以及明确的取消 / 策略拒绝会把它清零；普通失败或没有状态证据的纯文本不改变计数，既不递增也不清零，其它工具的任何结果也不清零。它还只是观测计数，不会因此提醒或取消子代理。
-
-**阈值、归因与进展只记录不行动**：`thresholds` 只对已配置非空上限且结果为 known 的轴计算比例；到达每个配置阈值记入 `reached` 与 `audit`，达到或超过 100% 另记 `exceeded`，同一轴同一阈值在每个 epoch 只记一次。50% 只记 `reached` 且不发消息，本版 observe 下 80% / 100% / 超过 100% 同样只更新账本，未知轴不评估。`attribution` 只认事件上显式的 `phase` 字段，未标记或无法识别的归 `unknown`，不按工具名猜实现 / 验证；`progress` 只认显式的 `progress` / `artifact` 等证据字段，没有显式证据时保持 `unknown`，不按工具调用数冒充进展。阈值是被观测到的到达事实，不是质量结论。
-
-**诊断只在显式开启时落系统临时目录**：默认 `budget.diagnostics: false`，账本不触碰任何文件，`reset` / `bind` 也只留内存审计。设为 `true` 时仅向 `os.tmpdir()` 下的插件命名文件 `dispatch-protocol-budget-diagnostics.jsonl` 追加 JSONL，每行一条带 `time` 与 `kind` 的记录，内容限于注册 / 卸载生命周期、`reset` / `bind` 显式干预与降级诊断，不逐事件倾倒账本或 token。写入失败只 warn 一次并保留内存账本，绝不改写 cwd；该文件与顶层 `log` 的决定日志是两套文件，由系统临时目录管理，不随仓库版本化。
-
 ## 机制
 
 | 机制 | 位置 | 拦不拦 |
@@ -185,7 +117,6 @@ dsh plugin --profile desktop add "https://github.com/huip1830-debug/dsh-extensio
 | 升级工具 | `dispatch_upgrade_full`，只在「根代理 + 当前 `auto`」可见；宿主 `AgentToolRegistry` + `ctx.tools.include` 按 Agent 维护集合（`plugin.mjs#registerUpgradeTool`、`plugin.mjs#upgradeVisibility`） | 不拦：用户确认后把 `mode` 写成 `full` |
 | 整波收集 | `dispatch_collect` 只给能力齐全的 `full` 根代理；独立 `AgentToolRegistry` 持有可见性，生效时经 Agent 级 `tools.restrict` 隐藏 `wait_agent`，等待状态机在 `lib/wave-wait.mjs#runWaveWait`（`plugin.mjs#registerWaveWait`） | 不拦：只等待当前树或提前返回消息，不取消子代理 |
 | 精简执行角色 | `subagent_exec` + `dispatch-executor` preset；三类 preset 直接层首项用官方 `@deepseek-ai/dsh-tool-registry-native` 的 `config.allow` 静态过滤 own + inherited 工具（`lib/executor.mjs#READONLY_NATIVE_ALLOW`、`lib/executor.mjs#SPIKE_NATIVE_ALLOW`、`lib/executor.mjs#EXECUTOR_NATIVE_ALLOW`）；root 可见性协调器与动态角色 deny 由同一个复合刷新驱动（`plugin.mjs#registerExecutorVisibility`、`plugin.mjs#registerExecutorRoles`、`lib/executor.mjs#EXECUTOR_DENY_TOOLS`） | 不拦：静态 allow 在 preset root 层移除未列工具（含 CUA / 委派 / workflow）；动态层默认隐藏非 full 根 / 子代理的 `subagent_exec`，并在 full + executor enabled 的 inherited 面收紧 readonly / spike / executor 工具 |
-| 多代理预算观测 | 默认 `observe` 的纯内存账本与人类命令 `/dispatch-budget`；注册在 `plugin.mjs#registerBudget`，归约在 `lib/budget-ledger.mjs#createBudgetBook`，宿主映射与文本在 `lib/budget-runtime.mjs` | 不拦：不注入、不提醒、不拒绝、不取消；只有用户的 `reset` / `bind` 显式改变账本 |
 
 收尾只剩完成检查点一个提醒；写入约束不在收尾，而在动作之前。五个收尾状态闸门已删除——它们逐回合复述「刚发生了什么」，实测几乎不改变下一步动作，却每次多一次模型步进与一条消息。
 
@@ -345,16 +276,6 @@ dsh plugin --profile desktop add "https://github.com/huip1830-debug/dsh-extensio
 | `projectSwitch.path` | `dispatch/protocol.json` | 项目标记文件，cwd 相对 |
 | `waveWait.enabled` | `true` | `full` 根代理是否启用整波收集 `dispatch_collect` 并隐藏 `wait_agent`；`false` 回滚到 0.28.0 的等待行为；与 `executor.enabled` 独立，关闭它不影响 executor |
 | `executor.enabled` | `true` | 是否启用精简执行角色 `subagent_exec` / `dispatch-executor`：`full` 根可见并由动态角色 deny 收紧 inherited 面；`false` 只对所有 Agent 隐藏 `subagent_exec`、撤销三类动态角色 deny，并保留阶段 A `waveWait` 的 `dispatch_collect` / `wait_agent` 行为。不撤销 preset 的静态 native allow，不恢复 0.29 readonly / spike 的 CUA / 委派工具面；完整恢复旧角色须退到 `0.29.0` |
-| `budget.enabled` | `true` | 阶段 1 预算观测总闸：`true` 时建立纯内存账本并尝试注册人类命令 `/dispatch-budget`；`false` 时不探测预算能力、不注册预算监听、命令、guard、工具或诊断，不影响其它机制 |
-| `budget.mode` | `observe` | 阶段 1 只接受 `observe`：只订阅事件、维护内存账本与查询；`remind` / `enforce` 属阶段 2，写入即加载期报错，不会静默降级 |
-| `budget.limits.wallElapsedMs` | `3600000` | 树墙钟上限的观察初值，单位毫秒；`null` 关闭该轴。墙钟含人类离开的空档，只作校准起点 |
-| `budget.limits.effectiveSteps` | `300` | 整棵树有效步上限的观察初值，按 `assistant/message` 计数；`null` 关闭该轴，与 `attempts` 无关 |
-| `budget.limits.tokens.input` | `null` | `input` 桶上限；`null` 关闭该轴，只有配置上限且该桶 known 才评估 |
-| `budget.limits.tokens.cacheRead` | `null` | `cacheRead` 桶上限；`null` 关闭该轴，独立性同上 |
-| `budget.limits.tokens.cacheWrite` | `null` | `cacheWrite` 桶上限；`null` 关闭该轴，独立性同上 |
-| `budget.limits.tokens.output` | `null` | `output` 桶上限；`null` 关闭该轴，独立性同上；`reasoningTokens` 不并入 |
-| `budget.thresholds` | `[0.5, 0.8, 1]` | 到达比例边界，必须是恰好 3 个严格递增的数，每项大于 0 且不超过 1；`observe` 只记录 `reached` / `exceeded` / `audit`，不发消息、不拦截 |
-| `budget.diagnostics` | `false` | `false` 不写任何预算文件；`true` 仅向系统临时目录的 `dispatch-protocol-budget-diagnostics.jsonl` 追加生命周期、显式干预与降级诊断，写失败只 warn 一次并保内存，绝不写 cwd |
 | `writePolicy.enabled` | `true` | 是否注册写入守卫（宿主没有 `ctx.tools.guard` 时静默跳过） |
 | `writePolicy.mode` | `enforce` | `enforce` 拦截并返回拒绝串；`shadow` 只记日志、不拦 |
 | `writePolicy.allowlist` | `['dispatch/','docs/superpowers/specs/']` | 主控可直接写的前缀（cwd 相对、大小写不敏感；尾 `/` 前缀匹配，无尾 `/` 词边界）；命中放行且不写日志 |
@@ -364,8 +285,6 @@ dsh plugin --profile desktop add "https://github.com/huip1830-debug/dsh-extensio
 
 非法配置在插件加载时直接报错，不会静默降级：`order` 非有限数字、`rules` 为空 / 非数组、`footer` 或 `checkpoint.*` 非字符串、`log` 既非非空路径也非 `false`、`observation.dir` 非非空字符串也非 `false`、`nudge` / `gates` 段出现、`writePolicy.mode` 不是 `enforce` / `shadow`、`writePolicy.allowlist` / `tools` / `delegationTools` 为空数组或含空白串、`writePolicy.overridePath` 空白、`projectSwitch` 非对象 / `projectSwitch.enabled` 非布尔 / `projectSwitch.path` 空白、`readonlySandbox` 非对象 / `readonlySandbox.enabled` 非布尔 / `readonlySandbox.presets` 为空数组或含空白串 / `readonlySandbox.mode` 不在三值档位内、`waveWait` 非普通对象 / `waveWait.enabled` 非布尔、`executor` 非普通对象 / `executor.enabled` 非布尔（错误信息含字段名）。`gates` 段已在旧版本移除：出现即加载期报错，迁移提示指向 `dispatch/runs` 与决定日志。
 
-**预算配置的加载期错误**：`budget` 必须是普通对象，`null`、数组或字符串都拒绝；允许的键只有 `enabled` / `mode` / `limits` / `thresholds` / `diagnostics`。`budget.enabled` 与 `budget.diagnostics` 必须是布尔值；`budget.mode` 为 `remind` 或 `enforce` 时报「阶段 1 未实现，请改 observe」，其它非 `observe` 值报只支持 `observe`。`budget.breaker` 明确报「属阶段 2，阶段 1 未实现；请删除 breaker 段」，任何其它未知预算键也报错并列出允许字段。`budget.limits` 必须是普通对象且只允许 `wallElapsedMs` / `effectiveSteps` / `tokens`；前两者为 `null` 或正安全整数，`0`、负数、小数、字符串、非有限数和超出安全整数范围都拒绝。`budget.limits.tokens` 必须是普通对象且只允许 `input` / `cacheRead` / `cacheWrite` / `output` 四个桶，每桶为 `null` 或正安全整数，`totalTokens` 不是可选桶并会报错。`budget.thresholds` 必须是恰好 3 项的数组，每项是大于 0 且不超过 1 的有限数字，并严格递增；缺项、多项、字符串、`0`、负数、超过 1、`NaN`、重复或乱序都拒绝。错误信息包含具体字段名或索引与允许范围，便于直接修正。
-
 `writePolicy.*` 的键名由 `resolveWritePolicy({})` 的叶子键定义；docs-check 的 DOC005 逐字校验配置表行首键。
 
 ## 验证
@@ -374,8 +293,6 @@ dsh plugin --profile desktop add "https://github.com/huip1830-debug/dsh-extensio
 |---|---|
 | `npm ci`（在 `plugins/dispatch-protocol` 执行） | 安装 `@deepseek-ai/dsh-tools` 的 devDependency 副本，exit 0；lockfile 已提交，`node_modules/` 不入包 |
 | `node plugins/dispatch-protocol/test.mjs` | 全绿（fail 0、exit 0） |
-| `node plugins/dispatch-protocol/test-budget-ledger.mjs` | 纯账本离线回归：配置、unknown、幂等、阈值审计、委派、活跃时间、失败指纹、collect、归因、进展、requirement、reset 与 dispose，全绿（fail 0、exit 0） |
-| `node plugins/dispatch-protocol/test-budget-runtime.mjs` | 阶段 1 适配离线回归：默认 observe、宿主事件映射、`/dispatch-budget`、无新增工具 / 消息 / guard、降级、卸载与诊断文件，全绿（fail 0、exit 0） |
 | `node plugins/dispatch-protocol/scripts/docs-check.mjs` | 无参扫仓库根，`fail=0`，exit 0 |
 | `node plugins/dispatch-protocol/scripts/check-anchors.mjs` | 无参扫 `README.md` 与 `plugins/*/README.md`，`fail=0`，exit 0 |
 | `node plugins/dispatch-protocol/scripts/docs-check.mjs --self-test` | `fail=0`，exit 0 |
@@ -390,8 +307,6 @@ dsh plugin --profile desktop add "https://github.com/huip1830-debug/dsh-extensio
 机器判不了「这句话与它引用的代码是否一致」，所以文档批要交「断言 → 代码位置」表：表空（纯措辞 / 格式 / 排版）→ docs-check 绿即收口；表非空 → 派 1 次有界只读评审。`AGENTS.md` 与 `docs/agent/*` 属注入面，断言表强制非空。
 
 真机口径另走临时 profile：`dsh plugin --profile <临时profile> add "link:<仓库根>/plugins/dispatch-protocol"`；无标记项目应看到 `auto` 提级提示，写 `{"mode":"full"}` 的项目再 headless 问系统提示词「派发纪律」里的六条，模型应逐条复述。
-
-0.31.0 的阶段 1 新回归拆为两份独立文件：`test-budget-ledger.mjs` 覆盖纯账本归约，`test-budget-runtime.mjs` 覆盖宿主适配、用户命令、降级与诊断。唯一集成入口 `node plugins/dispatch-protocol/test.mjs` 在文件头用两行 side-effect import 同时引入它们，因此一次运行覆盖旧测试与两份新测试；旧测试断言未改。两份文件也可用上表命令单独运行。离线回归只证明纯逻辑与假宿主契约；阶段 1 的 stock / 真机验收按上面的真机口径另行执行并记录实际结果，不能用离线结果替代，本文不预写其通过结论或计数。
 
 ### 0.30.0 最终验收记录
 
@@ -433,10 +348,6 @@ dsh plugin --profile desktop add "https://github.com/huip1830-debug/dsh-extensio
 - **profile 插件不支持热加载**：装完必须重启 DSH；`dsh plugin update` 失败可能留下半残目录（被打开的子目录进入 delete-pending），只能重启 Windows 清——先完全退出 DSH 再 update。
 - **两处钉路换路由要改两处**：只读评审的 `tool-subagent-readonly.agentOptions` 与 spike 的 `tool-subagent-spike.agentOptions` 各写一份；两者不一致只剩运维统一性问题，`verify-install.mjs` 的 `route-coverage` 项只 WARN。子代理默认路由的真相源是官方「子智能体」设置的 `defaultModel`：model-pin 0.6.0 起顶层 `provider` / `model` 被运行时忽略，`verify-install.mjs` 对旧字段只给一条退役提示，**不要求保留、也不拿它做一致性基准**。
 - **spike 的 read-only 沙箱写不了临时文件**：见「readonlySandbox」节的已知坑；用内联命令或 stdout 回传，确需落盘走 profile 覆盖 `mode: workspace-write`。
-- **预算数字是 observed-only 观察账本，不是完整账单**：只统计插件加载后宿主提交且可见的事件；加载前历史、出进程叶子、绕过事件管线的直接调用都看不到，注册时不枚举现存 Agent、不订阅 agent/created、不预热缓存，仅在真实事件上惰性解析并缓存 root。缺失的 usage 是 `unknown` 而不是零，`observedSubtotal` 只是已观测到的 known 小计；`totalTokens` 独立展示，不补四桶也不评估阈值。墙钟含人类离开时间，`agentActiveSum` 不能冒充墙钟；归因和进展只认显式证据。账本在内存里，重启、卸载或关闭即丢，不能把它当持久账单或全局硬上限。
-- **阶段 1 没有提醒、拦截或熔断**：`observe` 的 `thresholds.reached` / `exceeded` / `audit`、`failures.consecutive`、`collect.timeoutStreak` 都只是观察记录，到了 50% / 80% / 100% 或同一失败反复出现，也不会发消息、拒绝新增委派、注册预算 guard、取消子代理或签发探测许可。`remind` / `enforce` / `breaker` / `wouldReject` 属阶段 2，没有配置项或开关；写 `mode: remind` / `mode: enforce` / `breaker` 会在加载期报错，不要照其它工具的习惯把它们写进 profile。
-- **预算默认不落盘，`diagnostics: true` 只写系统临时目录**：默认 `budget.diagnostics: false` 时事件、`reset`、`bind` 与卸载都不会创建预算文件，账本只在内存；开启后只追加 `os.tmpdir()` 下的 `dispatch-protocol-budget-diagnostics.jsonl`，内容是生命周期、显式干预和降级诊断，不是逐事件账本或 token 流水，卸载也不会删除该临时文件。写失败只 warn 一次并保留内存，不会回落写 cwd；它与顶层 `log` 的决定日志、`dispatch/runs/` 回合观测行是三套独立产物。
-- **collect 超时与取消要靠显式证据，不猜文本**：`dispatch_collect` 的 `timeoutStreak` 只由明确超时证据递增，普通失败、无状态标记的纯文本、其它工具都不改变它；取消 / 策略拒绝只认结构化标记、已知错误类名或本插件守卫的固定拦截前缀，普通输出写着 timeout / cancelled 不会被当成超时或取消。`read` / `wait_agent` / `job_output` / `dispatch_collect` 的失败也不进真实失败指纹。完整口径见「工具结果、取消与 collect 的纯文本边界」。
 
 ## 回滚
 
@@ -444,8 +355,6 @@ dsh plugin --profile desktop add "https://github.com/huip1830-debug/dsh-extensio
 - 只回滚 0.29.0 的整波收集：在 profile 的 `cordis.patch.yml` 给 `dispatch-protocol` 行的 `config` 加 `waveWait: { enabled: false }`（`config` 整体替换，抄全 `enabled`、`order`、`writePolicy`、`checkpoint` 等字段），重启 DSH 后 `dispatch_collect` 隐藏、`wait_agent` 保留，回到 0.28.0 的等待行为；规则段仍含等待条款，但工具不可用时按规则直接结束回合等完成事件。0.30.0 的 executor 独立于此开关，仍继续工作。
 - 只回滚 0.30.0 的动态 executor 可见性与角色 deny：在 profile 的 `cordis.patch.yml` 给 `dispatch-protocol` 行的 `config` 加 `executor: { enabled: false }`（`config` 整体替换，抄全 `enabled`、`order`、`writePolicy`、`checkpoint`、`waveWait` 等字段），重启 DSH 后 `subagent_exec` 对所有 Agent 隐藏、三类动态角色 deny 撤销，阶段 A 的 `waveWait` / `dispatch_collect` / `wait_agent` 行为保留。**它不撤销** 三类 preset 的静态 `tool-registry-native.allow`，所以 readonly / spike 仍没有 CUA / 委派 / workflow 面，不是完整恢复 0.29 角色工具面。把 `enabled` 恢复为 `true` 即重新启用动态层。
 - 只回滚 0.30.0 的只读 / spike 收紧（含静态 native allow 与动态角色 deny）：`executor.enabled: false` 只撤销动态角色 deny 并隐藏 `subagent_exec`，不会撤销 preset 的静态 `tool-registry-native.allow`；要让 readonly / spike 恢复 0.29 的 CUA / 委派工具面，必须退到 `0.29.0` 安装副本（0.29 没有 native allow、`subagent_exec` / `dispatch-executor` 与动态角色 deny）。若只需撤销动态层而保留静态窄面，用上一项的 `executor.enabled: false`。
-- 只回滚 0.31.0 的预算观测：在 profile 的 `cordis.patch.yml` 给 `dispatch-protocol` 行的 `config` 加上 `budget: { enabled: false }`，并抄全其它字段（`config` 整体替换，不深合并；默认的 `enabled`、`order`、`writePolicy`、`checkpoint`、`waveWait`、`executor` 等都要保留，完整预算形状见 `cordis.patch.yml` 的注释示例）。重启 DSH 后不注册任何预算监听、命令或诊断，也不做预算能力探测或告警；提示词、四档、写入守卫、检查点、`waveWait`、`executor` 与观测行照常工作。内存账本随重启消失；把 `enabled` 改回 `true` 再重启即重新启用观测，默认不落盘，无需清理业务项目数据。
-- 从 0.31.0 退回 0.30.0：用 0.30.0 对应旧提交的 Git 地址重新安装（本仓库不发 npm 包）；0.30.0 没有预算账本、预算诊断与 `/dispatch-budget`，观测功能随降级一起消失，建议同时从 profile 手写的 `config` 中删掉 `budget` 字段，避免留下旧版本不读取的死配置。默认账本只在内存，没有用户数据要迁移；曾显式开启 `budget.diagnostics` 的临时 JSONL 位于系统临时目录且卸载不删除，可按需手动清理。回滚后确认 `/dispatch-budget` 不再存在，原有 executor 与 `dispatch_collect` 行为仍正常。
 - 只退只读评审：给 `preset-dispatch-readonly` / `tool-subagent-readonly` 两行加 `disabled: true`；单关沙箱收窄用 `readonlySandbox: { enabled: false }`。
 - 停用 spike：profile 同 id 覆盖 `tool-subagent-spike` 与 `preset-dispatch-spike` 两段各加 `disabled: true`（或删除这两段覆盖行退回 bundle 默认）。
 - 退到旧版本（含 0.28.0）：用对应旧提交的 Git 地址重新安装（本仓库不发 npm 包）；旧配置里的 `gates` 段要先删掉，否则加载期报错。从 0.29.0 退回 0.28.0 时，旧版本不识别 `waveWait`，建议同时从 profile 的 `config` 中删掉该字段；回滚后应确认根代理的 `wait_agent` 重新可见、`dispatch_collect` 消失。
@@ -457,7 +366,6 @@ dsh plugin --profile desktop add "https://github.com/huip1830-debug/dsh-extensio
 
 | 版本 | 要点 |
 |---|---|
-| `0.31.0` | 多代理预算治理阶段 1：默认 `budget.enabled: true`、`budget.mode: observe`，每个 root 会话树一本纯内存只读账本，纯账本归约与宿主适配拆在 `lib/budget-ledger.mjs`、`lib/budget-runtime.mjs`，`plugin.mjs#registerBudget` 薄注册；四桶 token 各自 `known` / `unknown` 且不补零，`totalTokens` 独立不评阈值，`effectiveSteps` 与 `attempts` 分开，委派 started / completed / errored / aborted 分开，墙钟、根活跃与活跃和分列，失败指纹与合法重复读取分开，collect 连续超时只认明确证据，归因与进展只认显式标记，阈值只在 `reached` / `exceeded` / `audit` 留观察记录。新增人类命令 `/dispatch-budget`：无参可读文本、`json`、`reset <原因>` 仅重置当前 root 并开新 epoch、`bind <requirement-id>` 仅显式绑定并只对之后事件生效；命令只返回用户回执，不发模型消息。默认不新增模型工具 / 预设、不改提示词、不提醒、不拦截、不取消、不落盘；`budget.enabled:false` 全部不注册，`budget.diagnostics:true` 才写系统 tmpdir 下插件命名 JSONL 且失败只 warn 保内存。配置校验覆盖 `enabled` / `mode` / `limits.*` / `thresholds` / `diagnostics` 并在加载期报可读错误；`remind` / `enforce` / `breaker` 属阶段 2，未实现且不可配置。包与 lock 根版本升 `0.31.0`，`files` 加入独立回归文件，`test.mjs` 以两行 side-effect import 接入同一集成入口；无新依赖。阶段 1 的 stock / 真机验收不在此条宣称通过，实际结果以发布记录为准。 |
 | `0.30.0` | 精简执行角色（阶段 B）：新增唯一 insert `preset-dispatch-executor` + `tool-subagent-exec`（stock 组合、官方条件 shell、persona `NEEDS_CONTEXT` / `send_message`、compaction / pruner、五字段无 `agentOptions` / 钉路）；`subagent_exec` 只给 `executor.enabled` + `full` 的精确 live 根代理，其它 Agent 默认 `restrict({ deny: ['subagent_exec'] })`，`rootOf` 不可用保持隐藏并记 `unavailable`，`restrict` 不可用 fail-open 并 warn / `unavailable` 去重；`dispatch-readonly` / `dispatch-spike` / `dispatch-executor` 在 full 子代理上按结构 preset 叠加动态角色 deny（readonly / spike 移除 CUA 与委派 / workflow，executor 移除全部非执行工具，不 deny 必需工具 / `send_message` / `job_*` / `bash` / `pwsh`）；`dispatch-spike` shell 改官方条件；规则 1 补普通批 `subagent_exec` 与特殊能力回退 `subagent` + `standard`，`AUTO_TEXT` 与自定义 `rules` 不变；默认 delegation 名单加 `subagent_exec`，观测行新增 `executorDelegations`（与 `delegations` 双计、失败也计、不计 collect，旧行未记录）；`executor.enabled` 与 `waveWait.enabled` 独立可回滚。2026-12-19 按用户指示「按照 dsh 最佳实践」修订：三类 preset 直接层首项各声明唯一官方 `tool-registry-native`（`@deepseek-ai/dsh-tool-registry-native`），静态 `config.allow` 为 `READONLY_NATIVE_ALLOW` / `SPIKE_NATIVE_ALLOW` / `EXECUTOR_NATIVE_ALLOW`，过滤 own + inherited 工具声明与执行；CUA 与未列工具在 preset root 层消失、调用 `UNKNOWN_TOOL`；动态角色 deny 保留为 inherited 防御；readonly / spike 静态窄面在 `auto` / `off` / `shadow` 与 `executor.enabled:false` 下仍生效，`executor.enabled:false` 只隐藏 `subagent_exec` / 撤动态 deny / 保留 `waveWait`，完整恢复 0.29 旧角色须退版本；`verify-install` 新增 `readonly-spike-roots` 并把 native root / 精确 allow 纳入 `executor-bundle`，无新依赖 / UI 文案或 locale 键。最终验收（提交 `1ec19bb`）：离线 197/197、docs-check / check-anchors `fail=0`、独立 native 修订评审 PASS、安装 verify 17 文件与 `executor-bundle` / `readonly-spike-roots` PASS；核心 stock 111/111（executor 13 工具 / 10919 B、readonly 4 / 2284 B、spike 5 / 5792 B、standard 36 / 40906 B，原样本对照 41539 B），CUA 探针 `UNKNOWN_TOOL`；强路由 45/45（负向 allowlist 未做）；回滚 / 静态 42/42（profile patch 逐字节恢复、临时 Host 停止）；Windows 实测 `pwsh`，Linux 仅官方条件 / 离线验证。 |
 | `0.29.0` | 整波收集（阶段 A）：`full` 根代理新增 `dispatch_collect`（`waveWait.enabled` 默认 `true`），同一波委派一次收集；等待当前子代理树、用户 / 子代理消息提前返回，默认 15 分钟，超时不取消子代理；正常生效时隐藏根代理 `wait_agent`，缺 `subagents` / `waitForTreeWork` / `restrict` 等能力严格降级为旧行为（不暴露 collect、保留 `wait_agent`）。`auto` / `off` / `shadow` 与子代理不变，`AUTO_TEXT` 与自定义 `rules` 不被覆写，无新增 UI 文案或 locale 键。观测行新增 `waitCalls` / `collectCalls`，决定日志只记 `wave-wait` 的 `applied` / `restored` / `unavailable` 状态迁移。 |
 | `0.28.0` | 版本声明收紧为 `>=0.3.0-rc.1`：`engines.dsh` 与 `@deepseek-ai/dsh-tools` 的 peer 改为 `>=`，devDependency 保持 `^0.3.0-rc.1`，lockfile 由 npm 重算、依赖版本不变。删除只为 0.2 宿主存在的回退：会话工作目录与创建时间只读 `session.header.cwd` / `session.header.createdAt`（不再回退顶层字段，不升级成 effective 目录），宿主缺 `ctx.tools.include` 时改为在同一 `try/catch` 内 warn 一次并只放弃升级工具。行为在 `0.3.0-rc.1` 上不变。 |
