@@ -1,7 +1,7 @@
 # full 档结构性降本：整波收集与执行角色工具面
 
 > 日期：2026-12-18（2026-12-19 按用户指示「按照 dsh 最佳实践」修订）
-> 状态：阶段 A（`0.29.0`）已完成离线回归、stock / 真机验收并闭合；阶段 B（`0.30.0`）运行面、核验器与测试已实现并经集成 / 独立终评，stock 实测发现 CUA own-scope 绕过 `restrict` 后，2026-12-19 按用户指示采用官方 `tool-registry-native` 静态 allow 修订（见 §5.3、§11）。修订后的 stock / 真机重验尚未执行，本文不宣称修订后 stock 已通过。
+> 状态：阶段 A（`0.29.0`）已完成离线回归、stock / 真机验收并闭合；阶段 B（`0.30.0`）已完成实现、官方 `tool-registry-native` 静态 allow 修订（2026-12-19 用户指示「按照 dsh 最佳实践」）、独立评审与最终 stock / 真机验收。最终代码提交 `1ec19bb`（后续仅本文档批）；离线 197/197、docs-check / check-anchors `fail=0`、独立 native 修订评审 PASS、安装核验 17 文件与 `executor-bundle` / `readonly-spike-roots` 全 PASS；核心 stock 111/111、强路由 45/45、回滚 / 静态档位 42/42；所有临时 Host 已停止。结果与边界见 §7.4 / §11，不承诺固定百分比。
 > 基线：dispatch-protocol `0.28.0`；实测宿主 DSH `0.3.0-rc.4`。
 > 范围裁决：本次只优化 `full` 的提示词 / 等待机制；`balanced` 中间档是后续独立项目。两个机制分阶段交付，分别测试、验收与回滚；阶段 B 的 2026-12-19 native allow 修订属于同一 `0.30.0` 行为主题，不另起版本。
 
@@ -87,7 +87,7 @@
 | A | `0.29.0` | 整波收集 `dispatch_collect` + `full` 根代理隐藏 `wait_agent` | `waveWait.enabled: false` |
 | B | `0.30.0` | `dispatch-executor` / `subagent_exec` + 三类 dispatch preset 官方 `tool-registry-native.allow` 静态白名单与动态角色 deny（inherited 防御） | `executor.enabled: false`（只隐藏 `subagent_exec`、撤动态角色 deny、保留 `waveWait`；不恢复 0.29 readonly / spike 的 CUA / 委派面；完整恢复旧角色须退 `0.29.0`） |
 
-阶段 A 已按本协议完成离线回归、stock 冒烟与真机波次验收并闭合。阶段 B 首次集成与独立终评通过后，stock 实测发现 CUA own-scope 不受 `restrict` 过滤；2026-12-19 按用户指示修订为官方 native allow（§5.3 / §11）。修订后的全量集成、独立评审与 stock / 真机重验由主控另行执行并留存记录，本文不预写通过结论。
+阶段 A 已按本协议完成离线回归、stock 冒烟与真机波次验收并闭合。阶段 B 首次集成与独立终评通过后，stock 实测发现 CUA own-scope 不受 `restrict` 过滤；2026-12-19 按用户指示修订为官方 native allow（§5.3 / §11），随后完成最终离线、独立评审与 stock / 真机验收（最终代码提交 `1ec19bb`，结果见 §7.4 / §11）。两类机制仍按原定开关独立回滚，阶段 B 的静态 native allow 语义与回滚边界不变。
 
 ## 4. 阶段 A：整波收集
 
@@ -274,6 +274,8 @@ preset 使用 stock 自带插件组合，保留：
 
 旧观测行没有这些字段，分析时按“未记录”而不是证明为零。观测只用于验收，不回读、不提醒、不改变下一步动作。
 
+**观测已知边界（阶段 A 交互发现）**：`dispatch_collect` 所在回合被 abort 时，宿主 `agent/turn-stopping` 可能不触发，因此该回合在 `dispatch/runs/` 中可能没有观测行；缺行不能证明本回合 `waitCalls` / `collectCalls` 为 0。交互取消行为本身与 child 完成通知已验收；这里只把它记录为已知观测边界，不表示代码已修复。
+
 决定日志只记录机制 applied / restored / unavailable 的一次性状态迁移，不记录每次等待内容。宿主 `request/header` 仍是实际工具名与 schema 大小的真相源；插件不自行估算账单。
 
 阶段验收报告分别列出：主控步数、等待 / 收集次数、工具 schema 字节数、子代理真实工作是否完成、评审与集成是否保留。不用单次会话的总 token 降幅作为唯一通过条件。
@@ -314,14 +316,15 @@ preset 使用 stock 自带插件组合，保留：
 
 ### 7.4 阶段 B stock / 真机
 
-> 本节是待执行验收条目；2026-12-19 native allow 修订后尚未重验，不预写新的 schema 数字或 stock 通过结论。
+> 本节记录 2026-12-19 native allow 修订后的最终验收结果：最终代码提交 `1ec19bb`（后续仅本文档批）；离线测试 197/197、docs-check / check-anchors `fail=0`、独立 native 修订评审 PASS；安装副本 17 个文件及 `executor-bundle` / `readonly-spike-roots` 全 PASS；所有临时 Host 已停止。只记录已执行事项，不承诺固定百分比；可选负向 allowlist 未做；Linux 仅验证官方平台条件表达式与离线测试，未宣称 Linux 真机 header。
 
-1. 用 `subagent_exec` 完成一次真实小文件修改与窄测试，最终正文自动回传。
-2. 检查 executor / readonly / spike 实际 `request/header`：所需工具齐全且无 CUA、委派、workflow 等未列工具；记录 schema 字节数并与同 profile 的 `standard` 对照，待重验记录。
-3. 检查官方 `defaultModel` 被采用；显式路由仍按官方授权规则处理。
-4. 用原 `subagent` + `standard` 启动特殊能力批，确认回退通道未被禁用。
-5. readonly / spike / executor 各启动一次，确认 native allow 过滤 own + inherited：CUA 与未列工具不出现在实际 header，调用返回 `UNKNOWN_TOOL`；spike 在当前平台恰好一种 shell；动态 role deny 作为 inherited 防御仍生效。检查 `auto` / `off` / `shadow` 与 `executor.enabled:false` 下 readonly / spike 静态窄面仍生效；CUA 独立 prompt guidance 可能仍有残留，判据是实际 header 与 `UNKNOWN_TOOL`。
-6. gated 变更仍使用 `subagent_readonly` 终评，主控仍跑集成命令并留存退出码。
+1. 用 `subagent_exec` 完成一次真实小文件修改与窄断言测试，root 集成命令 exit 0，最终正文自动回传。
+2. 核心 stock 验收 111/111：executor `request/header` 13 工具 / 10919 B；readonly 4 工具 / 2284 B；spike 5 工具 / 5792 B；standard 36 工具 / 40906 B；原样本对照 41539 B。三类 dispatch 角色 header 均无 `cua_run_code` / 未列工具，CUA 探针返回 `UNKNOWN_TOOL`；standard 上 `cordis_inspect` 仍可用。
+3. 强路由验收 45/45：root 使用 flash；无参 executor child 以 v4-pro `completed`，证明采用官方 `defaultModel`；显式 flash 覆盖 PASS；可选负向 allowlist 未做。
+4. 原 `subagent` + `standard` 回退通道保持可用（`cordis_inspect` 在 standard 可用）。
+5. readonly / spike / executor 实际 header 工具数与冻结 native allow 一致；Windows 实测得到 `pwsh`（恰好一种 shell）；Linux 只验证官方平台条件表达式与离线测试，不宣称 Linux 真机 header；动态 role deny 作为 inherited 防御仍生效；CUA 独立 prompt guidance 可能残留，判据是实际 header 与 `UNKNOWN_TOOL`，不宣称 prompt 零残留。
+6. 回滚 / 静态档位验收 42/42：`auto` / `off` / `shadow` 下 readonly 均 4 工具；`executor.enabled:false` 时 full root 有 `dispatch_collect`、无 `subagent_exec` 与 `wait_agent`，readonly / spike 仍为 4 / 5 工具；恢复开关后 `subagent_exec` 与动态角色 deny 恢复；profile patch 逐字节恢复，所有临时 Host 停止。
+7. gated 变更仍使用 `subagent_readonly` 终评，主控仍跑集成命令并留存退出码。
 
 ### 7.5 每阶段集成检查
 
@@ -361,11 +364,11 @@ node plugins/dispatch-protocol/scripts/verify-install.mjs --profile <临时profi
 
 ## 10. 设计冻结结论
 
-本次 frozen scope 是阶段 A 与阶段 B 两项结构优化：阶段 A 的 collect 可见性与等待改进仅作用于 full 根代理，阶段 A 已验收闭合；阶段 B 的 `subagent_exec` 可见性仍只给 `executor.enabled` + full 精确 live root，但其三类 dispatch preset 的官方 `tool-registry-native.allow` 是静态 preset 属性，在 auto/off/shadow 与 `executor.enabled:false` 下同样约束 readonly / spike 工具面。默认 auto 的提示词、提级与升级语义不变，balanced 不在本版。质量保障的数量与责任不因优化减少。2026-12-19 按用户指示对阶段 B 做官方 native allow 修订（§5.3 / §11）；修订后的全量集成、独立评审与 stock / 真机重验以主控记录为准，本文不宣称修订后 stock 已通过。
+本次 frozen scope 是阶段 A 与阶段 B 两项结构优化：阶段 A 的 collect 可见性与等待改进仅作用于 full 根代理，阶段 A 已验收闭合；阶段 B 的 `subagent_exec` 可见性仍只给 `executor.enabled` + full 精确 live root，但其三类 dispatch preset 的官方 `tool-registry-native.allow` 是静态 preset 属性，在 auto/off/shadow 与 `executor.enabled:false` 下同样约束 readonly / spike 工具面。默认 auto 的提示词、提级与升级语义不变，balanced 不在本版。质量保障的数量与责任不因优化减少。2026-12-19 按用户指示对阶段 B 做官方 native allow 修订（§5.3 / §11），并已完成最终验收：最终代码提交 `1ec19bb`（后续仅文档批），离线 197/197、docs-check / check-anchors `fail=0`、独立评审 PASS、核心 stock 111/111、强路由 45/45、回滚 / 静态档位 42/42；所有临时 Host 已停止。可选负向 allowlist 未做；Linux 仅验证官方条件与离线测试，未宣称 Linux 真机 header；不承诺固定百分比。
 
 ## 11. 2026-12-19 用户指示修订：官方 native allow
 
 - **触发与根因**：0.30.0 首次 stock 实测中，readonly / spike / executor 的 `request/header` 仍携带 `cua_run_code`。根因是 `dsh-cua` 在各 Agent own scope include 私有 PTC registry（`dsh-cua/src/tool-registration.ts:108-139`），而 `ToolsService` restrictions 只过滤 inherited 工具（`dsh-tools/src/index.ts:305-319,347-360`），因此原 Agent 级 role deny 无法隐藏 own-scope CUA。
 - **用户指示**：2026-12-19「按照 dsh 最佳实践」。采用官方 Chat preset 先例（`dsh-web-app/presets/chat.patch.yml:23-26`）：`dispatch-readonly` / `dispatch-spike` / `dispatch-executor` 的 `plugins:` 直接层首项各声明唯一 `tool-registry-native`（`@deepseek-ai/dsh-tool-registry-native`），`config.allow` 分别精确为冻结名单 `READONLY_NATIVE_ALLOW`（`read` / `read_image` / `glob` / `grep`）、`SPIKE_NATIVE_ALLOW`（再加 `bash` / `pwsh`）、`EXECUTOR_NATIVE_ALLOW`（`EXECUTOR_REQUIRED_TOOLS` + `bash` / `pwsh`）。官方平台条件仍保证 spike / executor 当前平台恰好一种 shell；`bash` / `pwsh` 同时出现在 allow 中不代表同时提供。
 - **语义**：`tool-registry-native.allow` 静态过滤 own + inherited 工具的声明与执行；CUA 与所有未列工具（委派 / workflow / 目标定时 / 插件管理 / Web / ask-user / present / `cordis_inspect` 等）在 preset root 层消失，实际调用返回 `UNKNOWN_TOOL`。动态角色 deny 保留，仅在 `executor.enabled` + full + origin=subagent + 结构 preset 命中时叠加为 inherited 防御。readonly / spike 的静态窄工具面在 `auto` / `off` / `shadow` 与 `executor.enabled:false` 下仍生效；`executor.enabled:false` 只隐藏 `subagent_exec`、撤销动态角色 deny、保留阶段 A `waveWait`，不恢复 0.29 的 CUA / 委派面；完整恢复 0.29 三类角色工具面须退回 `0.29.0`。CUA 独立 prompt guidance 可能仍有残留，判据是实际 `request/header` 与调用结果 `UNKNOWN_TOOL`，不宣称 prompt 零残留。
-- **核验与状态**：`lib/executor.mjs` 新增 `READONLY_NATIVE_ALLOW` / `SPIKE_NATIVE_ALLOW` / `EXECUTOR_NATIVE_ALLOW` 三个导出（原六导出与名单不变）；`cordis.patch.yml` 三处直接层 native root；`verify-install.mjs` 的 `executor-bundle` 核 executor native root / name / 精确 allow / direct 层唯一，新增 `assessReadonlySpikeRoots(lines)` 与 `checkReadonlySpikeRoots` 单项 `readonly-spike-roots` 核 readonly / spike。修订后的全量集成、独立评审与 stock / 真机重验由主控另行记录，本文不预写新的 schema 数字、不宣称修订后 stock 已通过。
+- **核验与最终结果**：`lib/executor.mjs` 新增 `READONLY_NATIVE_ALLOW` / `SPIKE_NATIVE_ALLOW` / `EXECUTOR_NATIVE_ALLOW` 三个导出（原六导出与名单不变）；`cordis.patch.yml` 三处直接层 native root；`verify-install.mjs` 的 `executor-bundle` 核 executor native root / name / 精确 allow / direct 层唯一，新增 `assessReadonlySpikeRoots(lines)` 与 `checkReadonlySpikeRoots` 单项 `readonly-spike-roots` 核 readonly / spike。最终代码提交 `1ec19bb`（后续仅本文档批）验收：离线 197/197、docs-check / check-anchors `fail=0`、独立 native 修订评审 PASS、安装 verify 17 文件与 `executor-bundle` / `readonly-spike-roots` 全 PASS；核心 stock 111/111（executor 13 工具 / 10919 B、readonly 4 / 2284 B、spike 5 / 5792 B、standard 36 / 40906 B，原样本对照 41539 B），executor 真实写文件 + 窄测试 / root 集成 exit 0 且正文自动回传，CUA 探针 `UNKNOWN_TOOL`，standard `cordis_inspect` 可用；强路由 45/45（root flash、无参 executor child v4-pro completed 证明 defaultModel、显式 flash 覆盖 PASS），可选负向 allowlist 未做；回滚 / 静态档位 42/42（auto/off/shadow readonly 均 4 工具，executor=false full root 有 collect 无 exec/wait，readonly/spike 仍 4/5，恢复后 exec 与动态 role 恢复，profile patch 逐字节恢复），所有临时 Host 停止；Windows 实测 pwsh，Linux 仅验证官方条件与离线测试，不宣称 Linux 真机 header。
