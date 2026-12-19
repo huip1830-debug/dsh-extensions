@@ -1,6 +1,6 @@
 # dispatch-protocol
 
-把「派发纪律」注入 DSH 系统提示词：`full` 档下主控只做控制面、执行面一律派发、契约先冻结，并在工具边界拦住越界写入；默认 `auto` 只注入一段提级提示，由用户确认后再升档。
+把「派发纪律」注入 DSH 系统提示词：`full` 档下主控只做控制面、执行面一律派发、契约先冻结，并在工具边界拦住越界写入；默认 `auto` 只注入一段提级提示，由用户确认后再升档。0.29.0 起 `full` 根代理用 `dispatch_collect` 一次收齐同一波子代理，正常生效时不再逐个调用 `wait_agent` 等待。
 
 ## 适用场景
 
@@ -43,13 +43,15 @@ dsh plugin --profile desktop add "https://github.com/huip1830-debug/dsh-extensio
 
 装完在插件页启用，**完全退出并重启 DSH**（profile 层插件不支持热加载），再**新开会话**。升级 = 同地址重装，或 `dsh plugin --profile desktop update dispatch-protocol`；卸载 = 插件页移除，或 `dsh plugin --profile desktop remove dispatch-protocol`。
 
-改默认值：在 profile 的 `cordis.patch.yml` 用同 id 覆盖；`config` 整体替换，不深合并，手写时抄全字段。
+改默认值：在 profile 的 `cordis.patch.yml` 用同 id 覆盖；`config` 整体替换，不深合并，手写时抄全字段——只写 `waveWait: { enabled: false }` 会让未抄的 `writePolicy`、`checkpoint`、`order` 等字段回到内置默认值。
 
 **从 0.24.x 升级到 0.25.0**：spike 从「普通 `subagent` + label 前缀」改成独立工具 `subagent_spike`（`dispatch-spike` preset）。若 profile 覆盖过 `readonlySandbox.presets`，老配置里只有 `dispatch-readonly`，spike **不会被收窄**（fail-open，继承父沙箱）——在覆盖里自行加上 `dispatch-spike`；`verify-install.mjs` 的 `presets-override` 项会 WARN 提醒。model-pin 的 `roles` 表已退役，两插件不再共享任何 label 前缀约定。`subagent_spike` 只在新会话可派发（纪律文本按会话冻结，旧会话行为不变）。
 
 **从 0.26.0 升级到 0.27.0**：`engines.dsh` 门要求 DSH `^0.3.0-rc.1`，更旧的 DSH 会在加载前拒绝本插件而不是运行期断裂；升级顺序是先升级 DSH，再更新插件并**完全退出重启**。升级工具的可见性改用宿主 `AgentToolRegistry`（`@deepseek-ai/dsh-tools/pipeline`）：不再使用已被移除的 `ctx.tools.register(definition, { when })`，可见性从「加载时一次性判定」变成按 Agent 刷新（加载时的历史 Agent、`agent/created`、preset 切换、`agent/pre-step`、`/dispatch` 与升级工具写档成功）。配置字段与 `/dispatch` 参数没有变化；旧会话在当前步骤已声明的工具表不追改，下一步重新准备时生效。
 
 **从 0.27.0 升级到 0.28.0**：`engines.dsh` 与 `@deepseek-ai/dsh-tools` 的 peer 声明从 `^0.3.0-rc.1` 改为 `>=0.3.0-rc.1`，覆盖 `0.3.0-rc.1` 之后的正式版与 0.4+（`0.2.x` 仍在加载前被拒）；devDependency 保持 `^0.3.0-rc.1` 作为测试基线，lockfile 由 npm 重算、依赖版本不变。同时删除只为 0.2 宿主存在的回退分支：会话工作目录与创建时间只读 `session.header.cwd` / `session.header.createdAt`，不再回退到顶层 `session.cwd` / `session.createdAt`；宿主缺 `ctx.tools.include` 时不再静默跳过，而是在同一 `try/catch` 内 warn 一次并只放弃升级工具。当前实测 `0.3.0-rc.1`，行为不变（该宿主本来就只在 header 暴露这两个字段）；配置字段与 `/dispatch` 参数无变化。
+
+**从 0.28.0 升级到 0.29.0**：`full` 项目新增整波收集工具 `dispatch_collect`（`waveWait.enabled` 默认 `true`），只给精确的 live 根代理；它等待当前子代理树全部收尾、用户 / 子代理消息到来或等待预算到期，默认 15 分钟（900000 ms），超时不会取消子代理。正常生效时根代理的 `wait_agent` 被隐藏；缺少 `subagents`、`rootOf`、`waitForTreeWork`、Agent 级 `tools.restrict` 或 collect 注册 / include 失败时严格降级为旧行为：不暴露 `dispatch_collect`、保留 `wait_agent`。`auto` / `off` / `shadow` 与子代理的工具面不变。`AUTO_TEXT` 逐字节不变，自定义 `rules` 不被覆写，不新增 UI 文案或 locale 键。观测行新增 `waitCalls` / `collectCalls`；决定日志只记 `wave-wait` 的 `applied` / `restored` / `unavailable` 状态迁移。工具面按 Agent 刷新，已经 capture 的步骤不追改，从下一步生效；宿主先撤回已声明的工具时旧调用可能返回 `UNKNOWN_TOOL`。
 
 ## 四档与项目策略
 
@@ -59,6 +61,8 @@ dsh plugin --profile desktop add "https://github.com/huip1830-debug/dsh-extensio
 | `auto`（默认） | 根代理注入提级提示，子代理为空 | 放行，不写日志 | 不投递 | 不写 |
 | `shadow` | 注入全文 | 判定照跑，只记不拦 | 照常 | 照常 |
 | `full` | 注入全文 | 照常拦 | 照常 | 照常 |
+
+`full` 档的根代理在能力齐全时额外获得 `dispatch_collect` 并隐藏 `wait_agent`（见「整波收集」）；`off` / `auto` / `shadow` 与子代理的等待工具不变。
 
 **切档入口**（读写同一个标记文件 `dispatch/protocol.json`）：
 
@@ -88,12 +92,14 @@ dsh plugin --profile desktop add "https://github.com/huip1830-debug/dsh-extensio
 
 1. **主控只做控制面，不做执行面**——七类动作之外一律派发；用户显式要求主控亲做时，先写 `dispatch/override.json`。
 2. **执行类派发必须自包含**——现状、白名单、唯一一条窄验证、预算、输出格式缺一不可，派发即冻结。
-3. **验收与等待**——执行性验证只付一次：窄验证归子代理、集成命令归派发方，派发后等完成事件。
+3. **验收与等待**——执行性验证只付一次：窄验证归子代理、集成命令归派发方；同一波独立委派一起发出，只剩等待时调用一次 `dispatch_collect`，工具不可用时直接结束回合等完成事件，即使降级恢复 `wait_agent` 也不用它或 shell sleep 连续轮询。
 4. **评审只审变更集，不审仓库**——输入是本批白名单并集的 diff，不是工作区快照。
 5. **提交权归派发方**——子代理不得 commit / push / reset / clean，除非派发中显式授权；提交前不得整目录清理 `dispatch/`（`protocol.json` 是项目激活文件，删了即回 auto）。
 6. **并行只读，互斥并行写**——白名单按文件 / 模块互斥，契约在派发前定死，不得并发跑共享产物的全量构建。
 
 收口段（`DEFAULT_FOOTER`）回答「谁来做、什么可以直接做、怎么判级」：产出物归属、交付通道按风险缩放、循环批与 `NEEDS_DECISION`、外部未知先派只读 spike、对称预算。规则细则以 `lib/config.mjs` 为准。
+
+`AUTO_TEXT` 逐字节不变，自定义 `rules` 不被覆写；默认规则第 3 条与 `business` 预设第 3 条写入同一等待纪律，`dispatch_collect` 的工具 description 自身说明使用时机，不依赖默认规则才可用。
 
 ## 机制
 
@@ -105,8 +111,34 @@ dsh plugin --profile desktop add "https://github.com/huip1830-debug/dsh-extensio
 | 文档校验 | `scripts/docs-check.mjs`，只判语法 / 围栏 / 表格列数 / 相对链接 / 配置表键名 | 不拦 |
 | 项目级开关 | 每个工具调用 / 回合收尾按会话 cwd 实时读标记文件（`lib/project.mjs#readProjectPolicy`） | 按项目分四档 |
 | 升级工具 | `dispatch_upgrade_full`，只在「根代理 + 当前 `auto`」可见；宿主 `AgentToolRegistry` + `ctx.tools.include` 按 Agent 维护集合（`plugin.mjs#registerUpgradeTool`、`plugin.mjs#upgradeVisibility`） | 不拦：用户确认后把 `mode` 写成 `full` |
+| 整波收集 | `dispatch_collect` 只给能力齐全的 `full` 根代理；独立 `AgentToolRegistry` 持有可见性，生效时经 Agent 级 `tools.restrict` 隐藏 `wait_agent`，等待状态机在 `lib/wave-wait.mjs#runWaveWait`（`plugin.mjs#registerWaveWait`） | 不拦：只等待当前树或提前返回消息，不取消子代理 |
 
 收尾只剩完成检查点一个提醒；写入约束不在收尾，而在动作之前。五个收尾状态闸门已删除——它们逐回合复述「刚发生了什么」，实测几乎不改变下一步动作，却每次多一次模型步进与一条消息。
+
+### 整波收集：dispatch_collect
+
+`full` 档的根代理用 `dispatch_collect` 把同一波的等待合成一次，避免逐个 `wait_agent` 反复进入模型。适用时机：
+
+1. 在同一助手消息里发出互相独立的委派，组成一波；
+2. 主控继续做不依赖这些结果的现有工作；
+3. 只剩这一波结果要等时，调用一次 `dispatch_collect`；也可以直接结束回合，由宿主完成通知唤醒（它是降本通道，不是结果送达的唯一机制）。
+
+工具只等待当前根代理的子树，等待范围不按任务名单过滤，同根多个无关波次会一起等；它不接收任务描述、不创建或取消子代理、不执行集成命令、不携带子代理最终正文；完成通知仍由宿主 `@deepseek-ai/dsh-subagent` 的 parent delivery 送达。可选参数 `timeout_ms` 是整数，范围 10000–3600000，默认 900000（15 分钟）；超时只是一次停滞检查点，**不取消子代理**。返回只有 `status`：
+
+| `status` | 含义 | 模型侧下一步 |
+|---|---|---|
+| `settled` | 等待期间当前子代理树的全部工作已收尾 | 统一读取完成通知并验收 |
+| `message` | 用户或子代理消息先到（`source.kind` 为 `user` / `agent-message`） | 先处理消息，不要立即盲目续等 |
+| `timeout` | 达到等待预算，子代理未取消 | 检查一次状态或处理停滞 |
+| `idle` | 调用时没有进行中的树工作 | 读取已有结果或继续现有工作，不重复收集 |
+
+可见性与工具面：
+
+- 仅在 `waveWait.enabled` 为 `true`、项目为 `full`、代理为精确 live 根代理且 `subagents.rootOf` / `waitForTreeWork` 与 Agent 级 `tools.restrict` 等能力齐全时可见；`auto` / `off` / `shadow` 与子代理不可见，也不改变它们原有的 `wait_agent`。
+- 正常生效时，根代理有 `dispatch_collect`、没有 `wait_agent`；只限制本机制安装的那一次 deny，不碰第三方 restriction。切回 `auto` / `off` / `shadow`、关闭 `waveWait` 或卸载插件时恢复 `wait_agent` 并隐藏 `dispatch_collect`。
+- 严格降级：缺少 `subagents`、`rootOf`、`waitForTreeWork`、Agent 级 `tools.restrict`，或 collect 工具注册 / `ctx.tools.include` 失败时，不暴露 `dispatch_collect` 并保留 `wait_agent`，只记去重诊断；不会出现两个等待通道都没有，也不要求用户面对双通道。
+- 刷新沿用既有复合入口（历史 Agent、`agent/created`、preset 选择、`agent/pre-step`、`/dispatch init|mode` 与升级工具写档成功）。已经 capture 的步骤不追改，变化从下一步生效；若宿主先撤回已声明的工具，旧调用可能得到 `UNKNOWN_TOOL`，这是宿主边界。已捕获的 `dispatch_collect` 若仍被分发，切出 `full`、关闭 `waveWait` 或在子代理上执行时会收到清晰的错误，不会在非 `full` 继续等待。
+- 决定日志只记录每 Agent 的 `applied` / `restored` / `unavailable` 状态迁移（按原因去重），不记录每次等待的 `status` 或消息内容。
 
 ### 写入守卫
 
@@ -125,9 +157,9 @@ dsh plugin --profile desktop add "https://github.com/huip1830-debug/dsh-extensio
 
 **完成检查点**：子代理 `subagent/end` 且 `stopReason === 'completed'` 才登记「待验收」，每个子代理只登记一次，失败 / 中止不登记；判定挪到父代理的 `agent/turn-stopping`。父代理已按汇报动过手 → 静默（`handled`）；子代理整个会话零写入 → 静默（`read-only`）；其余投一条 `steer`，同回合多个 pending 合并成波次消息。父代理没有 hook 作用域时回退为 settle 时 `followup`，判定顺序不变。
 
-**回合观测行**：根代理回合只要有写入、`pwsh` 变更或派发（任一非零），收尾时往 `<cwd>/dispatch/runs/<sessionId>.jsonl` 追加一行，含 `time` / `session` / `turn` / `writes` / `files` / `shellWrites` / `failedWrites` / `delegations`；同一 `(session, turn)` 只保留首行。控制面路径的写入不计入；`write` / `edit` 以失败结果为准排除，没有结果照算（回合被打断时不能把写入抹掉）；`pwsh` 命中变更动词才算 `shellWrites`，`git commit` 不计。观测行**不参与判定**，写盘失败静默吞掉（`plugin.mjs#observeTurn`）。
+**回合观测行**：根代理回合只要有写入、`pwsh` 变更、派发或等待 / 收集（`writes` / `shellWrites` / `delegations` / `waitCalls` / `collectCalls` 任一非零），收尾时往 `<cwd>/dispatch/runs/<sessionId>.jsonl` 追加一行，含 `time` / `session` / `turn` / `writes` / `files` / `shellWrites` / `failedWrites` / `delegations` / `waitCalls` / `collectCalls`；同一 `(session, turn)` 只保留首行。`waitCalls` / `collectCalls` 分别统计本回合已提交的 `wait_agent` / `dispatch_collect` 工具调用数（含失败的调用），不计入 `delegations`。旧观测行没有这两个字段，分析时按「未记录」处理，不能当作零。控制面路径的写入不计入；`write` / `edit` 以失败结果为准排除，没有结果照算（回合被打断时不能把写入抹掉）；`pwsh` 命中变更动词才算 `shellWrites`，`git commit` 不计。观测行**不参与判定**，写盘失败静默吞掉（`plugin.mjs#observeTurn`、`lib/tool-calls.mjs#summarizeTurn`）。
 
-**决定日志**：键是顶层 `log`，默认 `%TEMP%\dispatch-protocol-decisions.jsonl`，`false` 时全部不记。checkpoint 每个子代理一行（含 `reason: 'handled' | 'read-only'`）、写入守卫每次判定一行（控制面放行不写）、项目开关与升级切换各记事实，便于事后分辨「没触发」与「触发后被静默」。
+**决定日志**：键是顶层 `log`，默认 `%TEMP%\dispatch-protocol-decisions.jsonl`，`false` 时全部不记。checkpoint 每个子代理一行（含 `reason: 'handled' | 'read-only'`）、写入守卫每次判定一行（控制面放行不写）、项目开关与升级切换各记事实，便于事后分辨「没触发」与「触发后被静默」。整波收集只记每 Agent 的 `wave-wait` 状态迁移 `applied` / `restored` / `unavailable`（按原因去重），不记录每次等待的 `status` 或消息内容，普通等待结果与消息内容不写决定日志。
 
 ### 交接与多会话
 
@@ -196,6 +228,7 @@ dsh plugin --profile desktop add "https://github.com/huip1830-debug/dsh-extensio
 | `log` | `%TEMP%\dispatch-protocol-decisions.jsonl` | checkpoint / 写入守卫 / 沙箱收窄共用的决定日志；`false` 都不记 |
 | `projectSwitch.enabled` | `true` | 项目级开关总闸；`false` 时完全回到旧行为（不读标记文件） |
 | `projectSwitch.path` | `dispatch/protocol.json` | 项目标记文件，cwd 相对 |
+| `waveWait.enabled` | `true` | `full` 根代理是否启用整波收集 `dispatch_collect` 并隐藏 `wait_agent`；`false` 回滚到 0.28.0 的等待行为 |
 | `writePolicy.enabled` | `true` | 是否注册写入守卫（宿主没有 `ctx.tools.guard` 时静默跳过） |
 | `writePolicy.mode` | `enforce` | `enforce` 拦截并返回拒绝串；`shadow` 只记日志、不拦 |
 | `writePolicy.allowlist` | `['dispatch/','docs/superpowers/specs/']` | 主控可直接写的前缀（cwd 相对、大小写不敏感；尾 `/` 前缀匹配，无尾 `/` 词边界）；命中放行且不写日志 |
@@ -203,7 +236,7 @@ dsh plugin --profile desktop add "https://github.com/huip1830-debug/dsh-extensio
 | `writePolicy.tools` | `['write','edit']` | 守卫检查的工具名 |
 | `writePolicy.delegationTools` | `['subagent','subagent_fork','workflow','subagent_readonly','subagent_spike']` | 观测行复用的「已派发」工具名 |
 
-非法配置在插件加载时直接报错，不会静默降级：`order` 非有限数字、`rules` 为空 / 非数组、`footer` 或 `checkpoint.*` 非字符串、`log` 既非非空路径也非 `false`、`observation.dir` 非非空字符串也非 `false`、`nudge` / `gates` 段出现、`writePolicy.mode` 不是 `enforce` / `shadow`、`writePolicy.allowlist` / `tools` / `delegationTools` 为空数组或含空白串、`writePolicy.overridePath` 空白、`projectSwitch` 非对象 / `projectSwitch.enabled` 非布尔 / `projectSwitch.path` 空白、`readonlySandbox` 非对象 / `readonlySandbox.enabled` 非布尔 / `readonlySandbox.presets` 为空数组或含空白串 / `readonlySandbox.mode` 不在三值档位内。`gates` 段已在旧版本移除：出现即加载期报错，迁移提示指向 `dispatch/runs` 与决定日志。
+非法配置在插件加载时直接报错，不会静默降级：`order` 非有限数字、`rules` 为空 / 非数组、`footer` 或 `checkpoint.*` 非字符串、`log` 既非非空路径也非 `false`、`observation.dir` 非非空字符串也非 `false`、`nudge` / `gates` 段出现、`writePolicy.mode` 不是 `enforce` / `shadow`、`writePolicy.allowlist` / `tools` / `delegationTools` 为空数组或含空白串、`writePolicy.overridePath` 空白、`projectSwitch` 非对象 / `projectSwitch.enabled` 非布尔 / `projectSwitch.path` 空白、`readonlySandbox` 非对象 / `readonlySandbox.enabled` 非布尔 / `readonlySandbox.presets` 为空数组或含空白串 / `readonlySandbox.mode` 不在三值档位内、`waveWait` 非普通对象 / `waveWait.enabled` 非布尔。`gates` 段已在旧版本移除：出现即加载期报错，迁移提示指向 `dispatch/runs` 与决定日志。
 
 `writePolicy.*` 的键名由 `resolveWritePolicy({})` 的叶子键定义；docs-check 的 DOC005 逐字校验配置表行首键。
 
@@ -239,6 +272,9 @@ dsh plugin --profile desktop add "https://github.com/huip1830-debug/dsh-extensio
 - **控件只读默认标记路径**：浏览器控件拿不到 profile 的配置，读路径硬编码为 `dispatch/protocol.json`，丢弃 `projectSwitch.path`。自定义了该字段的项目**以 `/dispatch` 为准**；控件的显示会一直是「未激活」，点激活写的是自定义文件，控件仍读不到。
 - **auto 没有兜底**：默认档只注入提示，模型漏问就等同无纪律；需要「保证不裸奔」的项目显式写 `{"mode":"full"}`。
 - **升级工具依赖宿主工具面**：0.27.0 静态 import `@deepseek-ai/dsh-tools/pipeline` 的 `AgentToolRegistry`，并要求 `ctx.tools.include` 可用。模块解析失败会让整个插件行加载失败（stock 冒烟阻断项，`engines.dsh` 只能挡版本、不保证解析）；`include` 或 `registry.register` 抛错时只放弃升级工具并 warn，提示段、写入守卫、检查点、只读沙箱继续工作，模型可请用户点 dock 或输入 `/dispatch full`。插件**不会**退回无条件的 `ctx.tools.register`。
+- **整波收集只在能力齐全的 `full` 根代理生效**：缺 `subagents` / `rootOf` / `waitForTreeWork` / Agent 级 `tools.restrict` 或 collect 注册失败时严格降级，不暴露 `dispatch_collect`、保留 `wait_agent`；`auto` / `off` / `shadow` 与子代理永远不提供 `dispatch_collect`，也不因本机制隐藏工具。
+- **已 capture 的步骤不追改**：工具面变化从下一步生效；宿主先撤回已声明工具时旧调用可能返回 `UNKNOWN_TOOL`，这是宿主边界；已捕获的 `dispatch_collect` 若仍被分发，在切出 `full`、关闭 `waveWait` 或在子代理上执行后会得到清晰错误，不会继续等待。
+- **`dispatch_collect` 超时不取消子代理**：它只结束本次等待，子代理继续运行；默认等待 15 分钟，`timeout_ms` 可设 10000–3600000。等待范围是当前根代理的整棵子树，同根多个无关波次会一起等；收到用户或子代理消息会提前返回，输入仍留在 inbox，插件不 claim、不 remove。
 - **无会话 / 会话未就绪时不显示控件**：该槽要求会话已打开且输入态就绪——还没选 / 建会话、会话打开中、打开失败时整行不渲染，属预期；空白新会话也算就绪；`/dispatch` 在这些状态下始终可用。
 - **profile 插件不支持热加载**：装完必须重启 DSH；`dsh plugin update` 失败可能留下半残目录（被打开的子目录进入 delete-pending），只能重启 Windows 清——先完全退出 DSH 再 update。
 - **两处钉路换路由要改两处**：只读评审的 `tool-subagent-readonly.agentOptions` 与 spike 的 `tool-subagent-spike.agentOptions` 各写一份；两者不一致只剩运维统一性问题，`verify-install.mjs` 的 `route-coverage` 项只 WARN。子代理默认路由的真相源是官方「子智能体」设置的 `defaultModel`：model-pin 0.6.0 起顶层 `provider` / `model` 被运行时忽略，`verify-install.mjs` 对旧字段只给一条退役提示，**不要求保留、也不拿它做一致性基准**。
@@ -247,9 +283,10 @@ dsh plugin --profile desktop add "https://github.com/huip1830-debug/dsh-extensio
 ## 回滚
 
 - 临时停用：插件页关掉组合包，或在 profile 的 `cordis.patch.yml` 给该行加 `disabled: true`；重启 DSH 后规则段、写入守卫、检查点全部消失。
+- 只回滚 0.29.0 的整波收集：在 profile 的 `cordis.patch.yml` 给 `dispatch-protocol` 行的 `config` 加 `waveWait: { enabled: false }`（`config` 整体替换，抄全 `enabled`、`order`、`writePolicy`、`checkpoint` 等字段），重启 DSH 后 `dispatch_collect` 隐藏、`wait_agent` 保留，回到 0.28.0 的等待行为；规则段仍含等待条款，但工具不可用时按规则直接结束回合等完成事件。
 - 只退只读评审：给 `preset-dispatch-readonly` / `tool-subagent-readonly` 两行加 `disabled: true`；单关沙箱收窄用 `readonlySandbox: { enabled: false }`。
 - 停用 spike：profile 同 id 覆盖 `tool-subagent-spike` 与 `preset-dispatch-spike` 两段各加 `disabled: true`（或删除这两段覆盖行退回 bundle 默认）。
-- 退到旧版本：用旧提交的 Git 地址重新安装（本仓库不发 npm 包）；旧配置里的 `gates` 段要先删掉，否则加载期报错。
+- 退到旧版本（含 0.28.0）：用对应旧提交的 Git 地址重新安装（本仓库不发 npm 包）；旧配置里的 `gates` 段要先删掉，否则加载期报错。从 0.29.0 退回 0.28.0 时，旧版本不识别 `waveWait`，建议同时从 profile 的 `config` 中删掉该字段；回滚后应确认根代理的 `wait_agent` 重新可见、`dispatch_collect` 消失。
 - 从 0.27.0 回滚到 0.26.0：只恢复旧行为并接受已知缺陷——`{ when }` 在 DSH 0.3 被静默忽略，`ctx.tools.register` 退化为无条件注册，升级工具可能在 `off` / `shadow` / `full` 与子代理上仍可见（`execute` 的 auto 守卫仍拒绝非 auto 切换，不会真的写错档）。回滚后在 README 与台账标注「该版本在 DSH 0.3.x 上有已知可见性故障」，不要把它描述成可用修复。
 - 回滚只需重启 DSH，不改用户项目；`dispatch/` 下的台账与观测文件可保留。
 
@@ -257,6 +294,7 @@ dsh plugin --profile desktop add "https://github.com/huip1830-debug/dsh-extensio
 
 | 版本 | 要点 |
 |---|---|
+| `0.29.0` | 整波收集（阶段 A）：`full` 根代理新增 `dispatch_collect`（`waveWait.enabled` 默认 `true`），同一波委派一次收集；等待当前子代理树、用户 / 子代理消息提前返回，默认 15 分钟，超时不取消子代理；正常生效时隐藏根代理 `wait_agent`，缺 `subagents` / `waitForTreeWork` / `restrict` 等能力严格降级为旧行为（不暴露 collect、保留 `wait_agent`）。`auto` / `off` / `shadow` 与子代理不变，`AUTO_TEXT` 与自定义 `rules` 不被覆写，无新增 UI 文案或 locale 键。观测行新增 `waitCalls` / `collectCalls`，决定日志只记 `wave-wait` 的 `applied` / `restored` / `unavailable` 状态迁移。 |
 | `0.28.0` | 版本声明收紧为 `>=0.3.0-rc.1`：`engines.dsh` 与 `@deepseek-ai/dsh-tools` 的 peer 改为 `>=`，devDependency 保持 `^0.3.0-rc.1`，lockfile 由 npm 重算、依赖版本不变。删除只为 0.2 宿主存在的回退：会话工作目录与创建时间只读 `session.header.cwd` / `session.header.createdAt`（不再回退顶层字段，不升级成 effective 目录），宿主缺 `ctx.tools.include` 时改为在同一 `try/catch` 内 warn 一次并只放弃升级工具。行为在 `0.3.0-rc.1` 上不变。 |
 | `0.27.0` | 适配 DSH 0.3：升级工具改用宿主 `AgentToolRegistry`（`@deepseek-ai/dsh-tools/pipeline`，先 `register` 再 `ctx.tools.include`，按 Agent `set`），不再使用已移除的 `ctx.tools.register(definition, { when })`，也不保留无条件注册回退；可见性刷新覆盖历史 Agent、`agent/created`、preset、`agent/pre-step`、`/dispatch` 与升级工具写档成功；新增 `engines.dsh: ^0.3.0-rc.1`、`@deepseek-ai/dsh-tools` 的 peer + dev 声明与 `package-lock.json`；`verify-install.mjs` 的 `whitelist-mode` / `route-coverage` 改以官方 `defaultModel` 为真相源，不再拿退役的 model-pin 顶层路由做基准。 |
 | `0.26.0` | 规则 5 补「提交前不得清理 `dispatch/`」：`dispatch/protocol.json` 是项目激活/策略文件，整目录删除（含 `git clean -fdx`）会把项目降回 `auto`；README 已知坑同步，补回归断言。 |

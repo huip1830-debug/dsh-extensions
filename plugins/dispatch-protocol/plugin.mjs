@@ -73,6 +73,10 @@ import { AUTO_TEXT, resolveConfig, resolveRulesPreset } from './lib/config.mjs'
 import { DEFAULT_PROJECT_SWITCH, PROJECT_MODES, readProjectMode, readProjectPolicy, writeProjectMode } from './lib/project.mjs'
 import { callTouchesFile, summarizeTurn } from './lib/tool-calls.mjs'
 import { evaluateWritePolicy, normalizePath, renderDenyText, toCwdRelative } from './lib/write-policy.mjs'
+import {
+  COLLECT_TOOL_NAME, DEFAULT_COLLECT_TIMEOUT_MS, MAX_COLLECT_TIMEOUT_MS,
+  MIN_COLLECT_TIMEOUT_MS, WAIT_AGENT_TOOL_NAME, runWaveWait,
+} from './lib/wave-wait.mjs'
 import { AgentToolRegistry } from '@deepseek-ai/dsh-tools/pipeline'
 
 export const name = 'dispatch-protocol'
@@ -673,7 +677,7 @@ function upgradeVisibility(agent, config) {
  * @param config - the resolved plugin config.
  * @returns `refresh(agent)`，供命令与 execute 写档后重算；工具不可用时返回 no-op。
  */
-function registerUpgradeTool(ctx, config) {
+function registerUpgradeTool(ctx, config, getRefresh = () => () => {}) {
   const noRefresh = () => {}
   const definition = {
     name: UPGRADE_TOOL_NAME,
@@ -708,7 +712,7 @@ function registerUpgradeTool(ctx, config) {
       })
       // 0.27.0：写档成功后立即重算，下一步不再向该 Agent 提供升级工具。
       try {
-        refresh(agent)
+        getRefresh()(agent)
       } catch {
         // visibility refresh is advisory; the write already succeeded
       }
@@ -726,12 +730,8 @@ function registerUpgradeTool(ctx, config) {
     return noRefresh
   }
 
-  /**
-   * 写入一个 Agent 的可见集合；单个 Agent 失败只记录该 Agent，继续刷新其余
-   * Agent，下一次事件再试（spec §6.7）。
-   * @param agent - the exact Agent whose set changes.
-   */
-  const refresh = (agent) => {
+  /** 写入一个 Agent 的升级工具可见集合；单个 Agent 失败只记录并继续。 */
+  const refreshUpgrade = (agent) => {
     if (agent === undefined || agent === null) return
     try {
       registry.set(agent, upgradeVisibility(agent, config))
@@ -742,18 +742,369 @@ function registerUpgradeTool(ctx, config) {
       )
     }
   }
+  return refreshUpgrade
+}
 
-  // 插件加载前已存在的 Agent 不会再有 `agent/created`：按 `agents.list()` 立即
-  // 补算。枚举本身抛错不影响已注册的工具与其余机制。
+/**
+ * 读可选 `subagents` 服务，不把它放进顶层 inject。
+ * @param ctx - plugin context.
+ * @returns the live service, or undefined when the host lacks it.
+ */
+function optionalSubagents(ctx) {
+  try {
+    const direct = typeof ctx?.get === 'function' ? ctx.get('subagents') : undefined
+    if (direct !== undefined) return direct
+  } catch {
+    // optional service lookup must never break plugin load
+  }
+  try {
+    return ctx?.subagents
+  } catch {
+    return undefined
+  }
+}
+
+/** Emit one wave-wait diagnostic; diagnostics must never break the host. */
+function warnWaveWait(ctx, message) {
+  try {
+    ctx?.logger?.warn?.(`dispatch-protocol: ${message}`)
+  } catch {
+    // diagnostics are advisory
+  }
+}
+
+/** 0.29.0: the render text carries only the status outcome, never child prose. */
+const COLLECT_STATUS_HINT = {
+  settled: '当前树内工作已全部收尾；统一读取完成通知并验收。',
+  message: '收到用户或子代理消息；先处理该消息，不要立即盲目续等。',
+  timeout: '等待达到预算；子代理未取消，检查一次状态或处理停滞。',
+  idle: '调用时没有进行中的树工作；读取已有结果或继续现有工作，不重复收集。',
+}
+
+/**
+ * Register `dispatch_collect` on its own `AgentToolRegistry` and compute the
+ * per-Agent collect visibility plus the exact `wait_agent` deny restriction.
+ * @param ctx - plugin context.
+ * @param config - resolved plugin config.
+ * @returns `refresh(agent)`; a no-op when `waveWait.enabled` is false.
+ */
+function registerWaveWait(ctx, config) {
+  const noRefresh = () => {}
+  if (!config.waveWait.enabled) return noRefresh
+
+  const definition = {
+    name: COLLECT_TOOL_NAME,
+    description: 'Wait once for all active subagent work under the current root agent to settle. Use after dispatching a wave of independent subagents when only waiting remains; do not poll with wait_agent or shell sleep. Returns early on a user or child-agent message; timeout never cancels children.',
+    parameters: {
+      type: 'object',
+      properties: {
+        timeout_ms: {
+          type: 'integer',
+          minimum: MIN_COLLECT_TIMEOUT_MS,
+          maximum: MAX_COLLECT_TIMEOUT_MS,
+          description: 'Optional wait budget in milliseconds; defaults to 900000. Timeout never cancels children.',
+        },
+      },
+      required: [],
+      additionalProperties: false,
+    },
+    output: {
+      schema: {
+        type: 'object',
+        additionalProperties: false,
+        required: ['status'],
+        properties: {
+          status: { type: 'string', enum: ['settled', 'message', 'timeout', 'idle'] },
+        },
+      },
+      render: (_args, value) => {
+        const status = value?.status
+        const hint = COLLECT_STATUS_HINT[status] ?? '等待结束。'
+        return [{ type: 'text', text: `dispatch_collect status: ${status}。${hint}` }]
+      },
+    },
+    async execute(args, exec) {
+      const agent = exec?.agent
+      if (agent === undefined || agent === null) {
+        throw new Error('dispatch_collect requires a calling agent')
+      }
+      if (!config.waveWait.enabled) {
+        throw new Error('dispatch_collect is disabled (waveWait.enabled is false)')
+      }
+      const session = agent.session
+      if (session?.header?.origin === 'subagent') {
+        throw new Error('dispatch_collect requires the exact live root agent; subagents cannot collect')
+      }
+      const subagents = optionalSubagents(ctx)
+      if (subagents === undefined || subagents === null
+        || typeof subagents.rootOf !== 'function') {
+        throw new Error('dispatch_collect is unavailable: host subagent rootOf capability is missing')
+      }
+      let root
+      try {
+        root = subagents.rootOf(agent)
+      } catch {
+        throw new Error('dispatch_collect requires the exact live root agent of the current project')
+      }
+      if (root !== agent) {
+        throw new Error('dispatch_collect requires the exact live root agent of the current project')
+      }
+      const cwd = session?.header?.cwd
+      if (typeof cwd !== 'string' || cwd.trim() === '') {
+        throw new Error('dispatch_collect requires the current project to be in full mode (cwd unavailable)')
+      }
+      let mode
+      try {
+        mode = readProjectPolicy(cwd, config.projectSwitch).mode
+      } catch {
+        mode = undefined
+      }
+      if (mode !== 'full') {
+        throw new Error(`dispatch_collect requires the current project to be in full mode (current: ${mode ?? 'unavailable'})`)
+      }
+      if (typeof subagents.waitForTreeWork !== 'function') {
+        throw new Error('dispatch_collect is unavailable: host subagent waitForTreeWork capability is missing')
+      }
+      const timeoutMs = args?.timeout_ms ?? DEFAULT_COLLECT_TIMEOUT_MS
+      if (!Number.isSafeInteger(timeoutMs)
+        || timeoutMs < MIN_COLLECT_TIMEOUT_MS || timeoutMs > MAX_COLLECT_TIMEOUT_MS) {
+        throw new Error('dispatch_collect timeout_ms must be an integer from 10000 through 3600000')
+      }
+      const status = await runWaveWait({
+        agent,
+        signal: exec?.signal,
+        timeoutMs,
+        waitForTreeWork: () => subagents.waitForTreeWork(root),
+      })
+      return { status }
+    },
+  }
+
+  let registry
+  let ready = false
+  try {
+    registry = new AgentToolRegistry()
+    ctx.effect(() => registry.register(definition), 'dispatch-protocol: collect tool')
+    ctx.effect(() => ctx.tools.include(registry), 'dispatch-protocol: collect tool registry')
+    ready = true
+  } catch (error) {
+    warnWaveWait(ctx, `collect tool unavailable: ${error?.message ?? String(error)}`)
+    registry = undefined
+  }
+
+  /** Per exact Agent decision state; removed on agent/disposed and unload. */
+  const states = new Map()
+  const entryFor = (agent) => {
+    let entry = states.get(agent)
+    if (entry === undefined) {
+      entry = {
+        active: false,
+        denyDispose: null,
+        unavailableReasons: new Set(),
+        blockedKey: undefined,
+      }
+      states.set(agent, entry)
+    }
+    return entry
+  }
+
+  const logUnavailable = (agent, entry, reason, { warn = true, error } = {}) => {
+    if (entry.unavailableReasons.has(reason)) return
+    entry.unavailableReasons.add(reason)
+    recordDecision(config.log, agent, { kind: 'wave-wait', decision: 'unavailable', reason })
+    if (warn) {
+      const detail = error?.message === undefined ? '' : `: ${error.message}`
+      warnWaveWait(ctx, `collect unavailable for agent ${agent?.id ?? '?'} (${reason})${detail}`)
+    }
+  }
+
+  const restore = (agent, entry, reason, { writeLog = true } = {}) => {
+    if (!entry.active) return
+    // Hide collect first, then lift exactly the restriction this mechanism saved.
+    if (registry !== undefined) {
+      try {
+        registry.set(agent, [])
+      } catch (error) {
+        warnWaveWait(ctx, `cannot hide collect for agent ${agent?.id ?? '?'}: ${error?.message ?? String(error)}`)
+      }
+    }
+    const dispose = entry.denyDispose
+    entry.denyDispose = null
+    entry.active = false
+    if (typeof dispose === 'function') {
+      try {
+        dispose()
+      } catch (error) {
+        warnWaveWait(ctx, `cannot restore wait_agent for agent ${agent?.id ?? '?'}: ${error?.message ?? String(error)}`)
+      }
+    }
+    if (writeLog) {
+      recordDecision(config.log, agent, { kind: 'wave-wait', decision: 'restored', reason })
+    }
+  }
+
+  const evaluate = (agent) => {
+    const session = agent?.session
+    const header = session?.header
+    if (header?.origin === 'subagent') return { inactive: true, silent: true }
+    const cwd = header?.cwd
+    if (typeof cwd !== 'string' || cwd.trim() === '') return { inactive: true, silent: true }
+    let mode
+    try {
+      mode = readProjectPolicy(cwd, config.projectSwitch).mode
+    } catch {
+      mode = undefined
+    }
+    if (mode !== 'full') {
+      return { inactive: true, silent: true, reason: mode === undefined ? 'project-unavailable' : `project-${mode}` }
+    }
+    if (!ready) {
+      return { inactive: true, unavailable: true, reason: 'registry-unavailable' }
+    }
+    const subagents = optionalSubagents(ctx)
+    if (subagents === undefined || subagents === null) {
+      return { inactive: true, unavailable: true, reason: 'subagents-unavailable' }
+    }
+    const rootOf = subagents.rootOf
+    if (typeof rootOf !== 'function') {
+      return { inactive: true, unavailable: true, reason: 'rootOf-unavailable' }
+    }
+    const waitForTreeWork = subagents.waitForTreeWork
+    if (typeof waitForTreeWork !== 'function') {
+      return { inactive: true, unavailable: true, reason: 'waitForTreeWork-unavailable' }
+    }
+    let root
+    try {
+      root = rootOf.call(subagents, agent)
+    } catch {
+      return { inactive: true, unavailable: true, reason: 'rootOf-failed' }
+    }
+    if (root !== agent) return { inactive: true, silent: true, reason: 'not-root' }
+    let restrict
+    try {
+      restrict = agent?.ctx?.tools?.restrict
+    } catch {
+      restrict = undefined
+    }
+    if (typeof restrict !== 'function') {
+      return { inactive: true, unavailable: true, reason: 'restrict-unavailable' }
+    }
+    return {
+      inactive: false,
+      subagents,
+      restrict,
+      key: [subagents, rootOf, waitForTreeWork, restrict],
+    }
+  }
+
+  const refreshWaveWait = (agent) => {
+    if (agent === undefined || agent === null) return
+    try {
+      const target = evaluate(agent)
+      let entry = states.get(agent)
+      if (target.inactive) {
+        if (entry === undefined) {
+          if (target.unavailable === true) {
+            entry = entryFor(agent)
+            logUnavailable(agent, entry, target.reason)
+          }
+          return
+        }
+        entry.blockedKey = undefined
+        if (entry.active) {
+          restore(agent, entry, target.reason ?? 'inactive')
+          if (target.unavailable === true) {
+            logUnavailable(agent, entry, target.reason)
+          }
+        } else if (target.unavailable === true) {
+          logUnavailable(agent, entry, target.reason, { warn: target.reason !== 'registry-unavailable' })
+        }
+        return
+      }
+
+      if (entry?.active) return
+      if (entry !== undefined && entry.blockedKey !== undefined) {
+        const sameBlocked = entry.blockedKey.length === target.key.length
+          && entry.blockedKey.every((value, index) => value === target.key[index])
+        if (sameBlocked) return
+      }
+      if (entry === undefined) entry = entryFor(agent)
+
+      // Enter: show collect first, then install one exact deny restriction.
+      try {
+        registry.set(agent, [COLLECT_TOOL_NAME])
+      } catch (error) {
+        try { registry.set(agent, []) } catch { /* rollback is best-effort */ }
+        entry.blockedKey = target.key
+        logUnavailable(agent, entry, 'set-failed', { error })
+        return
+      }
+      let dispose
+      try {
+        dispose = agent.ctx.tools.restrict({ deny: [WAIT_AGENT_TOOL_NAME] })
+        if (typeof dispose !== 'function') throw new Error('tools.restrict() returned no disposer')
+      } catch (error) {
+        try { registry.set(agent, []) } catch { /* strict rollback keeps visibility hidden */ }
+        entry.blockedKey = target.key
+        logUnavailable(agent, entry, 'restrict-failed', { error })
+        return
+      }
+      entry.active = true
+      entry.denyDispose = dispose
+      entry.blockedKey = undefined
+      entry.unavailableReasons.clear()
+      recordDecision(config.log, agent, { kind: 'wave-wait', decision: 'applied' })
+    } catch {
+      // Visibility refresh is advisory and must never break a host event.
+    }
+  }
+
+  if (typeof ctx?.on === 'function') {
+    ctx.on('agent/disposed', ({ agent } = {}) => {
+      if (agent === undefined || agent === null) return
+      const entry = states.get(agent)
+      if (entry === undefined) return
+      if (entry.active) restore(agent, entry, 'agent-disposed')
+      states.delete(agent)
+    })
+  }
+
+  // Unload restores every restriction still owned by this mechanism and clears
+  // all strong references to Agents.
+  ctx.effect(() => () => {
+    for (const [agent, entry] of [...states]) {
+      if (entry.active) restore(agent, entry, 'plugin-unload')
+    }
+    states.clear()
+  }, 'dispatch-protocol: wave wait cleanup')
+
+  return refreshWaveWait
+}
+
+/**
+ * Wire the single composite visibility refresh: history agents plus
+ * `agent/created`, `agent-preset/selected`, and `agent/pre-step`. Every write
+ * entry (command and upgrade execute) calls this same composite.
+ * @param ctx - plugin context.
+ * @param refreshers - per-mechanism refresh callbacks.
+ * @returns the composite `refresh(agent)`.
+ */
+function registerAgentVisibilityRefresh(ctx, refreshers) {
+  const refresh = (agent) => {
+    if (agent === undefined || agent === null) return
+    for (const refresher of refreshers) {
+      try {
+        refresher(agent)
+      } catch {
+        // each refresher is advisory; one failure must not skip the other
+      }
+    }
+  }
   try {
     for (const agent of ctx.agents?.list?.() ?? []) refresh(agent)
   } catch (error) {
-    warnUpgradeTool(ctx, `cannot enumerate agents: ${error?.message ?? String(error)}`)
+    warnWaveWait(ctx, `cannot enumerate agents: ${error?.message ?? String(error)}`)
   }
-
-  // 之后的刷新时机（spec §6.3）。`agent/pre-step` 是 waterfall：先让原链路给出
-  // 本步判定，再重算集合，因此外部改档最多晚一个步骤生效（与宿主
-  // dsh-plan-mode 的 `offerExit` 同形）。
   if (typeof ctx?.on === 'function') {
     ctx.on('agent/created', ({ agent } = {}) => refresh(agent))
     ctx.on('session/event', (session, event) => {
@@ -880,13 +1231,17 @@ export function apply(ctx, rawConfig) {
     interpolate: false,
   }))
 
-  // 0.16.0 模型可调用的单向升级工具（spec §2.4）；0.27.0 改用宿主
-  // `AgentToolRegistry`，先建注册表并 include，再按 Agent 计算可见集合。
-  const refreshUpgradeTool = registerUpgradeTool(ctx, config)
+  // 0.16.0/0.29.0：升级工具与整波收集各用独立 `AgentToolRegistry`；历史
+  // Agent 与 created/preset/pre-step 只由同一个复合 refresh 驱动，写档入口
+  // （`/dispatch init|mode` 与升级工具 execute）也都调用它。
+  const refreshRef = { current: () => {} }
+  const refreshUpgradeTool = registerUpgradeTool(ctx, config, () => refreshRef.current)
+  const refreshWaveWait = registerWaveWait(ctx, config)
+  const refreshAgent = registerAgentVisibilityRefresh(ctx, [refreshUpgradeTool, refreshWaveWait])
+  refreshRef.current = refreshAgent
 
   // 0.14.0 `/dispatch` 宿主命令：无参查询、带参写标记文件（spec §3.1）。
-  // 写档成功后用上面的 refresh 立即重算当前 Agent 的升级工具可见性。
-  registerCommand(ctx, config, refreshUpgradeTool)
+  registerCommand(ctx, config, refreshAgent)
 
   // 0.9.0 写入守卫：唯一能真正阻止一次写入的地方。`ctx.effect` 持有 disposer，
   // 插件卸载时守卫一并消失；`inject` 里的 `'tools'` 保证 `ctx.tools` 存在。
@@ -1080,7 +1435,8 @@ function registerReminders(ctx, config) {
         controlPlanePatterns: writePolicy.allowlist,
         cwd,
       })
-      if (summary.writes === 0 && summary.shellWrites === 0 && summary.delegations === 0) return
+      if (summary.writes === 0 && summary.shellWrites === 0 && summary.delegations === 0
+        && summary.waitCalls === 0 && summary.collectCalls === 0) return
       const dir = join(cwd, observation.dir)
       mkdirSync(dir, { recursive: true })
       const sessionId = target?.session?.id ?? parentId ?? 'session'
@@ -1093,6 +1449,8 @@ function registerReminders(ctx, config) {
         shellWrites: summary.shellWrites,
         failedWrites: summary.failedWrites,
         delegations: summary.delegations,
+        waitCalls: summary.waitCalls,
+        collectCalls: summary.collectCalls,
       })}\n`)
       lastObservedTurn.set(parentId, turn)
     } catch {

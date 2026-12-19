@@ -24,7 +24,8 @@ import {
 } from './lib/project.mjs'
 import {
   ARTIFACT, callTouchesFile, classifyPath, DEFAULT_CONTROL_PLANE_PATTERNS,
-  DEFAULT_DOC_PATTERNS, DEFAULT_PWSH_MUTATION_PATTERN, DEFAULT_PWSH_SHELL_PATTERN, readWorkdir, summarizeTurn,
+  DEFAULT_DELEGATION_TOOLS, DEFAULT_DOC_PATTERNS, DEFAULT_PWSH_MUTATION_PATTERN,
+  DEFAULT_PWSH_SHELL_PATTERN, readWorkdir, summarizeTurn,
 } from './lib/tool-calls.mjs'
 import {
   DEFAULT_ALLOWLIST, DEFAULT_OVERRIDE_PATH, DEFAULT_WRITE_POLICY_MODE, resolveWritePolicy,
@@ -34,6 +35,7 @@ import {
 } from './scripts/verify-install.mjs'
 // 0.27.0: the upgrade tool uses the host's real registry class, not a fake.
 import { AgentToolRegistry } from '@deepseek-ai/dsh-tools/pipeline'
+import { validateJsonSchemaValue } from '@deepseek-ai/dsh-tools'
 
 // Reminder behaviour is asserted from the harness messages. Decision logging
 // stays off so a test run never appends to the real `%TEMP%` decision log; the
@@ -3188,7 +3190,7 @@ test('0.27.0: created, preset, pre-step and /dispatch each recompute the set', a
   }
 })
 
-test('0.27.0: a failed /dispatch write does not refresh and the tool is not a fallback registration', () => {
+test('0.27.0/waveWait: a failed /dispatch write does not refresh and the tool is not a fallback registration', () => {
   const dir = mkdtempSync(join(tmpdir(), 'dispatch-protocol-registry-fail-'))
   try {
     const cwd = join(dir, 'project')
@@ -3217,7 +3219,7 @@ test('0.27.0: a failed /dispatch write does not refresh and the tool is not a fa
     // No fallback: the harness exposes no `ctx.tools.register`, so a fallback
     // would throw and abandon the tool; the registry still exists and works.
     assert.equal(typeof h.ctx.tools.register, 'undefined', 'the plugin must not depend on tools.register')
-    assert.equal(h.included.length, 1, 'exactly one registry is included')
+    assert.equal(h.included.length, 2, 'the upgrade and waveWait collect registries are independent')
   } finally {
     rmSync(dir, { recursive: true, force: true })
   }
@@ -3375,9 +3377,9 @@ test('0.28.0: a legacy top-level session.createdAt never anchors override freshn
   }
 })
 
-test('0.28.0: the package declares the 0.3 host contract and ships a lockfile', () => {
+test('0.29.0/waveWait: the package declares the 0.3 host contract and ships a lockfile', () => {
   const manifest = JSON.parse(readFileSync(new URL('./package.json', import.meta.url), 'utf8'))
-  assert.equal(manifest.version, '0.28.0')
+  assert.equal(manifest.version, '0.29.0')
   assert.equal(manifest.engines?.dsh, '>=0.3.0-rc.1', 'the host gates old DSH versions before load')
   assert.equal(manifest.peerDependencies?.['@deepseek-ai/dsh-tools'], '>=0.3.0-rc.1',
     'the peer declaration shares the host instance')
@@ -3963,7 +3965,7 @@ test('0.22.0: root agents and a disabled section are never narrowed', () => {
   assert.equal(offAppended.length, 0, 'readonlySandbox.enabled:false registers nothing')
 })
 
-test('0.22.0/0.24.0/0.25.0/0.26.0: the default text grew by a bounded amount', (t) => {
+test('0.22.0/0.24.0/0.25.0/0.26.0/waveWait: the default text grew by a bounded amount', (t) => {
   // 0.21.0 实测基线：六条规则 3326 字符 + footer 702 字符。0.22.0 只改规则 1 的
   // 括号注与 footer 末两句（前缀 → preset 的归属改词），增量 22；0.24.0 在规则 4
   // 加一句工具消歧（产出物判定 + 评审修复批例外 + 拿不准走 subagent），增量约
@@ -3973,8 +3975,8 @@ test('0.22.0/0.24.0/0.25.0/0.26.0: the default text grew by a bounded amount', (
   const body = DEFAULT_RULES.reduce((sum, rule) => sum + rule.length, 0)
   const delta = (body - 3326) + (DEFAULT_FOOTER.length - 702)
   t.diagnostic(`DEFAULT_RULES ${body} 字符 / footer ${DEFAULT_FOOTER.length} 字符 / 累计增量 ${delta}`)
-  assert.ok(delta >= 130 && delta <= 450,
-    `text delta is ${delta} characters (0.21.0 baseline = 3326 body + 702 footer; 0.22.0 grew 22, 0.24.0 grew ~155, 0.25.0 shrank the footer, 0.26.0 grew ~160)`)
+  assert.ok(delta >= 130 && delta <= 560,
+    `text delta is ${delta} characters (0.21.0 baseline = 3326 body + 702 footer; 0.22.0 grew 22, 0.24.0 grew ~155, 0.25.0 shrank the footer, 0.26.0 grew ~160, 0.29.0 waveWait grew rule 3)`)
   assert.equal(DEFAULT_RULES.length, 6, 'the binding lands inside existing rules, never a seventh clause')
 })
 
@@ -4067,10 +4069,22 @@ function runCommand(h, rawInput, agent) {
  * @returns the real registry instance.
  */
 function registryOf(h) {
-  assert.equal(h.included.length, 1, 'the upgrade tool includes exactly one registry')
-  assert.ok(h.included[0] instanceof AgentToolRegistry,
-    'the included registry is a real AgentToolRegistry from @deepseek-ai/dsh-tools/pipeline')
-  return h.included[0]
+  const registry = h.included.find(candidate => candidate instanceof AgentToolRegistry
+    && candidate.get('dispatch_upgrade_full') !== undefined)
+  assert.ok(registry, 'the upgrade tool registry is a real included AgentToolRegistry')
+  return registry
+}
+
+/**
+ * 0.29.0: the independent `dispatch_collect` registry included by waveWait.
+ * @param h - the harness that applied the plugin.
+ * @returns the real `AgentToolRegistry` carrying `dispatch_collect`.
+ */
+function collectRegistryOf(h) {
+  const registry = h.included.find(candidate => candidate instanceof AgentToolRegistry
+    && candidate.get('dispatch_collect') !== undefined)
+  assert.ok(registry, 'the waveWait collect registry is a real included AgentToolRegistry')
+  return registry
 }
 
 /** Build a fake host context: prompt registry, tools guard, agents registry, event bus. */
@@ -4091,6 +4105,12 @@ function harness(options = {}) {
   const events = new Map()
   const agents = new Map()
   const agentHooks = new Map()
+  /** 0.29.0: fake scoped `tools.restrict` calls, one record per restriction. */
+  const restrictions = []
+  /** Effect disposers collected for the explicit unload tests. */
+  const disposers = []
+  /** Optional services served by `ctx.get(name)` (for example `subagents`). */
+  const services = { ...(options.services ?? {}) }
   /** Diagnostics the plugin emitted through `ctx.logger.warn`. */
   const warnings = []
 
@@ -4119,13 +4139,17 @@ function harness(options = {}) {
     // `register` is absent on purpose: a fallback call would throw and the
     // plugin must catch it and abandon only the upgrade tool.
     include(registry) {
-      if (options.includeThrows === true) throw new Error('host refused the registry')
+      if (options.includeThrows === true
+        || (typeof options.includeThrows === 'function' && options.includeThrows(registry))) {
+        throw new Error('host refused the registry')
+      }
       included.push(registry)
       return () => {}
     },
   },
-    agents: { get: id => agents.get(id), list: () => [...agents.values()] },
-    logger: { warn: (...args) => warnings.push(args.join(' ')) },
+  agents: { get: id => agents.get(id), list: () => [...agents.values()] },
+  get(service) { return services[service] },
+  logger: { warn: (...args) => warnings.push(args.join(' ')) },
     on(name, listener) {
       const list = events.get(name) ?? []
       list.push(listener)
@@ -4133,7 +4157,9 @@ function harness(options = {}) {
       return () => {}
     },
     effect(run) {
-      return run()
+      const result = run()
+      if (typeof result === 'function') disposers.push(result)
+      return result
     },
   }
 
@@ -4174,6 +4200,9 @@ function harness(options = {}) {
     guards,
     /** 0.27.0: registries passed to `ctx.tools.include`, in order. */
     included,
+    restrictions,
+    disposers,
+    services,
     /** Diagnostics written through `ctx.logger.warn`. */
     warnings,
     /** 0.14.0: definitions registered through the optional `commands` service. */
@@ -4222,6 +4251,7 @@ function harness(options = {}) {
       const agent = {
         id,
         messages,
+        inbox: { nextStep: [], nextTurn: [] },
         session: {
           id: sessionId,
           header: {
@@ -4240,6 +4270,13 @@ function harness(options = {}) {
             hooks.set(name, list)
             return () => {}
           },
+          tools: {
+            restrict(filter) {
+              const record = { agent, filter, disposed: 0 }
+              restrictions.push(record)
+              return () => { record.disposed += 1 }
+            },
+          },
           effect(run) {
             return run()
           },
@@ -4254,6 +4291,15 @@ function harness(options = {}) {
     },
     created(agent) {
       for (const listener of events.get('agent/created') ?? []) listener({ agent })
+    },
+    emitInbox(agent, message) {
+      for (const listener of agentHooks.get(agent)?.get('agent/inbox/inserted') ?? []) listener({ message })
+    },
+    disposed(agent) {
+      for (const listener of events.get('agent/disposed') ?? []) listener({ agent })
+    },
+    unload() {
+      for (let i = disposers.length - 1; i >= 0; i -= 1) disposers[i]()
     },
     /** Fire the global `session/event` listeners for one session event. */
     sessionEvent(session, event) {
@@ -4284,6 +4330,1151 @@ function harness(options = {}) {
       for (const listener of agentHooks.get(agent)?.get('agent/turn-stopping') ?? []) {
         listener({ agent, turn, signal: new AbortController().signal })
       }
+    },
+  }
+}
+
+// ---------------------------------------------------------------------------
+// 0.29.0 — full 档结构性降本：阶段 A `dispatch_collect` + 隐藏 `wait_agent`
+
+/** Create a project marker for one waveWait fixture. */
+function waveWaitProject(dir, mode) {
+  const cwd = join(dir, mode)
+  mkdirSync(cwd, { recursive: true })
+  writeProjectMarker(cwd, JSON.stringify({ mode }))
+  return cwd
+}
+
+/** A deferred promise for deterministic wait races (no real sleeps). */
+function waveWaitDeferred() {
+  let resolve
+  let reject
+  const promise = new Promise((res, rej) => {
+    resolve = res
+    reject = rej
+  })
+  return { promise, resolve, reject }
+}
+
+/** Default subagent-tree service double. */
+function waveWaitSubagents(overrides = {}) {
+  const calls = { rootOf: [], waitForTreeWork: [] }
+  const service = {
+    rootOf(agent) {
+      calls.rootOf.push(agent)
+      return agent
+    },
+    waitForTreeWork(root) {
+      calls.waitForTreeWork.push(root)
+      return Promise.resolve(false)
+    },
+    ...overrides,
+  }
+  return { service, calls }
+}
+
+/**
+ * Build one full-root fixture whose collect registry is ready to call.
+ * The returned `wait` service resolves only through the deferreds in `waits`.
+ */
+function waveWaitCollectFixture(dir, name, { mode = 'full', applyConfig = quiet, service } = {}) {
+  const cwd = join(dir, name)
+  mkdirSync(cwd, { recursive: true })
+  if (mode !== null) writeProjectMarker(cwd, JSON.stringify({ mode }))
+  const h = harness()
+  const waits = []
+  const subagents = {
+    rootOf(agent) { return agent },
+    waitForTreeWork(root) {
+      const deferred = waveWaitDeferred()
+      waits.push({ root, deferred })
+      return deferred.promise
+    },
+    ...(service ?? {}),
+  }
+  h.services.subagents = subagents
+  const root = h.main(`s-ww-${name}`, [], {}, `s-ww-${name}`, cwd)
+  plugin.apply(h.ctx, applyConfig)
+  const registry = collectRegistryOf(h)
+  const definition = registry.get('dispatch_collect', root)
+  return { cwd, h, root, registry, definition, waits, subagents }
+}
+
+test('waveWait: config defaults, explicit values and malformed sections', () => {
+  assert.deepEqual(resolveConfig({}).waveWait, { enabled: true })
+  assert.deepEqual(resolveConfig({ waveWait: {} }).waveWait, { enabled: true })
+  assert.deepEqual(resolveConfig({ waveWait: { enabled: false } }).waveWait, { enabled: false })
+  assert.deepEqual(resolveConfig({ waveWait: { enabled: true } }).waveWait, { enabled: true })
+  for (const bad of [null, 42, 'on', [], true]) {
+    assert.throws(() => resolveConfig({ waveWait: bad }), /waveWait must be an object/)
+  }
+  for (const bad of ['yes', 1, null, {}, []]) {
+    assert.throws(() => resolveConfig({ waveWait: { enabled: bad } }), /waveWait\.enabled must be a boolean/)
+  }
+
+  const dir = mkdtempSync(join(tmpdir(), 'dispatch-protocol-wavewait-off-'))
+  try {
+    const cwd = waveWaitProject(dir, 'full')
+    const h = harness()
+    h.services.subagents = waveWaitSubagents().service
+    plugin.apply(h.ctx, { ...quiet, waveWait: { enabled: false } })
+    const root = h.main('s-ww-disabled', [], {}, 's-ww-disabled', cwd)
+    h.created(root)
+    assert.equal(h.included.length, 1, 'waveWait.enabled:false includes only the upgrade registry')
+    assert.equal(h.included.some(registry => registry.get('dispatch_collect') !== undefined), false)
+    assert.equal(h.restrictions.length, 0, 'the disabled mechanism never restricts wait_agent')
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test('waveWait: rule 3 carries collect and degradation; AUTO_TEXT and custom rules stay untouched', () => {
+  const h = harness()
+  plugin.apply(h.ctx, {})
+  const text = h.sections[0].text
+  assert.match(text, /同一波独立委派一起发出/)
+  assert.match(text, /只剩等待时调用一次 `dispatch_collect`/)
+  assert.match(text, /工具不可用时直接结束回合等完成事件/)
+  assert.match(text, /正常生效时 full 根代理工具表没有 `wait_agent`/)
+  assert.match(text, /即使降级恢复了旧工具，也不得用它或 shell sleep 连续轮询/)
+  assert.match(DEFAULT_RULES[2], /dispatch_collect/)
+  assert.match(DEFAULT_RULES[2], /wait_agent/)
+  assert.match(BUSINESS_RULES[2], /同一波独立委派一起发出/)
+  assert.match(BUSINESS_RULES[2], /dispatch_collect/)
+  assert.match(BUSINESS_RULES[2], /wait_agent/)
+  assert.doesNotMatch(AUTO_TEXT, /dispatch_collect|wait_agent/,
+    'AUTO_TEXT remains byte-identical and names no full-only collect mechanism')
+
+  const custom = resolveConfig({ rules: ['自定义规则'], footer: '自定义收尾' })
+  assert.deepEqual(custom.rules, ['自定义规则'])
+  assert.match(custom.text, /自定义规则/)
+  assert.doesNotMatch(custom.text, /dispatch_collect/)
+  const ch = harness()
+  plugin.apply(ch.ctx, { rules: ['自定义规则'], footer: '自定义收尾' })
+  assert.match(ch.sections[0].text, /自定义规则/)
+  assert.doesNotMatch(ch.sections[0].text, /dispatch_collect/)
+})
+
+test('waveWait: visible only to full roots, then installs exactly one wait_agent deny', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'dispatch-protocol-wavewait-visible-'))
+  try {
+    const cwds = {
+      full: waveWaitProject(dir, 'full'),
+      auto: waveWaitProject(dir, 'auto'),
+      off: waveWaitProject(dir, 'off'),
+      shadow: waveWaitProject(dir, 'shadow'),
+    }
+    const h = harness()
+    const fake = waveWaitSubagents()
+    h.services.subagents = fake.service
+    const history = {
+      full: h.main('s-ww-hist-full', [], {}, 's-ww-hist-full', cwds.full),
+      auto: h.main('s-ww-hist-auto', [], {}, 's-ww-hist-auto', cwds.auto),
+      off: h.main('s-ww-hist-off', [], {}, 's-ww-hist-off', cwds.off),
+      shadow: h.main('s-ww-hist-shadow', [], {}, 's-ww-hist-shadow', cwds.shadow),
+      child: h.main('s-ww-hist-child', [], { origin: 'subagent', parentSession: 's-ww-hist-full' },
+        's-ww-hist-child', cwds.full),
+    }
+    plugin.apply(h.ctx, quiet)
+    const registry = collectRegistryOf(h)
+    assert.equal(registry.get('dispatch_collect', history.full)?.name, 'dispatch_collect',
+      'a historical full root sees collect immediately')
+    for (const key of ['auto', 'off', 'shadow', 'child']) {
+      assert.equal(registry.get('dispatch_collect', history[key]), undefined,
+        `${key} must not see dispatch_collect`)
+    }
+    assert.equal(h.restrictions.length, 1, 'only the full root gets one restriction')
+    assert.equal(h.restrictions[0].agent, history.full)
+    assert.deepEqual(h.restrictions[0].filter, { deny: ['wait_agent'] })
+    assert.equal(fake.calls.rootOf.includes(history.child), false,
+      'created subagents are excluded before rootOf is consulted')
+    assert.equal(fake.calls.waitForTreeWork.length, 0, 'visibility refresh never starts a wait')
+
+    const createdRoot = h.main('s-ww-created-full', [], {}, 's-ww-created-full', cwds.full)
+    h.created(createdRoot)
+    assert.equal(registry.get('dispatch_collect', createdRoot)?.name, 'dispatch_collect')
+    assert.equal(h.restrictions.length, 2)
+    assert.equal(h.restrictions[1].agent, createdRoot)
+    const createdChild = h.main('s-ww-created-child', [],
+      { origin: 'subagent', parentSession: 's-ww-created-full' }, 's-ww-created-child', cwds.full)
+    h.created(createdChild)
+    assert.equal(registry.get('dispatch_collect', createdChild), undefined)
+    assert.equal(h.restrictions.length, 2, 'a subagent never installs collect or deny')
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test('waveWait: repeated refresh is idempotent and never double-sets or double-restricts', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'dispatch-protocol-wavewait-idem-'))
+  try {
+    const log = join(dir, 'decisions.jsonl')
+    const cwd = waveWaitProject(dir, 'full')
+    const h = harness()
+    h.services.subagents = waveWaitSubagents().service
+    const root = h.main('s-ww-idem', [], {}, 's-ww-idem', cwd)
+    plugin.apply(h.ctx, { log })
+    const registry = collectRegistryOf(h)
+    assert.equal(registry.get('dispatch_collect', root)?.name, 'dispatch_collect')
+    assert.equal(h.restrictions.length, 1)
+    let setCalls = 0
+    const originalSet = registry.set.bind(registry)
+    registry.set = (...args) => {
+      setCalls += 1
+      return originalSet(...args)
+    }
+    await h.preStep(root)
+    await h.preStep(root)
+    h.created(root)
+    h.sessionEvent({ id: 's-ww-idem' }, { type: 'agent-preset/selected', data: { agentPreset: 'other' } })
+    assert.equal(setCalls, 0, 'same target state performs no registry.set')
+    assert.equal(h.restrictions.length, 1, 'the deny is installed once')
+    assert.equal(h.restrictions[0].disposed, 0, 'no disposer ran while still active')
+    const rows = readRows(log).filter(row => row.kind === 'wave-wait')
+    assert.deepEqual(rows.map(row => row.decision), ['applied'])
+    assert.equal(h.warnings.length, 0)
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test('waveWait: losing waitForTreeWork after apply restores, logs unavailable once and reapplies on recovery', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'dispatch-protocol-wavewait-capability-loss-'))
+  try {
+    const log = join(dir, 'decisions.jsonl')
+    const cwd = waveWaitProject(dir, 'full')
+    const h = harness()
+    const fake = waveWaitSubagents()
+    h.services.subagents = fake.service
+    const root = h.main('s-ww-loss', [], {}, 's-ww-loss', cwd)
+    plugin.apply(h.ctx, { log })
+    const registry = collectRegistryOf(h)
+    assert.equal(registry.get('dispatch_collect', root)?.name, 'dispatch_collect')
+    assert.equal(h.restrictions.length, 1)
+    assert.equal(h.restrictions[0].disposed, 0)
+
+    const originalWait = fake.service.waitForTreeWork
+    delete fake.service.waitForTreeWork
+    await h.preStep(root)
+    assert.equal(registry.get('dispatch_collect', root), undefined,
+      'losing waitForTreeWork hides collect')
+    assert.equal(h.restrictions[0].disposed, 1,
+      'the saved deny disposer runs exactly once')
+    let rows = readRows(log).filter(row => row.kind === 'wave-wait')
+    assert.deepEqual(rows.map(row => [row.decision, row.reason]), [
+      ['applied', undefined],
+      ['restored', 'waitForTreeWork-unavailable'],
+      ['unavailable', 'waitForTreeWork-unavailable'],
+    ])
+    assert.equal(h.warnings.filter(line => /waitForTreeWork-unavailable/.test(line)).length, 1)
+
+    await h.preStep(root)
+    await h.preStep(root)
+    assert.equal(h.restrictions.length, 1, 'repeated preStep installs no restriction')
+    assert.equal(h.restrictions[0].disposed, 1, 'repeated preStep disposes nothing again')
+    rows = readRows(log).filter(row => row.kind === 'wave-wait')
+    assert.equal(rows.length, 3, 'repeated refresh repeats no decision rows')
+    assert.equal(h.warnings.filter(line => /waitForTreeWork-unavailable/.test(line)).length, 1,
+      'repeated refresh repeats no warning')
+
+    fake.service.waitForTreeWork = originalWait
+    await h.preStep(root)
+    assert.equal(registry.get('dispatch_collect', root)?.name, 'dispatch_collect',
+      'recovered capability reapplies collect')
+    assert.equal(h.restrictions.length, 2, 'recovery installs exactly one new restriction')
+    assert.equal(h.restrictions[1].disposed, 0)
+    rows = readRows(log).filter(row => row.kind === 'wave-wait')
+    assert.deepEqual(rows.map(row => row.decision), ['applied', 'restored', 'unavailable', 'applied'])
+    assert.equal(h.warnings.filter(line => /waitForTreeWork-unavailable/.test(line)).length, 1)
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test('waveWait: /dispatch mode switches restore and reapply while preserving wait_agent', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'dispatch-protocol-wavewait-modes-'))
+  try {
+    const log = join(dir, 'decisions.jsonl')
+    const cwd = waveWaitProject(dir, 'full')
+    const h = harness()
+    h.services.subagents = waveWaitSubagents().service
+    const root = h.main('s-ww-modes', [], {}, 's-ww-modes', cwd)
+    plugin.apply(h.ctx, { log })
+    const registry = collectRegistryOf(h)
+
+    const auto = runCommand(h, 'auto', root)
+    assert.equal(auto.kind, 'success')
+    assert.equal(registry.get('dispatch_collect', root), undefined, 'auto hides collect')
+    assert.equal(h.restrictions.length, 1)
+    assert.equal(h.restrictions[0].disposed, 1, 'auto disposes the exact deny restriction')
+    let rows = readRows(log).filter(row => row.kind === 'wave-wait')
+    assert.deepEqual(rows.map(row => row.decision), ['applied', 'restored'])
+    assert.equal(rows[1].reason, 'project-auto')
+
+    const full = runCommand(h, 'full', root)
+    assert.equal(full.kind, 'success')
+    assert.equal(registry.get('dispatch_collect', root)?.name, 'dispatch_collect', 'full reapplies collect')
+    assert.equal(h.restrictions.length, 2)
+    assert.equal(h.restrictions[1].disposed, 0)
+    const again = runCommand(h, 'full', root)
+    assert.equal(again.kind, 'success')
+    assert.equal(h.restrictions.length, 2, 'repeating full does not stack another deny')
+    rows = readRows(log).filter(row => row.kind === 'wave-wait')
+    assert.deepEqual(rows.map(row => row.decision), ['applied', 'restored', 'applied'])
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test('waveWait: /dispatch init and the upgrade tool both use the composite refresh', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'dispatch-protocol-wavewait-writes-'))
+  try {
+    const log = join(dir, 'upgrade.jsonl')
+    const autoCwd = waveWaitProject(dir, 'auto')
+    const h = harness()
+    h.services.subagents = waveWaitSubagents().service
+    const root = h.main('s-ww-upgrade', [], {}, 's-ww-upgrade', autoCwd)
+    plugin.apply(h.ctx, { log })
+    const collect = collectRegistryOf(h)
+    assert.equal(collect.get('dispatch_collect', root), undefined, 'auto hides collect')
+    assert.equal(h.restrictions.length, 0)
+    const upgrade = registryOf(h).get('dispatch_upgrade_full', root)
+    assert.ok(upgrade, 'auto still exposes the upgrade tool')
+    const text = await upgrade.execute({ confirmed: true }, { agent: root })
+    assert.match(text, /已切换为 full/)
+    assert.equal(collect.get('dispatch_collect', root)?.name, 'dispatch_collect',
+      'the upgrade write refreshes collect immediately')
+    assert.equal(h.restrictions.length, 1)
+    assert.deepEqual(h.restrictions[0].filter, { deny: ['wait_agent'] })
+    assert.equal(registryOf(h).get('dispatch_upgrade_full', root), undefined)
+
+    const log2 = join(dir, 'init.jsonl')
+    const initCwd = join(dir, 'init-project')
+    mkdirSync(initCwd, { recursive: true })
+    const h2 = harness()
+    h2.services.subagents = waveWaitSubagents().service
+    const root2 = h2.main('s-ww-init', [], {}, 's-ww-init', initCwd)
+    plugin.apply(h2.ctx, { log: log2 })
+    const collect2 = collectRegistryOf(h2)
+    assert.equal(collect2.get('dispatch_collect', root2), undefined, 'an uninitialized auto project hides collect')
+    const init = runCommand(h2, 'init', root2)
+    assert.equal(init.kind, 'success', init.text)
+    assert.equal(collect2.get('dispatch_collect', root2)?.name, 'dispatch_collect',
+      '/dispatch init refreshes the full root through the composite refresh')
+    assert.equal(h2.restrictions.length, 1)
+    assert.equal(readRows(log2).filter(row => row.kind === 'wave-wait' && row.decision === 'applied').length, 1)
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test('waveWait: unload and agent disposal clean visibility, deny disposers and records', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'dispatch-protocol-wavewait-cleanup-'))
+  try {
+    const cwd = waveWaitProject(dir, 'full')
+    const log = join(dir, 'unload.jsonl')
+    const h = harness()
+    h.services.subagents = waveWaitSubagents().service
+    const root = h.main('s-ww-unload', [], {}, 's-ww-unload', cwd)
+    plugin.apply(h.ctx, { log })
+    const registry = collectRegistryOf(h)
+    assert.equal(registry.get('dispatch_collect', root)?.name, 'dispatch_collect')
+    h.unload()
+    assert.equal(h.restrictions.length, 1)
+    assert.equal(h.restrictions[0].disposed, 1, 'unload restores the saved restriction once')
+    assert.equal(registry.get('dispatch_collect', root), undefined, 'unload hides collect')
+    const rows = readRows(log).filter(row => row.kind === 'wave-wait')
+    assert.deepEqual(rows.map(row => row.decision), ['applied', 'restored'])
+    assert.equal(rows[1].reason, 'plugin-unload')
+
+    const log2 = join(dir, 'dispose.jsonl')
+    const h2 = harness()
+    h2.services.subagents = waveWaitSubagents().service
+    const root2 = h2.main('s-ww-dispose', [], {}, 's-ww-dispose', cwd)
+    plugin.apply(h2.ctx, { log: log2 })
+    const registry2 = collectRegistryOf(h2)
+    assert.equal(registry2.get('dispatch_collect', root2)?.name, 'dispatch_collect')
+    h2.disposed(root2)
+    assert.equal(h2.restrictions.length, 1)
+    assert.equal(h2.restrictions[0].disposed, 1, 'agent disposal restores the saved restriction')
+    assert.equal(registry2.get('dispatch_collect', root2), undefined, 'agent disposal clears collect visibility')
+    h2.disposed(root2)
+    assert.equal(h2.restrictions[0].disposed, 1, 'a repeated disposal event is a no-op')
+    const rows2 = readRows(log2).filter(row => row.kind === 'wave-wait')
+    assert.deepEqual(rows2.map(row => row.decision), ['applied', 'restored'])
+    assert.equal(rows2[1].reason, 'agent-disposed')
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test('waveWait: missing subagents, rootOf, waitForTreeWork or restrict keeps old behavior', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'dispatch-protocol-wavewait-missing-'))
+  try {
+    const cases = [
+      { name: 'no-service', expected: 'subagents-unavailable' },
+      {
+        name: 'no-rootOf',
+        expected: 'rootOf-unavailable',
+        service: { waitForTreeWork() { return Promise.resolve(false) } },
+      },
+      {
+        name: 'no-wait',
+        expected: 'waitForTreeWork-unavailable',
+        service: { rootOf(agent) { return agent } },
+      },
+      {
+        name: 'no-restrict',
+        expected: 'restrict-unavailable',
+        service: waveWaitSubagents().service,
+        mutate(root) { delete root.ctx.tools },
+      },
+    ]
+    for (const [index, entry] of cases.entries()) {
+      const cwd = join(dir, entry.name)
+      mkdirSync(cwd, { recursive: true })
+      writeProjectMarker(cwd, '{"mode":"full"}')
+      const log = join(dir, `${entry.name}.jsonl`)
+      const h = harness()
+      if (entry.service !== undefined) h.services.subagents = entry.service
+      plugin.apply(h.ctx, { log })
+      const registry = collectRegistryOf(h)
+      const root = h.main(`s-ww-missing-${index}`, [], {}, `s-ww-missing-${index}`, cwd)
+      entry.mutate?.(root)
+      h.created(root)
+      assert.equal(registry.get('dispatch_collect', root), undefined, `${entry.name}: collect stays hidden`)
+      assert.equal(h.restrictions.length, 0, `${entry.name}: wait_agent stays available`)
+      let rows = readRows(log).filter(row => row.kind === 'wave-wait')
+      assert.equal(rows.length, 1, `${entry.name}: one unavailable decision`)
+      assert.equal(rows[0].decision, 'unavailable')
+      assert.equal(rows[0].reason, entry.expected)
+      assert.equal(h.warnings.length, 1, `${entry.name}: one diagnostic`)
+      assert.match(h.warnings[0], new RegExp(entry.expected))
+      await h.preStep(root)
+      h.created(root)
+      rows = readRows(log).filter(row => row.kind === 'wave-wait')
+      assert.equal(rows.length, 1, `${entry.name}: repeated refresh repeats no decision log`)
+      assert.equal(h.warnings.length, 1, `${entry.name}: repeated refresh repeats no warning`)
+    }
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test('waveWait: registry register and include failures downgrade without touching wait_agent', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'dispatch-protocol-wavewait-registry-fail-'))
+  try {
+    const cwd = waveWaitProject(dir, 'full')
+    const log = join(dir, 'register.jsonl')
+    const originalRegister = AgentToolRegistry.prototype.register
+    let h
+    AgentToolRegistry.prototype.register = function register(tool) {
+      if (tool?.name === 'dispatch_collect') throw new Error('register refused collect')
+      return originalRegister.call(this, tool)
+    }
+    try {
+      h = harness()
+      h.services.subagents = waveWaitSubagents().service
+      assert.doesNotThrow(() => plugin.apply(h.ctx, { log }))
+    } finally {
+      AgentToolRegistry.prototype.register = originalRegister
+    }
+    const root = h.main('s-ww-register-fail', [], {}, 's-ww-register-fail', cwd)
+    h.created(root)
+    assert.equal(h.included.some(registry => registry.get('dispatch_collect') !== undefined), false)
+    assert.equal(h.restrictions.length, 0, 'registration failure never restricts wait_agent')
+    assert.equal(h.sections.length, 1, 'other mechanisms still register')
+    assert.equal(h.guards.length, 1)
+    let rows = readRows(log).filter(row => row.kind === 'wave-wait')
+    assert.deepEqual(rows.map(row => [row.decision, row.reason]), [['unavailable', 'registry-unavailable']])
+    assert.equal(h.warnings.filter(line => /collect tool unavailable/.test(line)).length, 1)
+    await h.preStep(root)
+    h.created(root)
+    rows = readRows(log).filter(row => row.kind === 'wave-wait')
+    assert.equal(rows.length, 1, 'repeated refresh logs unavailable once')
+    assert.equal(h.warnings.filter(line => /collect tool unavailable/.test(line)).length, 1)
+
+    const log2 = join(dir, 'include.jsonl')
+    const h2 = harness({
+      includeThrows: registry => registry.get('dispatch_collect') !== undefined,
+    })
+    h2.services.subagents = waveWaitSubagents().service
+    assert.doesNotThrow(() => plugin.apply(h2.ctx, { log: log2 }))
+    const root2 = h2.main('s-ww-include-fail', [], {}, 's-ww-include-fail', cwd)
+    h2.created(root2)
+    assert.equal(h2.included.length, 1, 'only the upgrade registry was included')
+    assert.equal(h2.included.some(registry => registry.get('dispatch_collect') !== undefined), false)
+    assert.equal(h2.restrictions.length, 0)
+    rows = readRows(log2).filter(row => row.kind === 'wave-wait')
+    assert.deepEqual(rows.map(row => [row.decision, row.reason]), [['unavailable', 'registry-unavailable']])
+    assert.equal(h2.warnings.filter(line => /collect tool unavailable/.test(line)).length, 1)
+    await h2.preStep(root2)
+    h2.created(root2)
+    rows = readRows(log2).filter(row => row.kind === 'wave-wait')
+    assert.equal(rows.length, 1)
+    assert.equal(h2.warnings.filter(line => /collect tool unavailable/.test(line)).length, 1)
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test('waveWait: a throwing restrict rolls collect back and leaves old behavior intact', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'dispatch-protocol-wavewait-restrict-fail-'))
+  try {
+    const cwd = waveWaitProject(dir, 'full')
+    const log = join(dir, 'restrict.jsonl')
+    const h = harness()
+    h.services.subagents = waveWaitSubagents().service
+    const root = h.main('s-ww-restrict-fail', [], {}, 's-ww-restrict-fail', cwd)
+    let restrictCalls = 0
+    root.ctx.tools = {
+      restrict() {
+        restrictCalls += 1
+        throw new Error('deny refused')
+      },
+    }
+    assert.doesNotThrow(() => plugin.apply(h.ctx, { log }))
+    const registry = collectRegistryOf(h)
+    assert.equal(registry.get('dispatch_collect', root), undefined,
+      'failed restrict immediately rolls visibility back to hidden')
+    assert.equal(restrictCalls, 1)
+    let rows = readRows(log).filter(row => row.kind === 'wave-wait')
+    assert.deepEqual(rows.map(row => [row.decision, row.reason]), [['unavailable', 'restrict-failed']])
+    assert.equal(h.warnings.filter(line => /restrict-failed/.test(line)).length, 1)
+    await h.preStep(root)
+    await h.preStep(root)
+    assert.equal(restrictCalls, 1, 'repeated refresh with the same blocked capability retries nothing')
+    assert.equal(registry.get('dispatch_collect', root), undefined)
+    rows = readRows(log).filter(row => row.kind === 'wave-wait')
+    assert.equal(rows.length, 1, 'the failed transition is logged once')
+    assert.equal(h.warnings.filter(line => /restrict-failed/.test(line)).length, 1)
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test('waveWait: dispatch_collect schema is strict and render returns status only', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'dispatch-protocol-wavewait-schema-'))
+  try {
+    const fixture = waveWaitCollectFixture(dir, 'schema')
+    const definition = fixture.definition
+    assert.ok(definition, 'the collect tool is visible to the full root')
+    assert.deepEqual(definition.parameters, {
+      type: 'object',
+      properties: {
+        timeout_ms: {
+          type: 'integer',
+          minimum: 10000,
+          maximum: 3600000,
+          description: 'Optional wait budget in milliseconds; defaults to 900000. Timeout never cancels children.',
+        },
+      },
+      required: [],
+      additionalProperties: false,
+    })
+    assert.deepEqual(validateJsonSchemaValue(definition.parameters, {}, 'args'), [])
+    assert.deepEqual(validateJsonSchemaValue(definition.parameters, { timeout_ms: 10000 }, 'args'), [])
+    assert.deepEqual(validateJsonSchemaValue(definition.parameters, { timeout_ms: 3600000 }, 'args'), [])
+    assert.equal(definition.parameters.properties.timeout_ms.minimum, 10000)
+    assert.equal(definition.parameters.properties.timeout_ms.maximum, 3600000)
+    for (const bad of [
+      { timeout_ms: 9999 },
+      { timeout_ms: 3600001 },
+      { timeout_ms: 1.5 },
+      { timeout_ms: '10000' },
+      { timeout_ms: 900000, extra: true },
+      { unknown: true },
+    ]) {
+      const schemaViolation = validateJsonSchemaValue(definition.parameters, bad, 'args').length > 0
+      let executeRejects = false
+      if (!schemaViolation) {
+        try {
+          await fixture.definition.execute(bad, { agent: fixture.root, signal: new AbortController().signal })
+        } catch (error) {
+          executeRejects = /timeout_ms/.test(error.message)
+        }
+      }
+      assert.ok(schemaViolation || executeRejects, `schema or execute rejects ${JSON.stringify(bad)}`)
+    }
+    assert.equal(fixture.waits.length, 0, 'invalid schema values never start a wait')
+    assert.equal(definition.output.schema.type, 'object')
+    assert.equal(definition.output.schema.additionalProperties, false)
+    assert.deepEqual(definition.output.schema.properties.status.enum, ['settled', 'message', 'timeout', 'idle'])
+    for (const status of ['settled', 'message', 'timeout', 'idle']) {
+      const rendered = definition.output.render({}, { status })
+      assert.equal(rendered.length, 1)
+      assert.equal(rendered[0].type, 'text')
+      assert.match(rendered[0].text, new RegExp(status))
+      assert.equal(rendered[0].text.includes('子代理正文'), false, 'render returns no child body')
+    }
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test('waveWait: settled, idle and the default 15-minute timeout return only status', async (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout'] })
+  const dir = mkdtempSync(join(tmpdir(), 'dispatch-protocol-wavewait-results-'))
+  try {
+    const fixture = waveWaitCollectFixture(dir, 'results')
+    const { root, definition, waits } = fixture
+
+    const settled = definition.execute({ timeout_ms: 10000 }, { agent: root, signal: new AbortController().signal })
+    assert.equal(waits.length, 1)
+    waits[0].deferred.resolve(true)
+    assert.deepEqual(await settled, { status: 'settled' })
+
+    const idle = definition.execute({ timeout_ms: 10000 }, { agent: root, signal: new AbortController().signal })
+    assert.equal(waits.length, 2)
+    waits[1].deferred.resolve(false)
+    assert.deepEqual(await idle, { status: 'idle' })
+
+    const timed = definition.execute({}, { agent: root, signal: new AbortController().signal })
+    assert.equal(waits.length, 3)
+    let done = false
+    timed.then(() => { done = true })
+    t.mock.timers.tick(899999)
+    await Promise.resolve()
+    assert.equal(done, false, 'the default timeout is not shorter than 900000ms')
+    t.mock.timers.tick(1)
+    assert.deepEqual(await timed, { status: 'timeout' })
+    assert.equal(done, true)
+    assert.equal(waits[2].root, root, 'waitForTreeWork receives the exact current root')
+    assert.equal(typeof fixture.subagents.cancel, 'undefined', 'timeout never cancels children')
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test('waveWait: pending user/agent messages return message read-only, ready before listeners', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'dispatch-protocol-wavewait-pending-'))
+  try {
+    const fixture = waveWaitCollectFixture(dir, 'pending')
+    const { root, definition, waits } = fixture
+    let touched = 0
+    for (const name of ['claim', 'remove', 'clear', 'splice']) {
+      root.inbox[name] = () => { touched += 1 }
+    }
+    const userMessage = { role: 'user', source: { kind: 'user' }, content: [{ type: 'text', text: 'user' }] }
+    root.inbox.nextTurn.push(userMessage)
+    const first = await definition.execute({}, { agent: root, signal: new AbortController().signal })
+    assert.deepEqual(first, { status: 'message' })
+    assert.equal(waits.length, 0, 'pending input short-circuits before waitForTreeWork')
+    assert.equal(root.inbox.nextTurn.length, 1)
+    assert.equal(root.inbox.nextTurn[0], userMessage, 'the pending message stays in the inbox')
+
+    root.inbox.nextTurn.length = 0
+    const agentMessage = { role: 'user', source: { kind: 'agent-message' }, content: [] }
+    root.inbox.nextStep.push(agentMessage)
+    const second = await definition.execute({}, { agent: root, signal: new AbortController().signal })
+    assert.deepEqual(second, { status: 'message' })
+    assert.equal(waits.length, 0)
+    assert.equal(root.inbox.nextStep[0], agentMessage)
+
+    root.inbox.nextStep.length = 0
+    const settledNotice = { role: 'user', source: { kind: 'subagent-settled' }, content: [] }
+    root.inbox.nextStep.push(settledNotice)
+    const third = definition.execute({}, { agent: root, signal: new AbortController().signal })
+    assert.equal(waits.length, 1, 'subagent-settled pending input does not short-circuit')
+    waits[0].deferred.resolve(false)
+    assert.deepEqual(await third, { status: 'idle' })
+    assert.equal(root.inbox.nextStep[0], settledNotice)
+    assert.equal(touched, 0, 'collect never claims, removes, clears or splices inbox input')
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test('waveWait: live events return early, ignore subagent-settled, and prefer pending at settle', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'dispatch-protocol-wavewait-events-'))
+  try {
+    const fixture = waveWaitCollectFixture(dir, 'events')
+    const { h, root, definition, waits } = fixture
+    let touched = 0
+    for (const name of ['claim', 'remove', 'clear', 'splice']) {
+      root.inbox[name] = () => { touched += 1 }
+    }
+
+    const first = definition.execute({}, { agent: root, signal: new AbortController().signal })
+    assert.equal(waits.length, 1)
+    let done = false
+    first.then(() => { done = true })
+    h.emitInbox(root, { role: 'user', source: { kind: 'subagent-settled' }, content: [] })
+    await Promise.resolve()
+    assert.equal(done, false, 'subagent-settled never resolves collect')
+    h.emitInbox(root, { role: 'user', source: { kind: 'agent-message' }, content: [] })
+    assert.deepEqual(await first, { status: 'message' })
+
+    const second = definition.execute({}, { agent: root, signal: new AbortController().signal })
+    assert.equal(waits.length, 2)
+    h.emitInbox(root, { role: 'user', source: { kind: 'user' }, content: [] })
+    assert.deepEqual(await second, { status: 'message' })
+    assert.equal(root.inbox.nextStep.length, 0, 'inbox stays empty; event consumption is the host’s job')
+    assert.equal(root.inbox.nextTurn.length, 0)
+
+    const third = definition.execute({}, { agent: root, signal: new AbortController().signal })
+    assert.equal(waits.length, 3)
+    const pending = { role: 'user', source: { kind: 'user' }, content: [{ type: 'text', text: 'late pending' }] }
+    root.inbox.nextStep.push(pending)
+    waits[2].deferred.resolve(true)
+    assert.deepEqual(await third, { status: 'message' }, 'settled with relevant pending input reports message')
+    assert.equal(root.inbox.nextStep.length, 1)
+    assert.equal(root.inbox.nextStep[0], pending, 'settle never consumes the pending message')
+
+    root.inbox.nextStep.length = 0
+    const fourth = definition.execute({}, { agent: root, signal: new AbortController().signal })
+    assert.equal(waits.length, 4)
+    waits[3].deferred.resolve(false)
+    assert.deepEqual(await fourth, { status: 'idle' })
+    assert.equal(touched, 0)
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test('waveWait: tool abort uses signal.reason and wait rejections propagate', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'dispatch-protocol-wavewait-abort-'))
+  try {
+    const fixture = waveWaitCollectFixture(dir, 'abort')
+    const { root, definition, waits } = fixture
+    const controller = new AbortController()
+    const aborted = definition.execute({}, { agent: root, signal: controller.signal })
+    assert.equal(waits.length, 1)
+    const reason = new Error('collect aborted by caller')
+    controller.abort(reason)
+    await assert.rejects(aborted, error => error === reason)
+    waits[0].deferred.reject(new Error('late rejection after abort'))
+    await new Promise(resolve => setImmediate(resolve))
+
+    const rejected = definition.execute({}, { agent: root, signal: new AbortController().signal })
+    assert.equal(waits.length, 2)
+    const waitError = new Error('host wait failed')
+    waits[1].deferred.reject(waitError)
+    await assert.rejects(rejected, error => error === waitError)
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test('waveWait: runner predicates, pending short-circuit and message cleanup with a fake clock', async () => {
+  const { runWaveWait, isWaveMessage, hasPendingWaveMessage } = await import('./lib/wave-wait.mjs')
+  assert.equal(isWaveMessage({ source: { kind: 'user' } }), true)
+  assert.equal(isWaveMessage({ source: { kind: 'agent-message' } }), true)
+  assert.equal(isWaveMessage({ source: { kind: 'subagent-settled' } }), false)
+  assert.equal(isWaveMessage({ source: { kind: 'other' } }), false)
+  assert.equal(isWaveMessage({}), false)
+  const inbox = { nextStep: [{ source: { kind: 'user' } }], nextTurn: [] }
+  assert.equal(hasPendingWaveMessage(inbox), true)
+  assert.equal(inbox.nextStep.length, 1, 'predicate only reads pending queues')
+  assert.equal(hasPendingWaveMessage({ nextStep: [], nextTurn: [{ source: { kind: 'agent-message' } }] }), true)
+  assert.equal(hasPendingWaveMessage({ nextStep: [{ source: { kind: 'subagent-settled' } }], nextTurn: [] }), false)
+
+  const env = waveWaitRunnerEnv()
+  env.agent.inbox.nextTurn.push({ source: { kind: 'user' } })
+  let waitCalled = 0
+  const short = await runWaveWait({
+    agent: env.agent,
+    signal: env.signal,
+    timeoutMs: 10000,
+    waitForTreeWork: () => {
+      waitCalled += 1
+      return Promise.resolve(true)
+    },
+    setTimeoutFn: env.setTimeoutFn,
+    clearTimeoutFn: env.clearTimeoutFn,
+  })
+  assert.equal(short, 'message')
+  assert.equal(waitCalled, 0)
+  assert.equal(env.timers.size, 0)
+  assert.equal(env.cleanup.offInbox, 1)
+  assert.equal(env.cleanup.abortAdded, 1)
+  assert.equal(env.cleanup.abortRemoved, 1)
+
+  const live = waveWaitRunnerEnv()
+  const deferred = waveWaitDeferred()
+  let waitStarts = 0
+  const pending = runWaveWait({
+    agent: live.agent,
+    signal: live.signal,
+    timeoutMs: 12345,
+    waitForTreeWork: () => {
+      waitStarts += 1
+      return deferred.promise
+    },
+    setTimeoutFn: live.setTimeoutFn,
+    clearTimeoutFn: live.clearTimeoutFn,
+  })
+  assert.equal(waitStarts, 1)
+  assert.equal(live.timers.get(1).ms, 12345)
+  live.emitInbox({ source: { kind: 'subagent-settled' } })
+  let done = false
+  pending.then(() => { done = true })
+  await Promise.resolve()
+  assert.equal(done, false)
+  live.emitInbox({ source: { kind: 'agent-message' } })
+  assert.equal(await pending, 'message')
+  assert.equal(live.cleanup.offInbox, 1)
+  assert.equal(live.cleanup.abortRemoved, 1)
+  assert.equal(live.timers.size, 0)
+  assert.equal(live.cleanup.cleared.length, 1)
+  deferred.resolve(true)
+  await Promise.resolve()
+
+  const raced = waveWaitRunnerEnv()
+  const raceDeferred = waveWaitDeferred()
+  raced.agent.inbox.nextStep.push({ source: { kind: 'user' } })
+  const race = runWaveWait({
+    agent: raced.agent,
+    signal: raced.signal,
+    timeoutMs: 10000,
+    waitForTreeWork: () => raceDeferred.promise,
+    setTimeoutFn: raced.setTimeoutFn,
+    clearTimeoutFn: raced.clearTimeoutFn,
+  })
+  raceDeferred.resolve(true)
+  assert.equal(await race, 'message', 'relevant pending input wins over settled')
+  assert.equal(raced.agent.inbox.nextStep.length, 1)
+})
+
+test('waveWait: runner abort, rejection, timeout and late rejections clean up and stay silent', async () => {
+  const { runWaveWait } = await import('./lib/wave-wait.mjs')
+
+  const pre = waveWaitRunnerEnv()
+  const preReason = { reason: 'already-aborted' }
+  pre.signal.aborted = true
+  pre.signal.reason = preReason
+  let preWait = 0
+  await assert.rejects(runWaveWait({
+    agent: pre.agent,
+    signal: pre.signal,
+    timeoutMs: 10000,
+    waitForTreeWork: () => {
+      preWait += 1
+      return Promise.resolve(true)
+    },
+    setTimeoutFn: pre.setTimeoutFn,
+    clearTimeoutFn: pre.clearTimeoutFn,
+  }), error => error === preReason)
+  assert.equal(preWait, 0, 'an aborted signal starts no host wait')
+  assert.equal(pre.cleanup.offInbox, 1)
+  assert.equal(pre.cleanup.abortRemoved, 1)
+  assert.equal(pre.timers.size, 0)
+
+  const active = waveWaitRunnerEnv()
+  const activeDeferred = waveWaitDeferred()
+  const activeWait = runWaveWait({
+    agent: active.agent,
+    signal: active.signal,
+    timeoutMs: 10000,
+    waitForTreeWork: () => activeDeferred.promise,
+    setTimeoutFn: active.setTimeoutFn,
+    clearTimeoutFn: active.clearTimeoutFn,
+  })
+  assert.equal(active.timers.size, 1)
+  const abortReason = new Error('stop waiting')
+  active.signal.abort(abortReason)
+  await assert.rejects(activeWait, error => error === abortReason)
+  assert.equal(active.cleanup.offInbox, 1)
+  assert.equal(active.cleanup.abortRemoved, 1)
+  assert.equal(active.timers.size, 0)
+  activeDeferred.reject(new Error('late abort rejection'))
+  await new Promise(resolve => setImmediate(resolve))
+
+  const rejected = waveWaitRunnerEnv()
+  const rejectedDeferred = waveWaitDeferred()
+  const rejectedWait = runWaveWait({
+    agent: rejected.agent,
+    signal: rejected.signal,
+    timeoutMs: 10000,
+    waitForTreeWork: () => rejectedDeferred.promise,
+    setTimeoutFn: rejected.setTimeoutFn,
+    clearTimeoutFn: rejected.clearTimeoutFn,
+  })
+  const waitError = new Error('wait rejected')
+  rejectedDeferred.reject(waitError)
+  await assert.rejects(rejectedWait, error => error === waitError)
+  assert.equal(rejected.cleanup.offInbox, 1)
+  assert.equal(rejected.cleanup.abortRemoved, 1)
+  assert.equal(rejected.timers.size, 0)
+
+  const timed = waveWaitRunnerEnv()
+  const timedDeferred = waveWaitDeferred()
+  const timedWait = runWaveWait({
+    agent: timed.agent,
+    signal: timed.signal,
+    timeoutMs: 4321,
+    waitForTreeWork: () => timedDeferred.promise,
+    setTimeoutFn: timed.setTimeoutFn,
+    clearTimeoutFn: timed.clearTimeoutFn,
+  })
+  const timer = timed.timers.get(1)
+  assert.equal(timer.ms, 4321)
+  timer.fn()
+  assert.equal(await timedWait, 'timeout')
+  assert.equal(timed.cleanup.offInbox, 1)
+  assert.equal(timed.cleanup.abortRemoved, 1)
+  assert.equal(timed.timers.size, 0)
+  assert.equal(timed.cleanup.cleared.includes(1), true)
+  timedDeferred.reject(new Error('late timeout rejection'))
+  await new Promise(resolve => setImmediate(resolve))
+
+  const sync = waveWaitRunnerEnv()
+  const syncError = new Error('synchronous wait throw')
+  await assert.rejects(runWaveWait({
+    agent: sync.agent,
+    signal: sync.signal,
+    timeoutMs: 10000,
+    waitForTreeWork: () => { throw syncError },
+    setTimeoutFn: sync.setTimeoutFn,
+    clearTimeoutFn: sync.clearTimeoutFn,
+  }), error => error === syncError)
+  assert.equal(sync.cleanup.offInbox, 1)
+  assert.equal(sync.cleanup.abortRemoved, 1)
+  assert.equal(sync.timers.size, 0)
+})
+
+test('waveWait: runner ignores inbox and timer callbacks fired synchronously during setup', async () => {
+  const { runWaveWait } = await import('./lib/wave-wait.mjs')
+
+  const early = waveWaitRunnerEnv({ syncInboxMessage: { source: { kind: 'user' } } })
+  let earlyWaits = 0
+  let earlyTimers = 0
+  const earlyResult = runWaveWait({
+    agent: early.agent,
+    signal: early.signal,
+    timeoutMs: 10000,
+    waitForTreeWork: () => {
+      earlyWaits += 1
+      return Promise.resolve(true)
+    },
+    setTimeoutFn: (fn, ms) => {
+      earlyTimers += 1
+      return early.setTimeoutFn(fn, ms)
+    },
+    clearTimeoutFn: early.clearTimeoutFn,
+  })
+  assert.equal(await earlyResult, 'message')
+  assert.equal(earlyWaits, 0, 'a message during listener registration starts no wait')
+  assert.equal(earlyTimers, 0, 'a message during listener registration creates no timer')
+  assert.equal(early.timers.size, 0)
+  assert.equal(early.cleanup.offInbox, 1, 'the inbox disposer runs exactly once')
+  assert.equal(early.cleanup.abortAdded, 0, 'no abort listener is left behind')
+  assert.equal(early.cleanup.abortRemoved, 0)
+
+  const sync = waveWaitRunnerEnv({ syncTimerCallback: true })
+  let syncWaits = 0
+  const syncResult = runWaveWait({
+    agent: sync.agent,
+    signal: sync.signal,
+    timeoutMs: 10000,
+    waitForTreeWork: () => {
+      syncWaits += 1
+      return Promise.resolve(true)
+    },
+    setTimeoutFn: sync.setTimeoutFn,
+    clearTimeoutFn: sync.clearTimeoutFn,
+  })
+  assert.equal(await syncResult, 'timeout')
+  assert.equal(syncWaits, 0, 'a timer callback fired during creation starts no wait')
+  assert.equal(sync.cleanup.offInbox, 1)
+  assert.equal(sync.cleanup.abortAdded, 1)
+  assert.equal(sync.cleanup.abortRemoved, 1)
+})
+
+test('waveWait: execute rechecks agent, live root, capability and full mode', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'dispatch-protocol-wavewait-recheck-'))
+  try {
+    const fixture = waveWaitCollectFixture(dir, 'recheck')
+    const { cwd, h, root, definition, waits, subagents } = fixture
+    await assert.rejects(definition.execute({}, {}), /calling agent/)
+    const child = h.main('s-ww-recheck-child', [], { origin: 'subagent', parentSession: 's-ww-recheck' },
+      's-ww-recheck-child', cwd)
+    await assert.rejects(definition.execute({}, { agent: child, signal: new AbortController().signal }), /root agent/)
+    const future = new Date(Date.now() + 3000)
+    writeProjectMarker(cwd, '{"mode":"auto"}')
+    utimesSync(join(cwd, 'dispatch', 'protocol.json'), future, future)
+    await assert.rejects(definition.execute({}, { agent: root, signal: new AbortController().signal }), /full mode/)
+    assert.equal(waits.length, 0, 'captured collect executes no wait outside full')
+
+    writeProjectMarker(cwd, '{"mode":"full"}')
+    const later = new Date(Date.now() + 6000)
+    utimesSync(join(cwd, 'dispatch', 'protocol.json'), later, later)
+    subagents.rootOf = () => { throw new Error('no longer live') }
+    await assert.rejects(definition.execute({}, { agent: root, signal: new AbortController().signal }), /root agent/)
+    subagents.rootOf = agent => agent
+    delete subagents.waitForTreeWork
+    await assert.rejects(definition.execute({}, { agent: root, signal: new AbortController().signal }), /unavailable/)
+    subagents.waitForTreeWork = () => {
+      const deferred = waveWaitDeferred()
+      waits.push({ root, deferred })
+      return deferred.promise
+    }
+    await assert.rejects(
+      definition.execute({ timeout_ms: 9999 }, { agent: root, signal: new AbortController().signal }),
+      /timeout_ms/,
+    )
+    assert.equal(waits.length, 0, 'invalid timeout begins no wait')
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test('waveWait: summarizeTurn counts wait and collect calls without delegations', () => {
+  assert.equal(DEFAULT_DELEGATION_TOOLS.includes('wait_agent'), false)
+  assert.equal(DEFAULT_DELEGATION_TOOLS.includes('dispatch_collect'), false)
+  const events = [
+    call(1, 'wait_agent', { timeout_ms: 30000 }, 'ww-wait-1'),
+    result(1, 'ww-wait-1', true),
+    call(1, 'dispatch_collect', {}, 'ww-collect-1'),
+    result(1, 'ww-collect-1', false),
+    call(1, 'dispatch_collect', {}, 'ww-collect-2'),
+    result(1, 'ww-collect-2', true),
+    call(2, 'wait_agent', {}, 'ww-wait-2'),
+  ]
+  const summary = summarizeTurn(events, 1, {})
+  assert.equal(summary.waitCalls, 1)
+  assert.equal(summary.collectCalls, 2)
+  assert.equal(summary.delegations, 0)
+  assert.equal(summary.writes, 0)
+  assert.equal(summary.shellWrites, 0)
+  assert.equal(summary.failedWrites, 0)
+  assert.deepEqual(summary.files, [])
+  const turn2 = summarizeTurn(events, 2, {})
+  assert.equal(turn2.waitCalls, 1)
+  assert.equal(turn2.collectCalls, 0)
+  assert.equal(turn2.delegations, 0)
+})
+
+test('waveWait: pure wait and collect turns get observation rows and first-row dedupe survives', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'dispatch-protocol-wavewait-observe-'))
+  try {
+    const h = harness()
+    plugin.apply(h.ctx, { log: false })
+    const cwd = fullProject(join(dir, 'project'))
+    const parent = h.main('s-ww-observe', [
+      call(1, 'wait_agent', { timeout_ms: 30000 }, 'ww-observe-wait'),
+      call(2, 'dispatch_collect', {}, 'ww-observe-collect-1'),
+      call(2, 'dispatch_collect', {}, 'ww-observe-collect-2'),
+      result(2, 'ww-observe-collect-2', true),
+      call(3, 'read', { file_path: 'a.ts' }, 'ww-observe-read'),
+      call(4, 'write', { file_path: 'a.ts' }, 'ww-observe-write'),
+    ], {}, 's-ww-observe', cwd)
+    h.created(parent)
+    h.turnStopping(parent, 1)
+    h.turnStopping(parent, 1)
+    h.turnStopping(parent, 2)
+    h.turnStopping(parent, 3)
+    h.turnStopping(parent, 4)
+    const rows = readFileSync(join(cwd, 'dispatch', 'runs', 's-ww-observe.jsonl'), 'utf8')
+      .trim().split('\n').map(row => JSON.parse(row))
+    assert.deepEqual(rows.map(row => row.turn), [1, 2, 4],
+      'wait and collect qualify; a read-only turn still writes no row; duplicate turn 1 is dropped')
+    assert.equal(rows[0].waitCalls, 1)
+    assert.equal(rows[0].collectCalls, 0)
+    assert.equal(rows[0].delegations, 0)
+    assert.equal(rows[0].writes, 0)
+    assert.equal(rows[1].waitCalls, 0)
+    assert.equal(rows[1].collectCalls, 2, 'failed calls still count')
+    assert.equal(rows[1].delegations, 0)
+    assert.equal(rows[2].writes, 1)
+    assert.equal(rows[2].waitCalls, 0)
+    assert.equal(rows[2].collectCalls, 0)
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test('waveWait: wait results and message contents never enter the decision log', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'dispatch-protocol-wavewait-log-'))
+  try {
+    const log = join(dir, 'decisions.jsonl')
+    const fixture = waveWaitCollectFixture(dir, 'log', { applyConfig: { log } })
+    const { h, root, definition, waits } = fixture
+    const before = readFileSync(log, 'utf8')
+    assert.equal(readRows(log).filter(row => row.kind === 'wave-wait').length, 1)
+
+    const first = definition.execute({}, { agent: root, signal: new AbortController().signal })
+    h.emitInbox(root, { source: { kind: 'user' }, content: [{ type: 'text', text: 'SECRET_CHILD_BODY' }] })
+    assert.deepEqual(await first, { status: 'message' })
+    assert.equal(readFileSync(log, 'utf8'), before, 'message content and result add no decision row')
+
+    const second = definition.execute({}, { agent: root, signal: new AbortController().signal })
+    waits[1].deferred.resolve(true)
+    assert.deepEqual(await second, { status: 'settled' })
+    const third = definition.execute({}, { agent: root, signal: new AbortController().signal })
+    waits[2].deferred.resolve(false)
+    assert.deepEqual(await third, { status: 'idle' })
+    assert.equal(readFileSync(log, 'utf8'), before, 'settled and idle add no decision rows')
+    assert.equal(readFileSync(log, 'utf8').includes('SECRET_CHILD_BODY'), false)
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+/** Fake host scopes for the independent waveWait runner tests. */
+function waveWaitRunnerEnv(options = {}) {
+  const listeners = new Map()
+  const abortListeners = new Set()
+  const timers = new Map()
+  const cleanup = { offInbox: 0, abortAdded: 0, abortRemoved: 0, cleared: [] }
+  const agent = {
+    inbox: { nextStep: [], nextTurn: [] },
+    ctx: {
+      on(name, listener) {
+        assert.equal(name, 'agent/inbox/inserted')
+        listeners.set('inbox', listener)
+        if (options.syncInboxMessage !== undefined) {
+          listener({ message: options.syncInboxMessage })
+        }
+        let off = false
+        return () => {
+          if (off) return
+          off = true
+          listeners.delete('inbox')
+          cleanup.offInbox += 1
+        }
+      },
+    },
+  }
+  const signal = {
+    aborted: false,
+    reason: undefined,
+    addEventListener(type, listener, options) {
+      assert.equal(type, 'abort')
+      assert.equal(options?.once, true)
+      abortListeners.add(listener)
+      cleanup.abortAdded += 1
+    },
+    removeEventListener(type, listener) {
+      assert.equal(type, 'abort')
+      if (abortListeners.delete(listener)) cleanup.abortRemoved += 1
+    },
+    abort(reason) {
+      this.aborted = true
+      this.reason = reason
+      for (const listener of [...abortListeners]) listener()
+    },
+  }
+  let nextTimer = 1
+  const setTimeoutFn = (fn, ms) => {
+    const id = nextTimer
+    nextTimer += 1
+    timers.set(id, { fn, ms })
+    if (options.syncTimerCallback === true) fn()
+    return id
+  }
+  const clearTimeoutFn = (id) => {
+    if (timers.delete(id)) cleanup.cleared.push(id)
+  }
+  return {
+    agent,
+    signal,
+    timers,
+    cleanup,
+    setTimeoutFn,
+    clearTimeoutFn,
+    emitInbox(message) {
+      listeners.get('inbox')?.({ message })
     },
   }
 }

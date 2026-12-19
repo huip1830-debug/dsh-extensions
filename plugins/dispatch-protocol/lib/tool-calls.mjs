@@ -346,7 +346,7 @@ export function readWorkdir(raw) {
  * @param options - `{ writeTools, delegationTools, controlPlanePatterns, shellPattern, cwd }`.
  * @param shellPattern - shell-mutation pattern for `shellWrites`; defaults to
  *   the observation tier, which excludes `git commit` (0.4.1).
- * @returns `{ writes, files, shellWrites, failedWrites, delegations }` for that turn.
+ * @returns `{ writes, files, shellWrites, failedWrites, delegations, waitCalls, collectCalls }` for that turn.
  */
 export function summarizeTurn(events, turn, options = {}, shellPattern) {
   const config = options ?? {}
@@ -365,6 +365,8 @@ export function summarizeTurn(events, turn, options = {}, shellPattern) {
   let delegations = 0
   let shellWrites = 0
   let failedWrites = 0
+  let waitCalls = 0
+  let collectCalls = 0
 
   for (const event of log) {
     if (event?.type !== 'tool/call') continue
@@ -372,6 +374,10 @@ export function summarizeTurn(events, turn, options = {}, shellPattern) {
     if (data.turn !== turn) continue
     const tool = data.name
     if (typeof tool !== 'string') continue
+
+    // 0.29.0 阶段 A：等待/收集独立计数，不进 delegations，也不受结果影响。
+    if (tool === 'wait_agent') waitCalls += 1
+    if (tool === 'dispatch_collect') collectCalls += 1
 
     if (delegationTools.includes(tool)) {
       delegations += 1
@@ -406,7 +412,7 @@ export function summarizeTurn(events, turn, options = {}, shellPattern) {
     if (command !== undefined && pattern.test(command)) shellWrites += 1
   }
 
-  return { writes: writes.length, files, shellWrites, failedWrites, delegations }
+  return { writes: writes.length, files, shellWrites, failedWrites, delegations, waitCalls, collectCalls }
 }
 
 /**

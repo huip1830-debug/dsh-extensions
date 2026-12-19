@@ -21,6 +21,8 @@
         checkpoint:
           enabled: true       # remind the parent when a child completes (judged at the parent's next turn-stopping)
           # text: ''          # overrides DEFAULT_CHECKPOINT; supports {childId} and {label}
+        waveWait:             # 0.29.0 full 根代理整波收集：dispatch_collect 只给 full 根代理，正常生效时隐藏 wait_agent
+          enabled: true       # stock 可用：只依赖宿主公开 subagents.rootOf / waitForTreeWork / tools.restrict，缺任一能力自动严格降级并保留 wait_agent；false 回滚到 0.28.0 等待行为
         # projectSwitch:        # 0.13.0 per-project switch: {"mode":"off"|"auto"|"shadow"|"full"} in a marker file
         #   enabled: true       # master switch; false restores 0.12.3 behavior (the marker file is never read)
         #   path: 'dispatch/protocol.json'   # marker file, session-cwd relative; missing/bad file falls back to auto (0.16.0)
