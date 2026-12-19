@@ -11,6 +11,7 @@
 //   - `session.header.cwd` / `session.header.createdAt` (write-policy path and freshness)
 import test from 'node:test'
 import assert from 'node:assert/strict'
+import { createHash } from 'node:crypto'
 import {
   existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, utimesSync, writeFileSync,
 } from 'node:fs'
@@ -27,6 +28,9 @@ import {
   DEFAULT_DELEGATION_TOOLS, DEFAULT_DOC_PATTERNS, DEFAULT_PWSH_MUTATION_PATTERN,
   DEFAULT_PWSH_SHELL_PATTERN, readWorkdir, summarizeTurn,
 } from './lib/tool-calls.mjs'
+import {
+  EXECUTOR_DENY_TOOLS, EXECUTOR_PRESET_ID, EXECUTOR_REQUIRED_TOOLS, READONLY_SPIKE_DENY_TOOLS,
+} from './lib/executor.mjs'
 import {
   DEFAULT_ALLOWLIST, DEFAULT_OVERRIDE_PATH, DEFAULT_WRITE_POLICY_MODE, resolveWritePolicy,
 } from './lib/write-policy.mjs'
@@ -1249,7 +1253,7 @@ test('a guard exception fails open so the host keeps working', () => {
   }
 })
 
-test('writePolicy carries the 0.9.0 defaults and rejects silent breakage', () => {
+test('writePolicy executor: carries the 0.9.0 defaults and rejects silent breakage', () => {
   const resolved = resolveConfig({})
   assert.deepEqual(resolved.writePolicy, {
     enabled: true,
@@ -1257,7 +1261,7 @@ test('writePolicy carries the 0.9.0 defaults and rejects silent breakage', () =>
     allowlist: DEFAULT_ALLOWLIST,
     overridePath: 'dispatch/override.json',
     tools: ['write', 'edit'],
-    delegationTools: ['subagent', 'subagent_fork', 'workflow', 'subagent_readonly', 'subagent_spike'],
+    delegationTools: ['subagent', 'subagent_fork', 'workflow', 'subagent_readonly', 'subagent_spike', 'subagent_exec'],
   })
   assert.deepEqual(DEFAULT_ALLOWLIST, ['dispatch/', 'docs/superpowers/specs/'])
   assert.equal(DEFAULT_OVERRIDE_PATH, 'dispatch/override.json')
@@ -3378,9 +3382,9 @@ test('0.28.0: a legacy top-level session.createdAt never anchors override freshn
   }
 })
 
-test('0.29.0/waveWait: the package declares the 0.3 host contract and ships a lockfile', () => {
+test('0.30.0/waveWait: the package declares the 0.3 host contract and ships a lockfile', () => {
   const manifest = JSON.parse(readFileSync(new URL('./package.json', import.meta.url), 'utf8'))
-  assert.equal(manifest.version, '0.29.0')
+  assert.equal(manifest.version, '0.30.0')
   assert.equal(manifest.engines?.dsh, '>=0.3.0-rc.1', 'the host gates old DSH versions before load')
   assert.equal(manifest.peerDependencies?.['@deepseek-ai/dsh-tools'], '>=0.3.0-rc.1',
     'the peer declaration shares the host instance')
@@ -3469,7 +3473,7 @@ test('0.20.0: AUTO_TEXT gates asking on evidence instead of mandating a survey f
 // 规则 4）同版冻结。`AUTO_TEXT` 保持原样——auto 档不引用只有 full 档才会注入的
 // 工具名，否则 auto 项目会看到一个不存在的工具。
 
-test('0.21.0/0.22.0/0.25.0: cordis.patch.yml declares the readonly and spike presets and their delegation tools', () => {
+test('0.21.0/0.22.0/0.25.0/executor: cordis.patch.yml declares the readonly and spike presets and their delegation tools', () => {
   // 结构断言全部走行级文本：仓库不引 YAML 依赖（与 verify-install.mjs 同口径）。
   const yml = readFileSync(new URL('./cordis.patch.yml', import.meta.url), 'utf8')
   assert.match(yml, /^\s*- id: preset-dispatch-readonly\s*$/m, 'the readonly preset is inserted')
@@ -3540,7 +3544,9 @@ test('0.21.0/0.22.0/0.25.0: cordis.patch.yml declares the readonly and spike pre
     'the persona names the spike composition and its reporting format')
   assert.doesNotMatch(spikePresetBlock, /reasoningEffort/)
 
-  const spikeToolBlock = lines.slice(spikeToolStart).join('\n')
+  const executorToolStart = lines.findIndex(line => /- id: tool-subagent-exec/.test(line))
+  assert.ok(executorToolStart > spikeToolStart, '0.30.0: the executor tool instance follows the spike pair')
+  const spikeToolBlock = lines.slice(spikeToolStart, executorToolStart).join('\n')
   for (const line of [
     /^\s*provider: spawn\s*$/m,
     /^\s*toolName: subagent_spike\s*$/m,
@@ -3842,19 +3848,33 @@ test('0.22.0/0.25.0: readonlySandbox defaults to the readonly and spike presets 
 })
 
 /** 0.22.0 fixture: a child session with a preset record and an append log. */
-function readonlyChild(id, parentId, { preset, events = [], appended = [] } = {}) {
-  return {
+function readonlyChild(id, parentId, { preset, events = [], appended = [], cwd, restrictions = [] } = {}) {
+  const child = {
     id,
+    restrictions,
     session: {
       id,
       header: {
         origin: 'subagent', parentSession: parentId, delegationDepth: 1,
+        ...(cwd === undefined ? {} : { cwd }),
         ...(preset === undefined ? {} : { agentPreset: preset }),
       },
       snapshotEvents: () => [{ type: 'subagent/descriptor', data: { label: `只读评审：${id}` } }, ...events],
       append(type, data) { appended.push({ type, data }) },
     },
+    // 0.30.0: Agent-scoped restrict mock, like `harness.main`, so visibility and
+    // role deny layers can install regardless of the preset/label mismatch.
+    ctx: {
+      tools: {
+        restrict(filter) {
+          const record = { agent: child, filter, disposed: 0 }
+          restrictions.push(record)
+          return () => { record.disposed += 1 }
+        },
+      },
+    },
   }
+  return child
 }
 
 test('0.22.0: a child composed from dispatch-readonly is narrowed at creation', () => {
@@ -3966,18 +3986,19 @@ test('0.22.0: root agents and a disabled section are never narrowed', () => {
   assert.equal(offAppended.length, 0, 'readonlySandbox.enabled:false registers nothing')
 })
 
-test('0.22.0/0.24.0/0.25.0/0.26.0/waveWait: the default text grew by a bounded amount', (t) => {
+test('0.22.0/0.24.0/0.25.0/0.26.0/waveWait/executor: the default text grew by a bounded amount', (t) => {
   // 0.21.0 实测基线：六条规则 3326 字符 + footer 702 字符。0.22.0 只改规则 1 的
   // 括号注与 footer 末两句（前缀 → preset 的归属改词），增量 22；0.24.0 在规则 4
   // 加一句工具消歧（产出物判定 + 评审修复批例外 + 拿不准走 subagent），增量约
   // 155。0.25.0 删掉 footer 的 label 前缀强制句（净减 47）并在规则 1 换成 spike
   // 半句，累计增量回落到 141。0.26.0 在规则 5 增补「提交前不得清理 dispatch/」，
-  // 增量约 160；区间上下界留出措辞微调余量，超出时把实际增量报进失败信息。
+  // 增量约 160；0.30.0 executor 在规则 1 补普通批默认 subagent_exec / 特殊能力回退
+  // standard 一句（+113）。区间上下界留出措辞微调余量，超出时把实际增量报进失败信息。
   const body = DEFAULT_RULES.reduce((sum, rule) => sum + rule.length, 0)
   const delta = (body - 3326) + (DEFAULT_FOOTER.length - 702)
   t.diagnostic(`DEFAULT_RULES ${body} 字符 / footer ${DEFAULT_FOOTER.length} 字符 / 累计增量 ${delta}`)
-  assert.ok(delta >= 130 && delta <= 560,
-    `text delta is ${delta} characters (0.21.0 baseline = 3326 body + 702 footer; 0.22.0 grew 22, 0.24.0 grew ~155, 0.25.0 shrank the footer, 0.26.0 grew ~160, 0.29.0 waveWait grew rule 3)`)
+  assert.ok(delta >= 130 && delta <= 610,
+    `text delta is ${delta} characters (0.21.0 baseline = 3326 body + 702 footer; 0.22.0 grew 22, 0.24.0 grew ~155, 0.25.0 shrank the footer, 0.26.0 grew ~160, 0.29.0 waveWait grew rule 3, 0.30.0 executor grew rule 1 by 113)`)
   assert.equal(DEFAULT_RULES.length, 6, 'the binding lands inside existing rules, never a seventh clause')
 })
 
@@ -4401,7 +4422,7 @@ function waveWaitCollectFixture(dir, name, { mode = 'full', applyConfig = quiet,
   return { cwd, h, root, registry, definition, waits, subagents }
 }
 
-test('waveWait: config defaults, explicit values and malformed sections', () => {
+test('waveWait/executor: config defaults, explicit values and malformed sections', () => {
   assert.deepEqual(resolveConfig({}).waveWait, { enabled: true })
   assert.deepEqual(resolveConfig({ waveWait: {} }).waveWait, { enabled: true })
   assert.deepEqual(resolveConfig({ waveWait: { enabled: false } }).waveWait, { enabled: false })
@@ -4423,7 +4444,8 @@ test('waveWait: config defaults, explicit values and malformed sections', () => 
     h.created(root)
     assert.equal(h.included.length, 1, 'waveWait.enabled:false includes only the upgrade registry')
     assert.equal(h.included.some(registry => registry.get('dispatch_collect') !== undefined), false)
-    assert.equal(h.restrictions.length, 0, 'the disabled mechanism never restricts wait_agent')
+    assert.equal(waitRestrictions(h).length, 0, 'the disabled mechanism never restricts wait_agent')
+    assert.equal(visibilityRestrictions(h).length, 0, 'a full root stays visible without a visibility deny')
   } finally {
     rmSync(dir, { recursive: true, force: true })
   }
@@ -4456,7 +4478,7 @@ test('waveWait: rule 3 carries collect and degradation; AUTO_TEXT and custom rul
   assert.doesNotMatch(ch.sections[0].text, /dispatch_collect/)
 })
 
-test('waveWait: visible only to full roots, then installs exactly one wait_agent deny', () => {
+test('waveWait/executor: visible only to full roots, then installs exactly one wait_agent deny', () => {
   const dir = mkdtempSync(join(tmpdir(), 'dispatch-protocol-wavewait-visible-'))
   try {
     const cwds = {
@@ -4484,9 +4506,16 @@ test('waveWait: visible only to full roots, then installs exactly one wait_agent
       assert.equal(registry.get('dispatch_collect', history[key]), undefined,
         `${key} must not see dispatch_collect`)
     }
-    assert.equal(h.restrictions.length, 1, 'only the full root gets one restriction')
-    assert.equal(h.restrictions[0].agent, history.full)
-    assert.deepEqual(h.restrictions[0].filter, { deny: ['wait_agent'] })
+    const waitDenies = waitRestrictions(h)
+    assert.equal(waitDenies.length, 1, 'only the full root gets one wait_agent deny')
+    assert.equal(waitDenies[0].agent, history.full)
+    assert.deepEqual(waitDenies[0].filter, { deny: ['wait_agent'] })
+    assert.equal(visibilityRestrictions(h, history.full).length, 0,
+      'a full root carries no subagent_exec visibility deny')
+    for (const key of ['auto', 'off', 'shadow', 'child']) {
+      assert.equal(visibilityRestrictions(h, history[key]).length, 1,
+        `${key} gets exactly one subagent_exec visibility deny`)
+    }
     assert.equal(fake.calls.rootOf.includes(history.child), false,
       'created subagents are excluded before rootOf is consulted')
     assert.equal(fake.calls.waitForTreeWork.length, 0, 'visibility refresh never starts a wait')
@@ -4494,19 +4523,26 @@ test('waveWait: visible only to full roots, then installs exactly one wait_agent
     const createdRoot = h.main('s-ww-created-full', [], {}, 's-ww-created-full', cwds.full)
     h.created(createdRoot)
     assert.equal(registry.get('dispatch_collect', createdRoot)?.name, 'dispatch_collect')
-    assert.equal(h.restrictions.length, 2)
-    assert.equal(h.restrictions[1].agent, createdRoot)
+    const waitDeniesAfterCreate = waitRestrictions(h)
+    assert.equal(waitDeniesAfterCreate.length, 2)
+    assert.equal(waitDeniesAfterCreate[1].agent, createdRoot)
+    assert.equal(visibilityRestrictions(h, createdRoot).length, 0,
+      'a created full root carries no visibility deny')
     const createdChild = h.main('s-ww-created-child', [],
       { origin: 'subagent', parentSession: 's-ww-created-full' }, 's-ww-created-child', cwds.full)
     h.created(createdChild)
     assert.equal(registry.get('dispatch_collect', createdChild), undefined)
-    assert.equal(h.restrictions.length, 2, 'a subagent never installs collect or deny')
+    assert.equal(waitRestrictions(h).length, 2, 'a subagent never installs collect or a wait_agent deny')
+    assert.equal(visibilityRestrictions(h, createdChild).length, 1,
+      'a created subagent still gets the default subagent_exec visibility deny')
+    assert.equal(fake.calls.rootOf.includes(createdChild), false,
+      'created subagents are excluded before rootOf is consulted')
   } finally {
     rmSync(dir, { recursive: true, force: true })
   }
 })
 
-test('waveWait: repeated refresh is idempotent and never double-sets or double-restricts', async () => {
+test('waveWait/executor: repeated refresh is idempotent and never double-sets or double-restricts', async () => {
   const dir = mkdtempSync(join(tmpdir(), 'dispatch-protocol-wavewait-idem-'))
   try {
     const log = join(dir, 'decisions.jsonl')
@@ -4517,7 +4553,8 @@ test('waveWait: repeated refresh is idempotent and never double-sets or double-r
     plugin.apply(h.ctx, { log })
     const registry = collectRegistryOf(h)
     assert.equal(registry.get('dispatch_collect', root)?.name, 'dispatch_collect')
-    assert.equal(h.restrictions.length, 1)
+    assert.equal(waitRestrictions(h).length, 1)
+    assert.equal(visibilityRestrictions(h).length, 0)
     let setCalls = 0
     const originalSet = registry.set.bind(registry)
     registry.set = (...args) => {
@@ -4529,8 +4566,8 @@ test('waveWait: repeated refresh is idempotent and never double-sets or double-r
     h.created(root)
     h.sessionEvent({ id: 's-ww-idem' }, { type: 'agent-preset/selected', data: { agentPreset: 'other' } })
     assert.equal(setCalls, 0, 'same target state performs no registry.set')
-    assert.equal(h.restrictions.length, 1, 'the deny is installed once')
-    assert.equal(h.restrictions[0].disposed, 0, 'no disposer ran while still active')
+    assert.equal(waitRestrictions(h).length, 1, 'the deny is installed once')
+    assert.equal(waitRestrictions(h)[0].disposed, 0, 'no disposer ran while still active')
     const rows = readRows(log).filter(row => row.kind === 'wave-wait')
     assert.deepEqual(rows.map(row => row.decision), ['applied'])
     assert.equal(h.warnings.length, 0)
@@ -4539,7 +4576,7 @@ test('waveWait: repeated refresh is idempotent and never double-sets or double-r
   }
 })
 
-test('waveWait: losing waitForTreeWork after apply restores, logs unavailable once and reapplies on recovery', async () => {
+test('waveWait/executor: losing waitForTreeWork after apply restores, logs unavailable once and reapplies on recovery', async () => {
   const dir = mkdtempSync(join(tmpdir(), 'dispatch-protocol-wavewait-capability-loss-'))
   try {
     const log = join(dir, 'decisions.jsonl')
@@ -4551,15 +4588,15 @@ test('waveWait: losing waitForTreeWork after apply restores, logs unavailable on
     plugin.apply(h.ctx, { log })
     const registry = collectRegistryOf(h)
     assert.equal(registry.get('dispatch_collect', root)?.name, 'dispatch_collect')
-    assert.equal(h.restrictions.length, 1)
-    assert.equal(h.restrictions[0].disposed, 0)
+    assert.equal(waitRestrictions(h).length, 1)
+    assert.equal(waitRestrictions(h)[0].disposed, 0)
 
     const originalWait = fake.service.waitForTreeWork
     delete fake.service.waitForTreeWork
     await h.preStep(root)
     assert.equal(registry.get('dispatch_collect', root), undefined,
       'losing waitForTreeWork hides collect')
-    assert.equal(h.restrictions[0].disposed, 1,
+    assert.equal(waitRestrictions(h)[0].disposed, 1,
       'the saved deny disposer runs exactly once')
     let rows = readRows(log).filter(row => row.kind === 'wave-wait')
     assert.deepEqual(rows.map(row => [row.decision, row.reason]), [
@@ -4571,8 +4608,8 @@ test('waveWait: losing waitForTreeWork after apply restores, logs unavailable on
 
     await h.preStep(root)
     await h.preStep(root)
-    assert.equal(h.restrictions.length, 1, 'repeated preStep installs no restriction')
-    assert.equal(h.restrictions[0].disposed, 1, 'repeated preStep disposes nothing again')
+    assert.equal(waitRestrictions(h).length, 1, 'repeated preStep installs no restriction')
+    assert.equal(waitRestrictions(h)[0].disposed, 1, 'repeated preStep disposes nothing again')
     rows = readRows(log).filter(row => row.kind === 'wave-wait')
     assert.equal(rows.length, 3, 'repeated refresh repeats no decision rows')
     assert.equal(h.warnings.filter(line => /waitForTreeWork-unavailable/.test(line)).length, 1,
@@ -4582,8 +4619,8 @@ test('waveWait: losing waitForTreeWork after apply restores, logs unavailable on
     await h.preStep(root)
     assert.equal(registry.get('dispatch_collect', root)?.name, 'dispatch_collect',
       'recovered capability reapplies collect')
-    assert.equal(h.restrictions.length, 2, 'recovery installs exactly one new restriction')
-    assert.equal(h.restrictions[1].disposed, 0)
+    assert.equal(waitRestrictions(h).length, 2, 'recovery installs exactly one new restriction')
+    assert.equal(waitRestrictions(h)[1].disposed, 0)
     rows = readRows(log).filter(row => row.kind === 'wave-wait')
     assert.deepEqual(rows.map(row => row.decision), ['applied', 'restored', 'unavailable', 'applied'])
     assert.equal(h.warnings.filter(line => /waitForTreeWork-unavailable/.test(line)).length, 1)
@@ -4592,7 +4629,7 @@ test('waveWait: losing waitForTreeWork after apply restores, logs unavailable on
   }
 })
 
-test('waveWait: /dispatch mode switches restore and reapply while preserving wait_agent', () => {
+test('waveWait/executor: /dispatch mode switches restore and reapply while preserving wait_agent', () => {
   const dir = mkdtempSync(join(tmpdir(), 'dispatch-protocol-wavewait-modes-'))
   try {
     const log = join(dir, 'decisions.jsonl')
@@ -4606,8 +4643,11 @@ test('waveWait: /dispatch mode switches restore and reapply while preserving wai
     const auto = runCommand(h, 'auto', root)
     assert.equal(auto.kind, 'success')
     assert.equal(registry.get('dispatch_collect', root), undefined, 'auto hides collect')
-    assert.equal(h.restrictions.length, 1)
-    assert.equal(h.restrictions[0].disposed, 1, 'auto disposes the exact deny restriction')
+    assert.equal(waitRestrictions(h).length, 1)
+    assert.equal(waitRestrictions(h)[0].disposed, 1, 'auto disposes the exact wait deny restriction')
+    assert.equal(visibilityRestrictions(h, root).length, 1,
+      'auto installs the subagent_exec visibility deny')
+    assert.equal(visibilityRestrictions(h, root)[0].disposed, 0)
     let rows = readRows(log).filter(row => row.kind === 'wave-wait')
     assert.deepEqual(rows.map(row => row.decision), ['applied', 'restored'])
     assert.equal(rows[1].reason, 'project-auto')
@@ -4615,11 +4655,16 @@ test('waveWait: /dispatch mode switches restore and reapply while preserving wai
     const full = runCommand(h, 'full', root)
     assert.equal(full.kind, 'success')
     assert.equal(registry.get('dispatch_collect', root)?.name, 'dispatch_collect', 'full reapplies collect')
-    assert.equal(h.restrictions.length, 2)
-    assert.equal(h.restrictions[1].disposed, 0)
+    assert.equal(waitRestrictions(h).length, 2)
+    assert.equal(waitRestrictions(h)[1].disposed, 0)
+    assert.equal(visibilityRestrictions(h, root).length, 1,
+      'full lifts the saved visibility deny without adding another')
+    assert.equal(visibilityRestrictions(h, root)[0].disposed, 1)
     const again = runCommand(h, 'full', root)
     assert.equal(again.kind, 'success')
-    assert.equal(h.restrictions.length, 2, 'repeating full does not stack another deny')
+    assert.equal(waitRestrictions(h).length, 2, 'repeating full does not stack another wait deny')
+    assert.equal(visibilityRestrictions(h, root).length, 1,
+      'repeating full does not stack another visibility deny')
     rows = readRows(log).filter(row => row.kind === 'wave-wait')
     assert.deepEqual(rows.map(row => row.decision), ['applied', 'restored', 'applied'])
   } finally {
@@ -4627,7 +4672,7 @@ test('waveWait: /dispatch mode switches restore and reapply while preserving wai
   }
 })
 
-test('waveWait: /dispatch init and the upgrade tool both use the composite refresh', async () => {
+test('waveWait/executor: /dispatch init and the upgrade tool both use the composite refresh', async () => {
   const dir = mkdtempSync(join(tmpdir(), 'dispatch-protocol-wavewait-writes-'))
   try {
     const log = join(dir, 'upgrade.jsonl')
@@ -4638,15 +4683,22 @@ test('waveWait: /dispatch init and the upgrade tool both use the composite refre
     plugin.apply(h.ctx, { log })
     const collect = collectRegistryOf(h)
     assert.equal(collect.get('dispatch_collect', root), undefined, 'auto hides collect')
-    assert.equal(h.restrictions.length, 0)
+    assert.equal(waitRestrictions(h).length, 0)
+    assert.equal(visibilityRestrictions(h, root).length, 1,
+      'auto installs the default subagent_exec visibility deny')
+    assert.equal(visibilityRestrictions(h, root)[0].disposed, 0)
     const upgrade = registryOf(h).get('dispatch_upgrade_full', root)
     assert.ok(upgrade, 'auto still exposes the upgrade tool')
     const text = await upgrade.execute({ confirmed: true }, { agent: root })
     assert.match(text, /已切换为 full/)
     assert.equal(collect.get('dispatch_collect', root)?.name, 'dispatch_collect',
       'the upgrade write refreshes collect immediately')
-    assert.equal(h.restrictions.length, 1)
-    assert.deepEqual(h.restrictions[0].filter, { deny: ['wait_agent'] })
+    assert.equal(waitRestrictions(h).length, 1)
+    assert.deepEqual(waitRestrictions(h)[0].filter, { deny: ['wait_agent'] })
+    assert.equal(waitRestrictions(h)[0].disposed, 0)
+    assert.equal(visibilityRestrictions(h, root).length, 1,
+      'the upgrade write lifts the saved visibility deny')
+    assert.equal(visibilityRestrictions(h, root)[0].disposed, 1)
     assert.equal(registryOf(h).get('dispatch_upgrade_full', root), undefined)
 
     const log2 = join(dir, 'init.jsonl')
@@ -4662,14 +4714,17 @@ test('waveWait: /dispatch init and the upgrade tool both use the composite refre
     assert.equal(init.kind, 'success', init.text)
     assert.equal(collect2.get('dispatch_collect', root2)?.name, 'dispatch_collect',
       '/dispatch init refreshes the full root through the composite refresh')
-    assert.equal(h2.restrictions.length, 1)
+    assert.equal(waitRestrictions(h2).length, 1)
+    assert.equal(visibilityRestrictions(h2, root2).length, 1)
+    assert.equal(visibilityRestrictions(h2, root2)[0].disposed, 1,
+      '/dispatch init lifts the auto visibility deny')
     assert.equal(readRows(log2).filter(row => row.kind === 'wave-wait' && row.decision === 'applied').length, 1)
   } finally {
     rmSync(dir, { recursive: true, force: true })
   }
 })
 
-test('waveWait: unload and agent disposal clean visibility, deny disposers and records', () => {
+test('waveWait/executor: unload and agent disposal clean visibility, deny disposers and records', () => {
   const dir = mkdtempSync(join(tmpdir(), 'dispatch-protocol-wavewait-cleanup-'))
   try {
     const cwd = waveWaitProject(dir, 'full')
@@ -4681,8 +4736,8 @@ test('waveWait: unload and agent disposal clean visibility, deny disposers and r
     const registry = collectRegistryOf(h)
     assert.equal(registry.get('dispatch_collect', root)?.name, 'dispatch_collect')
     h.unload()
-    assert.equal(h.restrictions.length, 1)
-    assert.equal(h.restrictions[0].disposed, 1, 'unload restores the saved restriction once')
+    assert.equal(waitRestrictions(h).length, 1)
+    assert.equal(waitRestrictions(h)[0].disposed, 1, 'unload restores the saved restriction once')
     assert.equal(registry.get('dispatch_collect', root), undefined, 'unload hides collect')
     const rows = readRows(log).filter(row => row.kind === 'wave-wait')
     assert.deepEqual(rows.map(row => row.decision), ['applied', 'restored'])
@@ -4696,11 +4751,11 @@ test('waveWait: unload and agent disposal clean visibility, deny disposers and r
     const registry2 = collectRegistryOf(h2)
     assert.equal(registry2.get('dispatch_collect', root2)?.name, 'dispatch_collect')
     h2.disposed(root2)
-    assert.equal(h2.restrictions.length, 1)
-    assert.equal(h2.restrictions[0].disposed, 1, 'agent disposal restores the saved restriction')
+    assert.equal(waitRestrictions(h2).length, 1)
+    assert.equal(waitRestrictions(h2)[0].disposed, 1, 'agent disposal restores the saved restriction')
     assert.equal(registry2.get('dispatch_collect', root2), undefined, 'agent disposal clears collect visibility')
     h2.disposed(root2)
-    assert.equal(h2.restrictions[0].disposed, 1, 'a repeated disposal event is a no-op')
+    assert.equal(waitRestrictions(h2)[0].disposed, 1, 'a repeated disposal event is a no-op')
     const rows2 = readRows(log2).filter(row => row.kind === 'wave-wait')
     assert.deepEqual(rows2.map(row => row.decision), ['applied', 'restored'])
     assert.equal(rows2[1].reason, 'agent-disposed')
@@ -4709,7 +4764,7 @@ test('waveWait: unload and agent disposal clean visibility, deny disposers and r
   }
 })
 
-test('waveWait: missing subagents, rootOf, waitForTreeWork or restrict keeps old behavior', async () => {
+test('waveWait/executor: missing subagents, rootOf, waitForTreeWork or restrict keeps old behavior', async () => {
   const dir = mkdtempSync(join(tmpdir(), 'dispatch-protocol-wavewait-missing-'))
   try {
     const cases = [
@@ -4744,25 +4799,40 @@ test('waveWait: missing subagents, rootOf, waitForTreeWork or restrict keeps old
       entry.mutate?.(root)
       h.created(root)
       assert.equal(registry.get('dispatch_collect', root), undefined, `${entry.name}: collect stays hidden`)
-      assert.equal(h.restrictions.length, 0, `${entry.name}: wait_agent stays available`)
+      assert.equal(waitRestrictions(h).length, 0, `${entry.name}: wait_agent stays available`)
+      const visibilityDenies = visibilityRestrictions(h, root)
+      if (entry.expected === 'subagents-unavailable' || entry.expected === 'rootOf-unavailable') {
+        assert.equal(visibilityDenies.length, 1,
+          `${entry.name}: executor visibility stays hidden even when rootOf is unavailable`)
+        assert.equal(visibilityDenies[0].disposed, 0)
+        assert.equal(h.warnings.filter(line => /executor visibility unavailable/.test(line)).length, 1,
+          `${entry.name}: visibility logs one diagnostic`)
+      } else {
+        assert.equal(visibilityDenies.length, 0,
+          `${entry.name}: a provable full root needs no visibility deny`)
+      }
       let rows = readRows(log).filter(row => row.kind === 'wave-wait')
       assert.equal(rows.length, 1, `${entry.name}: one unavailable decision`)
       assert.equal(rows[0].decision, 'unavailable')
       assert.equal(rows[0].reason, entry.expected)
-      assert.equal(h.warnings.length, 1, `${entry.name}: one diagnostic`)
-      assert.match(h.warnings[0], new RegExp(entry.expected))
+      const waveWarnings = () => h.warnings.filter(line => /collect unavailable/.test(line))
+      assert.equal(waveWarnings().length, 1, `${entry.name}: one wave diagnostic`)
+      assert.match(waveWarnings()[0], new RegExp(entry.expected))
       await h.preStep(root)
       h.created(root)
       rows = readRows(log).filter(row => row.kind === 'wave-wait')
       assert.equal(rows.length, 1, `${entry.name}: repeated refresh repeats no decision log`)
-      assert.equal(h.warnings.length, 1, `${entry.name}: repeated refresh repeats no warning`)
+      assert.equal(waveWarnings().length, 1, `${entry.name}: repeated refresh repeats no warning`)
+      assert.equal(visibilityRestrictions(h, root).length,
+        entry.expected === 'subagents-unavailable' || entry.expected === 'rootOf-unavailable' ? 1 : 0,
+        `${entry.name}: repeated refresh never stacks visibility denies`)
     }
   } finally {
     rmSync(dir, { recursive: true, force: true })
   }
 })
 
-test('waveWait: registry register and include failures downgrade without touching wait_agent', async () => {
+test('waveWait/executor: registry register and include failures downgrade without touching wait_agent', async () => {
   const dir = mkdtempSync(join(tmpdir(), 'dispatch-protocol-wavewait-registry-fail-'))
   try {
     const cwd = waveWaitProject(dir, 'full')
@@ -4783,7 +4853,8 @@ test('waveWait: registry register and include failures downgrade without touchin
     const root = h.main('s-ww-register-fail', [], {}, 's-ww-register-fail', cwd)
     h.created(root)
     assert.equal(h.included.some(registry => registry.get('dispatch_collect') !== undefined), false)
-    assert.equal(h.restrictions.length, 0, 'registration failure never restricts wait_agent')
+    assert.equal(waitRestrictions(h).length, 0, 'registration failure never restricts wait_agent')
+    assert.equal(visibilityRestrictions(h).length, 0, 'a full root stays visible with no visibility deny')
     assert.equal(h.sections.length, 1, 'other mechanisms still register')
     assert.equal(h.guards.length, 1)
     let rows = readRows(log).filter(row => row.kind === 'wave-wait')
@@ -4805,7 +4876,8 @@ test('waveWait: registry register and include failures downgrade without touchin
     h2.created(root2)
     assert.equal(h2.included.length, 1, 'only the upgrade registry was included')
     assert.equal(h2.included.some(registry => registry.get('dispatch_collect') !== undefined), false)
-    assert.equal(h2.restrictions.length, 0)
+    assert.equal(waitRestrictions(h2).length, 0)
+    assert.equal(visibilityRestrictions(h2).length, 0)
     rows = readRows(log2).filter(row => row.kind === 'wave-wait')
     assert.deepEqual(rows.map(row => [row.decision, row.reason]), [['unavailable', 'registry-unavailable']])
     assert.equal(h2.warnings.filter(line => /collect tool unavailable/.test(line)).length, 1)
@@ -4819,7 +4891,7 @@ test('waveWait: registry register and include failures downgrade without touchin
   }
 })
 
-test('waveWait: a throwing restrict rolls collect back and leaves old behavior intact', async () => {
+test('waveWait/executor: a throwing restrict rolls collect back and leaves old behavior intact', async () => {
   const dir = mkdtempSync(join(tmpdir(), 'dispatch-protocol-wavewait-restrict-fail-'))
   try {
     const cwd = waveWaitProject(dir, 'full')
@@ -5545,4 +5617,1298 @@ test('0.29.0/install-files: package manifest keeps the dev-only lockfile out of 
   assert.ok(!manifest.files.includes('package-lock.json'), 'lockfile 不进 package.files')
   assert.ok(!manifest.files.some(entry => entry.includes('package-lock')),
     '打包清单不声明任何 lockfile')
+})
+
+// ---------------------------------------------------------------------------
+// 0.30.0 阶段 B1：executor 运行面（patch / config / 常量 / 观测纯逻辑）。
+
+function executorPatchText() {
+  return readFileSync(new URL('./cordis.patch.yml', import.meta.url), 'utf8').replace(/\r\n/g, '\n')
+}
+
+function executorPatchRow(yml, id) {
+  const lines = yml.split('\n')
+  const start = lines.indexOf(`    - id: ${id}`)
+  assert.ok(start >= 0, `missing insert row ${id}`)
+  let end = start + 1
+  while (end < lines.length && !/^ {4}- id: /.test(lines[end])) end += 1
+  return lines.slice(start, end).join('\n')
+}
+
+function executorPresetEntry(presetBlock, id) {
+  const lines = presetBlock.split('\n')
+  const start = lines.indexOf(`          - id: ${id}`)
+  assert.ok(start >= 0, `missing preset entry ${id}`)
+  let end = start + 1
+  while (end < lines.length && !/^ {10}- id: /.test(lines[end])) end += 1
+  return lines.slice(start, end).join('\n')
+}
+
+test('executor: config defaults to enabled and validates the section strictly', () => {
+  assert.deepEqual(resolveConfig({}).executor, { enabled: true })
+  assert.deepEqual(resolveConfig({ executor: {} }).executor, { enabled: true })
+  assert.deepEqual(resolveConfig({ executor: { enabled: false } }).executor, { enabled: false })
+  assert.deepEqual(resolveConfig({ executor: { enabled: true } }).executor, { enabled: true })
+  for (const bad of [null, 42, 'on', [], true]) {
+    assert.throws(() => resolveConfig({ executor: bad }), /executor must be an object/)
+  }
+  for (const bad of ['yes', 1, null, {}, []]) {
+    assert.throws(() => resolveConfig({ executor: { enabled: bad } }), /executor\.enabled must be a boolean/)
+  }
+
+  // Independent switches: executor default stays true when waveWait is off, and
+  // a top-level disabled profile still parses the executor default.
+  assert.deepEqual(resolveConfig({ executor: { enabled: false } }).waveWait, { enabled: true })
+  assert.deepEqual(resolveConfig({ waveWait: { enabled: false } }).executor, { enabled: true })
+  assert.equal(resolveConfig({ enabled: false }).enabled, false)
+  assert.equal(resolveConfig({ enabled: false }).executor.enabled, true)
+  assert.deepEqual(DEFAULT_READONLY_SANDBOX_PRESETS, ['dispatch-readonly', 'dispatch-spike'])
+  assert.equal(DEFAULT_READONLY_SANDBOX_PRESETS.includes('dispatch-executor'), false)
+})
+
+test('executor: lib/executor.mjs exports exactly the six frozen constants and tool lists', async () => {
+  const mod = await import('./lib/executor.mjs')
+  assert.deepEqual(Object.keys(mod).sort(), [
+    'DELEGATION_AND_WORKFLOW_TOOLS',
+    'EXECUTOR_DENY_TOOLS',
+    'EXECUTOR_PRESET_ID',
+    'EXECUTOR_REQUIRED_TOOLS',
+    'EXECUTOR_TOOL_NAME',
+    'READONLY_SPIKE_DENY_TOOLS',
+  ])
+  assert.equal(mod.EXECUTOR_TOOL_NAME, 'subagent_exec')
+  assert.equal(mod.EXECUTOR_PRESET_ID, 'dispatch-executor')
+  assert.deepEqual(mod.DELEGATION_AND_WORKFLOW_TOOLS, [
+    'subagent', 'subagent_fork', 'subagent_readonly', 'subagent_spike', 'subagent_exec', 'workflow',
+  ])
+  assert.deepEqual(mod.READONLY_SPIKE_DENY_TOOLS, [
+    'cua_run_code', ...mod.DELEGATION_AND_WORKFLOW_TOOLS,
+  ])
+  assert.deepEqual(mod.EXECUTOR_REQUIRED_TOOLS, [
+    'read', 'write', 'edit', 'apply_patch', 'read_image', 'glob', 'grep',
+    'job_list', 'job_output', 'job_kill', 'skill', 'send_message',
+  ])
+  const expectedDeny = [
+    'cua_run_code',
+    'create_goal', 'get_goal', 'update_goal',
+    'schedule_create', 'schedule_edit', 'schedule_list', 'schedule_view',
+    'todo_write', 'plugin_manager', 'workflow',
+    'subagent', 'subagent_fork', 'subagent_readonly', 'subagent_spike', 'subagent_exec',
+    'list_subagent_models', 'dispatch_collect', 'dispatch_upgrade_full',
+    'wait_agent', 'list_agents', 'interrupt_agent',
+    'ask_user_question', 'web_search', 'web_fetch',
+    'present', 'load_workspace_dependencies', 'cordis_inspect',
+  ]
+  assert.deepEqual([...mod.EXECUTOR_DENY_TOOLS].sort(), [...expectedDeny].sort())
+  assert.equal(new Set(mod.EXECUTOR_DENY_TOOLS).size, mod.EXECUTOR_DENY_TOOLS.length,
+    'executor deny list has no duplicates')
+})
+
+test('executor: deny lists never contain required tools or platform shells', async () => {
+  const mod = await import('./lib/executor.mjs')
+  for (const tool of mod.EXECUTOR_REQUIRED_TOOLS) {
+    assert.equal(mod.EXECUTOR_DENY_TOOLS.includes(tool), false, `${tool} must stay visible to executor`)
+    assert.equal(mod.READONLY_SPIKE_DENY_TOOLS.includes(tool), false,
+      `${tool} must not be denied twice on readonly/spike`)
+  }
+  for (const shell of ['bash', 'pwsh']) {
+    assert.equal(mod.EXECUTOR_DENY_TOOLS.includes(shell), false, `${shell} must not be denied by executor`)
+    assert.equal(mod.READONLY_SPIKE_DENY_TOOLS.includes(shell), false, `${shell} must not be denied on spike`)
+  }
+  for (const tool of mod.DELEGATION_AND_WORKFLOW_TOOLS) {
+    assert.equal(mod.READONLY_SPIKE_DENY_TOOLS.includes(tool), true,
+      `${tool} must be denied to readonly/spike`)
+  }
+  assert.equal(mod.READONLY_SPIKE_DENY_TOOLS.includes('cua_run_code'), true)
+  assert.equal(mod.EXECUTOR_DENY_TOOLS.includes('send_message'), false)
+  assert.equal(mod.EXECUTOR_DENY_TOOLS.includes('read_image'), false)
+})
+
+test('executor: cordis.patch.yml inserts the executor preset and tool once with stock fields only', () => {
+  const yml = executorPatchText()
+  for (const id of ['preset-dispatch-executor', 'tool-subagent-exec']) {
+    assert.equal(yml.split('\n').filter(line => line === `    - id: ${id}`).length, 1,
+      `${id} is a unique insert row`)
+  }
+  const ids = [...yml.matchAll(/^ {4}- id: (\S+)\s*$/gm)].map(match => match[1])
+  assert.equal(new Set(ids).size, ids.length, 'all insert row ids are unique')
+  assert.ok(ids.includes('preset-dispatch-executor'))
+  assert.ok(ids.includes('tool-subagent-exec'))
+
+  const preset = executorPatchRow(yml, 'preset-dispatch-executor')
+  assert.match(preset, /^\s*name: '@deepseek-ai\/dsh-agent-preset'\s*$/m)
+  assert.match(preset, /^\s*id: dispatch-executor\s*$/m)
+  assert.match(preset, /^\s*order: 92\s*$/m)
+
+  const tool = executorPatchRow(yml, 'tool-subagent-exec')
+  assert.match(tool, /^\s*name: '@deepseek-ai\/dsh-tool-subagent'\s*$/m)
+  for (const line of [
+    /^\s*provider: spawn\s*$/m,
+    /^\s*toolName: subagent_exec\s*$/m,
+    /^\s*agentPreset: dispatch-executor\s*$/m,
+    /^\s*modelSelection: true\s*$/m,
+    /^\s*modelDiscovery: false\s*$/m,
+  ]) {
+    assert.match(tool, line)
+  }
+  const toolConfigKeys = [...tool.matchAll(/^ {8}([A-Za-z]+):/gm)].map(match => match[1]).sort()
+  assert.deepEqual(toolConfigKeys,
+    ['agentPreset', 'modelDiscovery', 'modelSelection', 'provider', 'toolName'],
+    'the executor tool config carries exactly the five frozen fields')
+  assert.doesNotMatch(tool, /agentOptions|allowedAgentPresets|reasoningEffort|deepseek-official|^\s*model:/m,
+    'no repository-level route pinning or effort in the executor tool')
+})
+
+test('executor: preset uses the required stock composition and platform shells', () => {
+  const yml = executorPatchText()
+  const preset = executorPatchRow(yml, 'preset-dispatch-executor')
+  const entryIds = [...preset.matchAll(/^ {10}- id: (\S+)\s*$/gm)].map(match => match[1])
+  assert.deepEqual(entryIds, [
+    'persona', 'agent-instructions', 'tool-fs', 'tool-fs-search', 'tool-bash', 'tool-pwsh',
+    'tool-jobs', 'skill-filesystem', 'tool-skill', 'tool-subagent-control', 'compaction',
+  ])
+  const entryNames = [...preset.matchAll(/^ {12}name: (.+?)\s*$/gm)]
+    .map(match => match[1].replace(/^'|'$/g, ''))
+  assert.deepEqual(entryNames, [
+    '@deepseek-ai/dsh-persona',
+    '@deepseek-ai/dsh-agent-instructions',
+    '@deepseek-ai/dsh-tool-fs',
+    '@deepseek-ai/dsh-tool-fs-search',
+    '@deepseek-ai/dsh-tool-bash',
+    '@deepseek-ai/dsh-tool-pwsh',
+    '@deepseek-ai/dsh-tool-jobs',
+    '@deepseek-ai/dsh-skill-filesystem',
+    '@deepseek-ai/dsh-tool-skill',
+    '@deepseek-ai/dsh-tool-subagent-control',
+    'cordis:group',
+  ])
+
+  const persona = executorPresetEntry(preset, 'persona')
+  assert.match(persona, /NEEDS_CONTEXT/)
+  assert.match(persona, /send_message/)
+  assert.match(persona, /不得自行扩大工具面/)
+  assert.match(persona, /standard/)
+
+  const instructions = executorPresetEntry(preset, 'agent-instructions')
+  assert.match(instructions, /name: '@deepseek-ai\/dsh-agent-instructions'/)
+  assert.match(instructions, /^\s*maxBytes: 65536\s*$/m)
+
+  const fsBlock = executorPresetEntry(preset, 'tool-fs')
+  assert.match(fsBlock, /name: '@deepseek-ai\/dsh-tool-fs'/)
+  for (const key of ['read', 'readImage', 'write', 'edit', 'applyPatch']) {
+    assert.match(fsBlock, new RegExp(`^\\s*${key}: true\\s*$`, 'm'), `tool-fs.${key} stays enabled`)
+  }
+
+  const search = executorPresetEntry(preset, 'tool-fs-search')
+  assert.match(search, /name: '@deepseek-ai\/dsh-tool-fs-search'/)
+  assert.match(search, /^\s*sampleOverCapGlobResults: false\s*$/m)
+
+  const bash = executorPresetEntry(preset, 'tool-bash')
+  assert.match(bash, /name: '@deepseek-ai\/dsh-tool-bash'/)
+  assert.match(bash, /^\s*disabled: !!js process\.platform === 'win32'\s*$/m)
+  const pwsh = executorPresetEntry(preset, 'tool-pwsh')
+  assert.match(pwsh, /name: '@deepseek-ai\/dsh-tool-pwsh'/)
+  assert.match(pwsh, /^\s*disabled: !!js process\.platform !== 'win32'\s*$/m)
+
+  const jobs = executorPresetEntry(preset, 'tool-jobs')
+  assert.match(jobs, /name: '@deepseek-ai\/dsh-tool-jobs'/)
+
+  const skills = executorPresetEntry(preset, 'skill-filesystem')
+  assert.match(skills, /name: '@deepseek-ai\/dsh-skill-filesystem'/)
+  assert.ok(skills.includes(
+    "- !!js process.getBuiltinModule('node:path').join(process.getBuiltinModule('node:path').dirname(process.getBuiltinModule('node:module').createRequire(baseUrl).resolve('@deepseek-ai/dsh-agent-preset/package.json')), 'skills')",
+  ), 'customSkillDirs copies the official standard expression verbatim, preserving baseUrl')
+  const toolSkill = executorPresetEntry(preset, 'tool-skill')
+  assert.match(toolSkill, /name: '@deepseek-ai\/dsh-tool-skill'/)
+
+  const control = executorPresetEntry(preset, 'tool-subagent-control')
+  assert.match(control, /name: '@deepseek-ai\/dsh-tool-subagent-control'/)
+  assert.match(control, /^\s*interrupt: false\s*$/m)
+
+  const compaction = executorPresetEntry(preset, 'compaction')
+  assert.match(compaction, /name: cordis:group/)
+  assert.match(compaction, /^\s*group: true\s*$/m)
+  assert.match(compaction, /^\s*compaction: true\s*$/m)
+  assert.match(compaction, /^\s*toolResultPruner: true\s*$/m)
+  assert.match(compaction, /- id: compaction-basic\s*\n\s*name: '@deepseek-ai\/dsh-compaction-basic'/)
+  assert.match(compaction, /- id: tool-result-pruner\s*\n\s*name: '@deepseek-ai\/dsh-compaction-tool-result-pruner'/)
+  assert.match(compaction, /^\s*thresholdChars: 8192\s*$/m)
+  assert.match(compaction, /^\s*headChars: 4096\s*$/m)
+  assert.match(compaction, /^\s*tailChars: 1024\s*$/m)
+})
+
+test('executor: dispatch-spike keeps its shell behind the official platform conditions', () => {
+  const yml = executorPatchText()
+  const spike = executorPatchRow(yml, 'preset-dispatch-spike')
+  const bash = executorPresetEntry(spike, 'tool-bash')
+  assert.match(bash, /name: '@deepseek-ai\/dsh-tool-bash'/)
+  assert.match(bash, /^\s*disabled: !!js process\.platform === 'win32'\s*$/m)
+  const pwsh = executorPresetEntry(spike, 'tool-pwsh')
+  assert.match(pwsh, /name: '@deepseek-ai\/dsh-tool-pwsh'/)
+  assert.match(pwsh, /^\s*disabled: !!js process\.platform !== 'win32'\s*$/m)
+  assert.match(spike, /^\s*write: false\s*$/m)
+  assert.match(spike, /^\s*edit: false\s*$/m)
+  assert.match(spike, /- id: compaction-basic/)
+})
+
+test('executor: default and business rules route ordinary batches to subagent_exec with standard fallback', () => {
+  const h = harness()
+  plugin.apply(h.ctx, {})
+  const text = h.sections[0].text
+  for (const rendered of [text, BUSINESS_RULES.join('\n')]) {
+    assert.match(rendered, /普通编码\/文档\/窄验证\/失败修复批默认用 `subagent_exec`/)
+    assert.match(rendered, /CUA、Office 工作区依赖、Web、插件管理或其它特殊能力时显式用原 `subagent` \+ `standard`/)
+    assert.match(rendered, /回退不违规且不减少评审/)
+  }
+  assert.equal(DEFAULT_RULES.length, 6)
+  assert.equal(BUSINESS_RULES.length, 6)
+  assert.equal(DEFAULT_RULES.filter(rule => rule.includes('subagent_exec')).length, 1,
+    'the executor sentence lands inside one existing default clause, never a new rule')
+  assert.equal(BUSINESS_RULES.filter(rule => rule.includes('subagent_exec')).length, 1,
+    'the executor sentence lands inside one existing business clause')
+
+  assert.equal(
+    createHash('sha256').update(AUTO_TEXT).digest('hex'),
+    'adb52c7d3bc93ed84cae21a45cb466ed03506e0ff58effef1af6d0587459bfaf',
+    'AUTO_TEXT stays byte-identical',
+  )
+  assert.doesNotMatch(AUTO_TEXT, /subagent_exec/)
+
+  const custom = resolveConfig({ rules: ['自定义规则'], footer: '自定义收尾' })
+  assert.deepEqual(custom.rules, ['自定义规则'])
+  assert.match(custom.text, /自定义规则/)
+  assert.doesNotMatch(custom.text, /subagent_exec/)
+  const ch = harness()
+  plugin.apply(ch.ctx, { rules: ['自定义规则'], footer: '自定义收尾' })
+  assert.doesNotMatch(ch.sections[0].text, /subagent_exec/)
+  assert.deepEqual(resolveRulesPreset('plugin', { rules: custom.rules, footer: custom.footer }).rules,
+    ['自定义规则'])
+})
+
+test('executor: default delegation tools include subagent_exec and preserve custom lists', () => {
+  assert.equal(DEFAULT_DELEGATION_TOOLS.includes('subagent_exec'), true)
+  assert.equal(DEFAULT_DELEGATION_TOOLS.length, 6)
+  assert.equal(DEFAULT_DELEGATION_TOOLS.includes('wait_agent'), false)
+  assert.equal(DEFAULT_DELEGATION_TOOLS.includes('dispatch_collect'), false)
+  const resolved = resolveConfig({})
+  assert.deepEqual(resolved.writePolicy.delegationTools, DEFAULT_DELEGATION_TOOLS)
+  assert.equal(resolved.writePolicy.delegationTools.includes('subagent_exec'), true)
+  const custom = resolveConfig({ writePolicy: { delegationTools: ['subagent'] } })
+  assert.deepEqual(custom.writePolicy.delegationTools, ['subagent'],
+    'a user-supplied delegation list is not widened')
+})
+
+test('executor: summarizeTurn counts subagent_exec in delegations and executorDelegations including failures', () => {
+  const events = [
+    call(1, 'subagent_exec', {}, 'ex-1'), result(1, 'ex-1', false),
+    call(1, 'subagent_exec', {}, 'ex-2'), result(1, 'ex-2', true),
+    call(1, 'subagent', {}, 'ex-3'), result(1, 'ex-3', false),
+    call(1, 'wait_agent', { timeout_ms: 1000 }, 'ex-4'), result(1, 'ex-4', false),
+    call(1, 'dispatch_collect', {}, 'ex-5'), result(1, 'ex-5', false),
+    call(2, 'subagent_exec', {}, 'ex-6'), result(2, 'ex-6', true),
+  ]
+  const summary = summarizeTurn(events, 1, {})
+  assert.equal(summary.delegations, 3, 'two failed/succeeding exec calls plus one subagent')
+  assert.equal(summary.executorDelegations, 2, 'failed subagent_exec calls still count')
+  assert.equal(summary.waitCalls, 1)
+  assert.equal(summary.collectCalls, 1)
+  assert.equal(summary.writes, 0)
+  assert.equal(summary.shellWrites, 0)
+  assert.equal(summary.failedWrites, 0)
+  assert.deepEqual(summary.files, [])
+
+  const custom = summarizeTurn(events, 1, { delegationTools: ['subagent'] })
+  assert.equal(custom.delegations, 1, 'custom list excludes subagent_exec from delegations')
+  assert.equal(custom.executorDelegations, 2, 'executorDelegations stays independent of delegationTools')
+  assert.equal(custom.waitCalls, 1)
+  assert.equal(custom.collectCalls, 1)
+
+  const turn2 = summarizeTurn(events, 2, {})
+  assert.equal(turn2.delegations, 1)
+  assert.equal(turn2.executorDelegations, 1)
+  assert.equal(turn2.waitCalls, 0)
+  assert.equal(turn2.collectCalls, 0)
+  assert.equal(summarizeTurn([], 1, {}).executorDelegations, 0)
+})
+
+// ---------------------------------------------------------------------------
+// 0.30.0 阶段 B1b：root visibility、三类角色 deny 与 observeTurn 接线。
+
+function waitRestrictions(h, agent) {
+  return h.restrictions.filter(record =>
+    Array.isArray(record.filter?.deny)
+    && record.filter.deny.length === 1
+    && record.filter.deny[0] === 'wait_agent'
+    && (agent === undefined || record.agent === agent))
+}
+
+function visibilityRestrictions(h, agent) {
+  return h.restrictions.filter(record =>
+    Array.isArray(record.filter?.deny)
+    && record.filter.deny.length === 1
+    && record.filter.deny[0] === 'subagent_exec'
+    && (agent === undefined || record.agent === agent))
+}
+
+function roleRestrictions(h, agent) {
+  return h.restrictions.filter((record) => {
+    const deny = record.filter?.deny
+    if (!Array.isArray(deny)) return false
+    const readonly = deny.length === READONLY_SPIKE_DENY_TOOLS.length
+      && deny.every((tool, index) => tool === READONLY_SPIKE_DENY_TOOLS[index])
+    const executor = deny.length === EXECUTOR_DENY_TOOLS.length
+      && deny.every((tool, index) => tool === EXECUTOR_DENY_TOOLS[index])
+    return (readonly || executor) && (agent === undefined || record.agent === agent)
+  })
+}
+
+function executorPresetChild(h, id, preset, cwd, parent = 'parent-executor') {
+  const events = preset === undefined
+    ? []
+    : [{ type: 'agent-preset/selected', data: { agentPreset: preset } }]
+  const child = h.main(id, events, { origin: 'subagent', parentSession: parent }, id, cwd)
+  return { child, events }
+}
+
+test('executor: visibility hides non-full roots and children across history, created, preset and pre-step refreshes', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'dispatch-protocol-executor-visibility-'))
+  try {
+    const cwds = {
+      full: waveWaitProject(dir, 'full'),
+      auto: waveWaitProject(dir, 'auto'),
+      off: waveWaitProject(dir, 'off'),
+      shadow: waveWaitProject(dir, 'shadow'),
+    }
+    const log = join(dir, 'visibility.jsonl')
+    const h = harness()
+    const fake = waveWaitSubagents()
+    h.services.subagents = fake.service
+    const history = {
+      full: h.main('s-ex-hist-full', [], {}, 's-ex-hist-full', cwds.full),
+      auto: h.main('s-ex-hist-auto', [], {}, 's-ex-hist-auto', cwds.auto),
+      off: h.main('s-ex-hist-off', [], {}, 's-ex-hist-off', cwds.off),
+      shadow: h.main('s-ex-hist-shadow', [], {}, 's-ex-hist-shadow', cwds.shadow),
+      child: h.main('s-ex-hist-child', [], { origin: 'subagent', parentSession: 's-ex-hist-full' },
+        's-ex-hist-child', cwds.full),
+    }
+    plugin.apply(h.ctx, { log, waveWait: { enabled: false } })
+
+    assert.equal(visibilityRestrictions(h, history.full).length, 0,
+      'a historical full root is visible with no subagent_exec deny')
+    for (const key of ['auto', 'off', 'shadow', 'child']) {
+      const denials = visibilityRestrictions(h, history[key])
+      assert.equal(denials.length, 1, `${key} gets exactly one subagent_exec visibility deny`)
+      assert.deepEqual(denials[0].filter, { deny: ['subagent_exec'] })
+      assert.equal(denials[0].disposed, 0)
+    }
+    for (const key of ['auto', 'off', 'shadow', 'child']) {
+      assert.equal(fake.calls.rootOf.includes(history[key]), false,
+        `${key} is excluded before rootOf is consulted`)
+    }
+    let rows = readRows(log).filter(row => row.kind === 'executor-visibility')
+    assert.deepEqual(rows.map(row => [row.session, row.decision, row.reason]),
+      [['s-ex-hist-full', 'applied', undefined]],
+      'initial hidden agents log nothing; the visible full root logs applied only')
+
+    const createdAuto = h.main('s-ex-created-auto', [], {}, 's-ex-created-auto', cwds.auto)
+    h.created(createdAuto)
+    const createdAutoDenials = visibilityRestrictions(h, createdAuto)
+    assert.equal(createdAutoDenials.length, 1)
+    assert.equal(createdAutoDenials[0].disposed, 0)
+    assert.equal(fake.calls.rootOf.includes(createdAuto), false)
+
+    const createdFull = h.main('s-ex-created-full', [], {}, 's-ex-created-full', cwds.full)
+    h.created(createdFull)
+    assert.equal(visibilityRestrictions(h, createdFull).length, 0,
+      'a created full root is visible')
+
+    const createdChild = h.main('s-ex-created-child', [],
+      { origin: 'subagent', parentSession: 's-ex-created-full' }, 's-ex-created-child', cwds.full)
+    h.created(createdChild)
+    assert.equal(visibilityRestrictions(h, createdChild).length, 1,
+      'a created subagent is hidden without consulting rootOf')
+    assert.equal(fake.calls.rootOf.includes(createdChild), false)
+
+    rows = readRows(log).filter(row => row.kind === 'executor-visibility')
+    assert.deepEqual(rows.map(row => [row.session, row.decision, row.reason]),
+      [['s-ex-hist-full', 'applied', undefined], ['s-ex-created-full', 'applied', undefined]],
+      'created auto/child agents begin hidden and log no restored row')
+
+    await h.preStep(history.full)
+    await h.preStep(createdAuto)
+    h.created(createdFull)
+    h.sessionEvent({ id: 's-ex-created-full' }, {
+      type: 'agent-preset/selected', data: { agentPreset: 'some-other-preset' },
+    })
+    assert.equal(visibilityRestrictions(h, history.full).length, 0)
+    assert.equal(visibilityRestrictions(h, createdAuto).length, 1)
+    assert.equal(visibilityRestrictions(h, history.auto).length, 1)
+    assert.equal(visibilityRestrictions(h, history.off).length, 1)
+    assert.equal(visibilityRestrictions(h, history.shadow).length, 1)
+    assert.equal(visibilityRestrictions(h, history.child).length, 1)
+    assert.equal(visibilityRestrictions(h, createdChild).length, 1)
+    rows = readRows(log).filter(row => row.kind === 'executor-visibility')
+    assert.equal(rows.length, 2, 'repeated refreshes never add denials or duplicate rows')
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test('executor: visibility logs mode transitions and cleans up on disposal and unload', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'dispatch-protocol-executor-switch-'))
+  try {
+    const cwd = waveWaitProject(dir, 'full')
+    const log = join(dir, 'switch.jsonl')
+    const h = harness()
+    h.services.subagents = waveWaitSubagents().service
+    const root = h.main('s-ex-switch', [], {}, 's-ex-switch', cwd)
+    plugin.apply(h.ctx, { log, waveWait: { enabled: false } })
+    assert.equal(visibilityRestrictions(h, root).length, 0)
+    const transitionRows = () => readRows(log)
+      .filter(row => row.kind === 'executor-visibility')
+      .map(row => [row.decision, row.reason])
+    assert.deepEqual(transitionRows(), [['applied', undefined]])
+
+    assert.equal(runCommand(h, 'auto', root).kind, 'success')
+    let denials = visibilityRestrictions(h, root)
+    assert.equal(denials.length, 1)
+    assert.deepEqual(denials[0].filter, { deny: ['subagent_exec'] })
+    assert.equal(denials[0].disposed, 0)
+    assert.deepEqual(transitionRows(), [['applied', undefined], ['restored', 'project-auto']])
+
+    assert.equal(runCommand(h, 'auto', root).kind, 'success')
+    assert.equal(visibilityRestrictions(h, root).length, 1, 'same hidden target does not stack')
+    assert.equal(transitionRows().length, 2)
+
+    assert.equal(runCommand(h, 'full', root).kind, 'success')
+    denials = visibilityRestrictions(h, root)
+    assert.equal(denials.length, 1)
+    assert.equal(denials[0].disposed, 1, 'full root revokes the saved visibility deny')
+    assert.deepEqual(transitionRows(), [
+      ['applied', undefined], ['restored', 'project-auto'], ['applied', undefined],
+    ])
+
+    assert.equal(runCommand(h, 'full', root).kind, 'success')
+    assert.equal(visibilityRestrictions(h, root).length, 1, 'repeating full never adds a deny')
+    assert.equal(transitionRows().length, 3)
+
+    assert.equal(runCommand(h, 'shadow', root).kind, 'success')
+    denials = visibilityRestrictions(h, root)
+    assert.equal(denials.length, 2)
+    assert.equal(denials[1].disposed, 0)
+    assert.deepEqual(transitionRows().at(-1), ['restored', 'project-shadow'])
+
+    h.disposed(root)
+    assert.equal(denials[1].disposed, 1, 'agent disposal disposes this mechanism deny')
+    h.disposed(root)
+    assert.equal(denials[1].disposed, 1, 'repeated disposal is a no-op')
+    h.unload()
+    assert.equal(denials[1].disposed, 1, 'unload does not double-dispose a removed agent')
+    assert.equal(transitionRows().length, 4)
+
+    const autoCwd = join(dir, 'auto-unload')
+    mkdirSync(autoCwd, { recursive: true })
+    writeProjectMarker(autoCwd, '{"mode":"auto"}')
+    const log2 = join(dir, 'unload.jsonl')
+    const h2 = harness()
+    h2.services.subagents = waveWaitSubagents().service
+    const root2 = h2.main('s-ex-unload', [], {}, 's-ex-unload', autoCwd)
+    plugin.apply(h2.ctx, { log: log2, waveWait: { enabled: false } })
+    const unloaded = visibilityRestrictions(h2, root2)
+    assert.equal(unloaded.length, 1)
+    h2.unload()
+    assert.equal(unloaded[0].disposed, 1, 'unload disposes every saved visibility deny')
+    assert.equal(existsSync(log2), false, 'initial hidden plus unload writes no visibility decision')
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test('executor: visibility stays hidden and dedupes unavailable when rootOf is missing or throws', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'dispatch-protocol-executor-rootof-'))
+  try {
+    const cases = [
+      { name: 'no-service', expected: 'subagents-unavailable' },
+      {
+        name: 'no-rootOf',
+        expected: 'rootOf-unavailable',
+        service: { waitForTreeWork() { return Promise.resolve(false) } },
+      },
+      {
+        name: 'throwing',
+        expected: 'rootOf-failed',
+        service: { rootOf() { throw new Error('root lookup failed') } },
+      },
+    ]
+    for (const [index, entry] of cases.entries()) {
+      const cwd = join(dir, entry.name)
+      mkdirSync(cwd, { recursive: true })
+      writeProjectMarker(cwd, '{"mode":"full"}')
+      const log = join(dir, `${entry.name}.jsonl`)
+      const h = harness()
+      if (entry.service !== undefined) h.services.subagents = entry.service
+      plugin.apply(h.ctx, { log, waveWait: { enabled: false } })
+      const root = h.main(`s-ex-unavail-${index}`, [], {}, `s-ex-unavail-${index}`, cwd)
+      h.created(root)
+      const denials = visibilityRestrictions(h, root)
+      assert.equal(denials.length, 1, `${entry.name}: root stays hidden and installs one deny`)
+      assert.deepEqual(denials[0].filter, { deny: ['subagent_exec'] })
+      assert.equal(denials[0].disposed, 0)
+      let rows = readRows(log).filter(row => row.kind === 'executor-visibility')
+      assert.deepEqual(rows.map(row => [row.decision, row.reason]),
+        [['unavailable', entry.expected]])
+      const warnCount = () => h.warnings
+        .filter(line => /executor visibility unavailable/.test(line) && line.includes(entry.expected)).length
+      assert.equal(warnCount(), 1, `${entry.name}: one visibility warning`)
+
+      await h.preStep(root)
+      await h.preStep(root)
+      h.created(root)
+      assert.equal(visibilityRestrictions(h, root).length, 1, `${entry.name}: no repeat deny`)
+      rows = readRows(log).filter(row => row.kind === 'executor-visibility')
+      assert.equal(rows.length, 1, `${entry.name}: unavailable is deduped`)
+      assert.equal(warnCount(), 1)
+
+      const { child } = executorPresetChild(h, `s-ex-unavail-child-${index}`, undefined, cwd)
+      h.created(child)
+      const childDenials = visibilityRestrictions(h, child)
+      assert.equal(childDenials.length, 1, `${entry.name}: a subagent is hidden by origin`)
+      rows = readRows(log).filter(row => row.kind === 'executor-visibility')
+      assert.equal(rows.length, 1, `${entry.name}: hidden subagents add no visibility row`)
+    }
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test('executor: visibility fails open and blocks retries when restrict is missing or throws', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'dispatch-protocol-executor-restrict-'))
+  try {
+    for (const mode of ['missing', 'throws']) {
+      const cwd = join(dir, `auto-${mode}`)
+      mkdirSync(cwd, { recursive: true })
+      writeProjectMarker(cwd, '{"mode":"auto"}')
+      const log = join(dir, `${mode}.jsonl`)
+      const h = harness()
+      const root = h.main(`s-ex-restrict-${mode}`, [], {}, `s-ex-restrict-${mode}`, cwd)
+      let restrictCalls = 0
+      if (mode === 'missing') {
+        delete root.ctx.tools
+      } else {
+        root.ctx.tools = {
+          restrict() {
+            restrictCalls += 1
+            throw new Error('deny refused')
+          },
+        }
+      }
+      plugin.apply(h.ctx, { log, waveWait: { enabled: false } })
+      assert.equal(visibilityRestrictions(h, root).length, 0,
+        `${mode}: fail-open installs no deny`)
+      const expected = mode === 'missing' ? 'restrict-unavailable' : 'restrict-failed'
+      let rows = readRows(log).filter(row => row.kind === 'executor-visibility')
+      assert.deepEqual(rows.map(row => [row.decision, row.reason]), [['unavailable', expected]])
+      const warnCount = () => h.warnings
+        .filter(line => /executor visibility unavailable/.test(line) && line.includes(expected)).length
+      assert.equal(warnCount(), 1)
+
+      await h.preStep(root)
+      await h.preStep(root)
+      h.created(root)
+      assert.equal(restrictCalls, mode === 'throws' ? 1 : 0,
+        `${mode}: blockedKey prevents repeated failed restrict attempts`)
+      rows = readRows(log).filter(row => row.kind === 'executor-visibility')
+      assert.equal(rows.length, 1, `${mode}: unavailable is logged once`)
+      assert.equal(warnCount(), 1, `${mode}: warning is deduped`)
+    }
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test('executor: roles apply exact deny lists to readonly, spike and executor children only', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'dispatch-protocol-executor-roles-'))
+  try {
+    const cwd = fullProject(join(dir, 'project'))
+    const log = join(dir, 'roles.jsonl')
+    const h = harness()
+    h.services.subagents = waveWaitSubagents().service
+    plugin.apply(h.ctx, { log, waveWait: { enabled: false } })
+
+    const { child: readonly } = executorPresetChild(h, 's-ex-role-ro', 'dispatch-readonly', cwd)
+    h.created(readonly)
+    const { child: spike } = executorPresetChild(h, 's-ex-role-spike', 'dispatch-spike', cwd)
+    h.created(spike)
+    const { child: exec } = executorPresetChild(h, 's-ex-role-exec', EXECUTOR_PRESET_ID, cwd)
+    h.created(exec)
+    const { child: standard } = executorPresetChild(h, 's-ex-role-standard', 'standard', cwd)
+    h.created(standard)
+    const labeled = readonlyChild('s-ex-role-labeled', 'parent-executor', {
+      preset: 'standard', cwd, restrictions: h.restrictions,
+    })
+    h.created(labeled)
+    const root = h.main('s-ex-role-root',
+      [{ type: 'agent-preset/selected', data: { agentPreset: 'dispatch-readonly' } }],
+      {}, 's-ex-role-root', cwd)
+    h.created(root)
+
+    for (const [label, child] of [['readonly', readonly], ['spike', spike]]) {
+      assert.equal(visibilityRestrictions(h, child).length, 1,
+        `${label}: one separate subagent_exec visibility deny`)
+      const roles = roleRestrictions(h, child)
+      assert.equal(roles.length, 1, `${label}: one role layer`)
+      assert.deepEqual(roles[0].filter, { deny: READONLY_SPIKE_DENY_TOOLS })
+      assert.equal(roles[0].disposed, 0)
+      for (const tool of ['cua_run_code', 'subagent', 'subagent_fork', 'subagent_readonly',
+        'subagent_spike', 'subagent_exec', 'workflow']) {
+        assert.equal(roles[0].filter.deny.includes(tool), true, `${label}: denies ${tool}`)
+      }
+      for (const tool of ['read', 'grep', 'glob', 'bash', 'pwsh']) {
+        assert.equal(roles[0].filter.deny.includes(tool), false, `${label}: keeps ${tool}`)
+      }
+    }
+
+    assert.equal(visibilityRestrictions(h, exec).length, 1,
+      'executor child still carries the independent visibility deny')
+    const execRoles = roleRestrictions(h, exec)
+    assert.equal(execRoles.length, 1)
+    assert.deepEqual(execRoles[0].filter, { deny: EXECUTOR_DENY_TOOLS })
+    for (const tool of EXECUTOR_REQUIRED_TOOLS) {
+      assert.equal(execRoles[0].filter.deny.includes(tool), false, `executor role keeps ${tool}`)
+    }
+    for (const tool of ['bash', 'pwsh', 'send_message', 'job_list', 'job_output', 'job_kill']) {
+      assert.equal(execRoles[0].filter.deny.includes(tool), false, `executor role never denies ${tool}`)
+    }
+    for (const tool of ['cua_run_code', 'web_search', 'wait_agent', 'list_agents', 'dispatch_collect']) {
+      assert.equal(execRoles[0].filter.deny.includes(tool), true, `executor role denies ${tool}`)
+    }
+
+    assert.equal(visibilityRestrictions(h, standard).length, 1)
+    assert.equal(roleRestrictions(h, standard).length, 0,
+      'standard children are not role-denied')
+    assert.equal(visibilityRestrictions(h, labeled).length, 1)
+    assert.equal(roleRestrictions(h, labeled).length, 0,
+      'the role key is the preset, never the label text')
+    assert.equal(visibilityRestrictions(h, root).length, 0)
+    assert.equal(roleRestrictions(h, root).length, 0,
+      'a root is never denied by the role preset')
+
+    const rows = readRows(log)
+    assert.equal(rows.filter(row => row.kind === 'executor-role' && row.decision === 'applied').length, 3)
+    assert.equal(rows.filter(row => row.kind === 'executor-role').every(row => row.decision === 'applied'), true)
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test('executor: role changes dispose old layers, restore on leaving full, and clean up on disposal and unload', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'dispatch-protocol-executor-role-change-'))
+  try {
+    const cwd = fullProject(join(dir, 'project'))
+    const log = join(dir, 'change.jsonl')
+    const h = harness()
+    h.services.subagents = waveWaitSubagents().service
+    const events = [{ type: 'agent-preset/selected', data: { agentPreset: 'dispatch-readonly' } }]
+    const child = h.main('s-ex-role-change', events,
+      { origin: 'subagent', parentSession: 'parent-role' }, 's-ex-role-change', cwd)
+    plugin.apply(h.ctx, { log, waveWait: { enabled: false } })
+    h.created(child)
+    assert.equal(roleRestrictions(h, child).length, 1)
+    assert.equal(roleRestrictions(h, child)[0].disposed, 0)
+    assert.equal(visibilityRestrictions(h, child).length, 1)
+    const roleRows = () => readRows(log)
+      .filter(row => row.kind === 'executor-role')
+      .map(row => [row.decision, row.reason])
+    assert.deepEqual(roleRows(), [['applied', undefined]])
+
+    const toExecutor = { type: 'agent-preset/selected', data: { agentPreset: EXECUTOR_PRESET_ID } }
+    events.push(toExecutor)
+    h.sessionEvent({ id: 's-ex-role-change' }, toExecutor)
+    let roles = roleRestrictions(h, child)
+    assert.equal(roles.length, 2)
+    assert.equal(roles[0].disposed, 1, 'the old role layer is disposed on preset change')
+    assert.equal(roles[1].disposed, 0)
+    assert.deepEqual(roles[1].filter, { deny: EXECUTOR_DENY_TOOLS })
+    assert.deepEqual(roleRows(), [
+      ['applied', undefined], ['restored', 'preset-changed'], ['applied', undefined],
+    ])
+
+    await h.preStep(child)
+    h.created(child)
+    assert.equal(roleRestrictions(h, child).length, 2, 'repeated refresh stacks no role layer')
+    assert.equal(roleRows().length, 3)
+    assert.equal(visibilityRestrictions(h, child).length, 1)
+
+    const toStandard = { type: 'agent-preset/selected', data: { agentPreset: 'standard' } }
+    events.push(toStandard)
+    h.sessionEvent({ id: 's-ex-role-change' }, toStandard)
+    roles = roleRestrictions(h, child)
+    assert.equal(roles.length, 2)
+    assert.equal(roles[1].disposed, 1, 'switching to standard restores the old role')
+    assert.deepEqual(roleRows().at(-1), ['restored', 'preset-changed'])
+    assert.equal(roleRows().length, 4)
+
+    const toSpike = { type: 'agent-preset/selected', data: { agentPreset: 'dispatch-spike' } }
+    events.push(toSpike)
+    h.sessionEvent({ id: 's-ex-role-change' }, toSpike)
+    roles = roleRestrictions(h, child)
+    assert.equal(roles.length, 3)
+    assert.equal(roles[2].disposed, 0)
+    assert.deepEqual(roles[2].filter, { deny: READONLY_SPIKE_DENY_TOOLS })
+    assert.deepEqual(roleRows().at(-1), ['applied', undefined])
+    assert.equal(roleRows().length, 5)
+
+    assert.equal(runCommand(h, 'auto', child).kind, 'success')
+    roles = roleRestrictions(h, child)
+    assert.equal(roles.length, 3)
+    assert.equal(roles[2].disposed, 1, 'leaving full restores the active role deny')
+    assert.deepEqual(roleRows().at(-1), ['restored', 'project-auto'])
+    assert.equal(roleRows().length, 6)
+    assert.equal(visibilityRestrictions(h, child).length, 1)
+
+    assert.equal(runCommand(h, 'full', child).kind, 'success')
+    roles = roleRestrictions(h, child)
+    assert.equal(roles.length, 4)
+    assert.equal(roles[3].disposed, 0)
+    assert.deepEqual(roles[3].filter, { deny: READONLY_SPIKE_DENY_TOOLS })
+    assert.deepEqual(roleRows().at(-1), ['applied', undefined])
+    assert.equal(roleRows().length, 7)
+    assert.equal(visibilityRestrictions(h, child).length, 1)
+
+    h.disposed(child)
+    assert.equal(roleRestrictions(h, child)[3].disposed, 1)
+    assert.equal(visibilityRestrictions(h, child)[0].disposed, 1,
+      'disposal also disposes the visibility layer')
+    assert.deepEqual(roleRows().at(-1), ['restored', 'agent-disposed'])
+    h.disposed(child)
+    assert.equal(roleRestrictions(h, child)[3].disposed, 1)
+    assert.equal(visibilityRestrictions(h, child)[0].disposed, 1)
+    assert.equal(roleRows().length, 8)
+    h.unload()
+    assert.equal(roleRows().length, 8)
+
+    const log2 = join(dir, 'unload.jsonl')
+    const h2 = harness()
+    h2.services.subagents = waveWaitSubagents().service
+    const events2 = [{ type: 'agent-preset/selected', data: { agentPreset: EXECUTOR_PRESET_ID } }]
+    const child2 = h2.main('s-ex-role-unload', events2,
+      { origin: 'subagent', parentSession: 'parent-unload' }, 's-ex-role-unload', cwd)
+    plugin.apply(h2.ctx, { log: log2, waveWait: { enabled: false } })
+    h2.created(child2)
+    const roles2 = roleRestrictions(h2, child2)
+    assert.equal(roles2.length, 1)
+    assert.equal(visibilityRestrictions(h2, child2).length, 1)
+    h2.unload()
+    assert.equal(roles2[0].disposed, 1, 'unload restores the saved role deny')
+    assert.equal(visibilityRestrictions(h2, child2)[0].disposed, 1,
+      'unload disposes the visibility deny')
+    assert.deepEqual(readRows(log2)
+      .filter(row => row.kind === 'executor-role')
+      .map(row => [row.decision, row.reason]),
+    [['applied', undefined], ['restored', 'plugin-unload']])
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test('executor: disabled executor still hides every agent and installs no roles', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'dispatch-protocol-executor-disabled-'))
+  try {
+    const cwd = fullProject(join(dir, 'project'))
+    const log = join(dir, 'disabled.jsonl')
+    const h = harness()
+    h.services.subagents = waveWaitSubagents().service
+    const root = h.main('s-ex-off-root', [], {}, 's-ex-off-root', cwd)
+    plugin.apply(h.ctx, { log, executor: { enabled: false } })
+    assert.equal(collectRegistryOf(h).get('dispatch_collect', root)?.name, 'dispatch_collect',
+      'waveWait still works when executor is disabled')
+    assert.equal(waitRestrictions(h, root).length, 1)
+    const denials = visibilityRestrictions(h, root)
+    assert.equal(denials.length, 1, 'a full root is still hidden when executor is disabled')
+    assert.deepEqual(denials[0].filter, { deny: ['subagent_exec'] })
+    assert.equal(denials[0].disposed, 0)
+
+    const { child } = executorPresetChild(h, 's-ex-off-child', 'dispatch-readonly', cwd)
+    h.created(child)
+    assert.equal(visibilityRestrictions(h, child).length, 1)
+    assert.equal(roleRestrictions(h, child).length, 0,
+      'the role mechanism is not installed when executor is disabled')
+    assert.equal(readRows(log).filter(row => row.kind === 'executor-visibility').length, 0,
+      'hidden roots begin silent')
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test('executor: waveWait disabled leaves visibility and roles active', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'dispatch-protocol-executor-wavewait-off-'))
+  try {
+    const cwd = fullProject(join(dir, 'project'))
+    const log = join(dir, 'wavewait-off.jsonl')
+    const h = harness()
+    h.services.subagents = waveWaitSubagents().service
+    const root = h.main('s-ex-ww-off-root', [], {}, 's-ex-ww-off-root', cwd)
+    plugin.apply(h.ctx, { log, waveWait: { enabled: false } })
+    assert.equal(h.included.length, 1, 'waveWait disabled includes only the upgrade registry')
+    assert.equal(waitRestrictions(h, root).length, 0)
+    assert.equal(visibilityRestrictions(h, root).length, 0)
+    assert.deepEqual(readRows(log)
+      .filter(row => row.kind === 'executor-visibility')
+      .map(row => [row.decision, row.reason]), [['applied', undefined]])
+
+    const { child } = executorPresetChild(h, 's-ex-ww-off-child', 'dispatch-readonly', cwd)
+    h.created(child)
+    assert.equal(visibilityRestrictions(h, child).length, 1)
+    const roles = roleRestrictions(h, child)
+    assert.equal(roles.length, 1)
+    assert.deepEqual(roles[0].filter, { deny: READONLY_SPIKE_DENY_TOOLS })
+    assert.equal(h.included.length, 1, 'waveWait stays disabled without a collect registry')
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test('executor: role restrict failures downgrade, log unavailable once and block retries', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'dispatch-protocol-executor-role-unavailable-'))
+  try {
+    for (const mode of ['missing', 'throws']) {
+      const cwd = fullProject(join(dir, `project-${mode}`))
+      const log = join(dir, `${mode}.jsonl`)
+      const h = harness()
+      const events = [{ type: 'agent-preset/selected', data: { agentPreset: 'dispatch-readonly' } }]
+      const child = h.main(`s-ex-role-unavailable-${mode}`, events,
+        { origin: 'subagent', parentSession: 'parent-role-unavailable' },
+        `s-ex-role-unavailable-${mode}`, cwd)
+      let restrictCalls = 0
+      if (mode === 'missing') {
+        delete child.ctx.tools
+      } else {
+        child.ctx.tools = {
+          restrict() {
+            restrictCalls += 1
+            throw new Error('role restrict refused')
+          },
+        }
+      }
+      plugin.apply(h.ctx, { log, waveWait: { enabled: false } })
+      const expected = mode === 'missing' ? 'restrict-unavailable' : 'restrict-failed'
+      let rows = readRows(log).filter(row => row.kind === 'executor-role')
+      assert.deepEqual(rows.map(row => [row.decision, row.reason]), [['unavailable', expected]],
+        `${mode}: role failure degrades without breaking the session`)
+      assert.equal(roleRestrictions(h, child).length, 0)
+      const warnCount = () => h.warnings
+        .filter(line => /executor role unavailable/.test(line) && line.includes(expected)).length
+      assert.equal(warnCount(), 1)
+      const callsAfterApply = restrictCalls
+
+      await h.preStep(child)
+      await h.preStep(child)
+      h.created(child)
+      assert.equal(restrictCalls, callsAfterApply, `${mode}: blockedKey prevents repeated failures`)
+      rows = readRows(log).filter(row => row.kind === 'executor-role')
+      assert.equal(rows.length, 1, `${mode}: role unavailable is deduped`)
+      assert.equal(warnCount(), 1)
+    }
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test('executor: observeTurn reports executorDelegations and writes pure exec turns with custom delegation tools', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'dispatch-protocol-executor-observe-'))
+  try {
+    const h = harness()
+    plugin.apply(h.ctx, { log: false })
+    const cwd = fullProject(join(dir, 'default'))
+    const parent = h.main('parent-ex-obs', [
+      call(1, 'subagent_exec', {}, 'obs-ex-1'),
+      result(1, 'obs-ex-1', true),
+      call(2, 'dispatch_collect', {}, 'obs-ex-collect'),
+      call(2, 'subagent_exec', {}, 'obs-ex-2'),
+    ], {}, 'session-ex-obs', cwd)
+    h.created(parent)
+    h.turnStopping(parent, 1)
+    h.turnStopping(parent, 2)
+    const rows = readFileSync(join(cwd, 'dispatch', 'runs', 'session-ex-obs.jsonl'), 'utf8')
+      .trim().split('\n').map(line => JSON.parse(line))
+    assert.deepEqual(rows.map(row => row.turn), [1, 2])
+    assert.equal(rows[0].executorDelegations, 1)
+    assert.equal(rows[0].delegations, 1)
+    assert.equal(rows[0].waitCalls, 0)
+    assert.equal(rows[0].collectCalls, 0)
+    assert.equal(rows[0].writes, 0)
+    assert.equal(rows[1].executorDelegations, 1)
+    assert.equal(rows[1].delegations, 1)
+    assert.equal(rows[1].collectCalls, 1)
+    assert.equal(rows[1].waitCalls, 0)
+    assert.equal(rows[1].writes, 0)
+
+    const h2 = harness()
+    plugin.apply(h2.ctx, { log: false, writePolicy: { delegationTools: ['subagent'] } })
+    const cwd2 = fullProject(join(dir, 'custom'))
+    const parent2 = h2.main('parent-ex-obs-custom', [
+      call(1, 'subagent_exec', {}, 'obs-ex-custom-1'),
+      result(1, 'obs-ex-custom-1', false),
+    ], {}, 'session-ex-obs-custom', cwd2)
+    h2.created(parent2)
+    h2.turnStopping(parent2, 1)
+    const rows2 = readFileSync(join(cwd2, 'dispatch', 'runs', 'session-ex-obs-custom.jsonl'), 'utf8')
+      .trim().split('\n').map(line => JSON.parse(line))
+    assert.equal(rows2.length, 1, 'executorDelegations alone qualifies the observation row')
+    assert.equal(rows2[0].executorDelegations, 1)
+    assert.equal(rows2[0].delegations, 0)
+    assert.equal(rows2[0].waitCalls, 0)
+    assert.equal(rows2[0].collectCalls, 0)
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+// ---------------------------------------------------------------------------
+// 0.30.0 阶段 B2：verify-install 的 executor bundle 核验（行级，不跑 CLI）。
+
+function executorVerifyRepoLines() {
+  return readFileSync(new URL('./cordis.patch.yml', import.meta.url), 'utf8').split(/\r?\n/)
+}
+
+function executorVerifyBlockRange(lines, id) {
+  const block = verifyInstall.findInsertBlock(lines, id)
+  assert.ok(block, `fixture block ${id} must exist`)
+  const start = block.line - 1
+  return { block, start, end: block.line + block.body.length }
+}
+
+function executorVerifyWithPresetBody(lines, transform) {
+  const { start, end } = executorVerifyBlockRange(lines, 'preset-dispatch-executor')
+  const body = lines.slice(start + 1, end)
+  return [...lines.slice(0, start + 1), ...transform(body), ...lines.slice(end)]
+}
+
+function executorVerifyRemovePresetEntry(lines, entryId) {
+  return executorVerifyWithPresetBody(lines, (body) => {
+    const entry = verifyInstall.findInsertBlock(body, entryId)
+    assert.ok(entry, `fixture preset entry ${entryId} must exist`)
+    const start = entry.line - 1
+    const end = entry.line + entry.body.length
+    return [...body.slice(0, start), ...body.slice(end)]
+  })
+}
+
+function executorVerifyMutatePresetEntry(lines, entryId, transform) {
+  return executorVerifyWithPresetBody(lines, (body) => {
+    const entry = verifyInstall.findInsertBlock(body, entryId)
+    assert.ok(entry, `fixture preset entry ${entryId} must exist`)
+    const start = entry.line - 1
+    const end = entry.line + entry.body.length
+    return [...body.slice(0, start + 1), ...transform(body.slice(start + 1, end)), ...body.slice(end)]
+  })
+}
+
+function executorVerifyMutateTool(lines, transform) {
+  const { start, end } = executorVerifyBlockRange(lines, 'tool-subagent-exec')
+  return [...lines.slice(0, start + 1), ...transform(lines.slice(start + 1, end)), ...lines.slice(end)]
+}
+
+function executorVerifyCapture(fn) {
+  const original = console.log
+  const output = []
+  console.log = (...args) => output.push(args.join(' '))
+  try {
+    fn()
+  } finally {
+    console.log = original
+  }
+  return output
+}
+
+test('executor-verify: repository bundle passes assessExecutorBundle with the frozen return shape', () => {
+  const result = verifyInstall.assessExecutorBundle(executorVerifyRepoLines())
+  assert.deepEqual(Object.keys(result).sort(), [
+    'duplicates', 'level', 'missing', 'preset', 'status', 'tool',
+  ])
+  assert.equal(result.level, 'pass')
+  assert.equal(result.status, 'ok')
+  assert.deepEqual(result.missing, [])
+  assert.deepEqual(result.duplicates, [])
+  assert.ok(result.preset !== null && result.tool !== null)
+  assert.ok(result.preset.line > 0 && result.tool.line > result.preset.line,
+    'the preset insert precedes the tool insert')
+  assert.ok(Array.isArray(result.preset.body) && Array.isArray(result.tool.body))
+  assert.ok(result.preset.line === executorVerifyBlockRange(executorVerifyRepoLines(),
+    'preset-dispatch-executor').block.line)
+  assert.equal(result.tool.line, executorVerifyBlockRange(executorVerifyRepoLines(),
+    'tool-subagent-exec').block.line)
+})
+
+test('executor-verify: missing preset or tool returns missing and readable detail', () => {
+  const repo = executorVerifyRepoLines()
+  const noPreset = repo.filter(line => line.trim() !== '- id: preset-dispatch-executor')
+  const withoutPreset = verifyInstall.assessExecutorBundle(noPreset)
+  assert.equal(withoutPreset.level, 'fail')
+  assert.equal(withoutPreset.status, 'missing')
+  assert.equal(withoutPreset.preset, null)
+  assert.ok(withoutPreset.tool !== null)
+  assert.deepEqual(withoutPreset.duplicates, [])
+
+  const noTool = repo.filter(line => line.trim() !== '- id: tool-subagent-exec')
+  const withoutTool = verifyInstall.assessExecutorBundle(noTool)
+  assert.equal(withoutTool.level, 'fail')
+  assert.equal(withoutTool.status, 'missing')
+  assert.ok(withoutTool.preset !== null)
+  assert.equal(withoutTool.tool, null)
+
+  const both = repo.filter(line =>
+    line.trim() !== '- id: preset-dispatch-executor' && line.trim() !== '- id: tool-subagent-exec')
+  const withoutBoth = verifyInstall.assessExecutorBundle(both)
+  assert.equal(withoutBoth.status, 'missing')
+  assert.equal(withoutBoth.preset, null)
+  assert.equal(withoutBoth.tool, null)
+})
+
+test('executor-verify: duplicate insert row ids return duplicate status', () => {
+  const repo = executorVerifyRepoLines()
+  const duplicateTool = verifyInstall.assessExecutorBundle([...repo, '    - id: tool-subagent-exec'])
+  assert.equal(duplicateTool.level, 'fail')
+  assert.equal(duplicateTool.status, 'duplicate')
+  assert.deepEqual(duplicateTool.duplicates, ['tool-subagent-exec'])
+
+  const duplicatePreset = verifyInstall.assessExecutorBundle([...repo, '    - id: preset-dispatch-executor'])
+  assert.equal(duplicatePreset.level, 'fail')
+  assert.equal(duplicatePreset.status, 'duplicate')
+  assert.deepEqual(duplicatePreset.duplicates, ['preset-dispatch-executor'])
+
+  const duplicateBoth = verifyInstall.assessExecutorBundle([
+    ...repo,
+    '    - id: preset-dispatch-executor',
+    '    - id: tool-subagent-exec',
+  ])
+  assert.equal(duplicateBoth.status, 'duplicate')
+  assert.deepEqual(duplicateBoth.duplicates, ['preset-dispatch-executor', 'tool-subagent-exec'])
+})
+
+test('executor-verify: wrong tool fields and route pinning fail as incomplete', () => {
+  const repo = executorVerifyRepoLines()
+  const wrongName = executorVerifyMutateTool(repo, body =>
+    body.map(line => line.trim() === 'toolName: subagent_exec'
+      ? line.replace('subagent_exec', 'subagent')
+      : line))
+  const nameResult = verifyInstall.assessExecutorBundle(wrongName)
+  assert.equal(nameResult.level, 'fail')
+  assert.equal(nameResult.status, 'incomplete')
+  assert.ok(nameResult.missing.some(detail => detail.includes('toolName: subagent_exec')),
+    `expected readable toolName detail: ${nameResult.missing.join(' | ')}`)
+
+  const wrongFlag = executorVerifyMutateTool(repo, body =>
+    body.map(line => line.trim() === 'modelDiscovery: false'
+      ? line.replace('false', 'true')
+      : line))
+  const flagResult = verifyInstall.assessExecutorBundle(wrongFlag)
+  assert.equal(flagResult.status, 'incomplete')
+  assert.ok(flagResult.missing.some(detail => detail.includes('modelDiscovery: false')))
+
+  const pinned = executorVerifyMutateTool(repo, body => [
+    ...body,
+    '        agentOptions:',
+    '          provider: deepseek-official',
+    '          model: deepseek-flash',
+    '          reasoningEffort: high',
+    '          maxTokens: 1234',
+    '        allowedAgentPresets:',
+    '          - dispatch-executor',
+  ])
+  const pinnedResult = verifyInstall.assessExecutorBundle(pinned)
+  assert.equal(pinnedResult.level, 'fail')
+  assert.equal(pinnedResult.status, 'incomplete')
+  for (const key of ['agentOptions', 'allowedAgentPresets', 'model', 'reasoningEffort', 'maxTokens']) {
+    assert.ok(pinnedResult.missing.some(detail => detail.includes(key)),
+      `expected detail naming forbidden ${key}: ${pinnedResult.missing.join(' | ')}`)
+  }
+  assert.ok(pinnedResult.missing.some(detail => detail.includes('provider')),
+    'a second provider line is reported as a route pin attempt')
+})
+
+test('executor-verify: missing stock plugins, shell conditions, persona and compaction fail as incomplete', () => {
+  const repo = executorVerifyRepoLines()
+
+  const missingPlugin = verifyInstall.assessExecutorBundle(
+    executorVerifyRemovePresetEntry(repo, 'tool-jobs'))
+  assert.equal(missingPlugin.level, 'fail')
+  assert.equal(missingPlugin.status, 'incomplete')
+  assert.ok(missingPlugin.missing.some(detail => detail.includes('tool-jobs')),
+    `expected readable missing plugin detail: ${missingPlugin.missing.join(' | ')}`)
+
+  let shellBroken = executorVerifyMutatePresetEntry(repo, 'tool-bash', body =>
+    body.filter(line => !line.trim().startsWith('disabled:')))
+  shellBroken = executorVerifyMutatePresetEntry(shellBroken, 'tool-pwsh', body =>
+    body.filter(line => !line.trim().startsWith('disabled:')))
+  const shellResult = verifyInstall.assessExecutorBundle(shellBroken)
+  assert.equal(shellResult.status, 'incomplete')
+  assert.ok(shellResult.missing.some(detail =>
+    detail.includes("tool-bash") && detail.includes("process.platform === 'win32'")))
+  assert.ok(shellResult.missing.some(detail =>
+    detail.includes("tool-pwsh") && detail.includes("process.platform !== 'win32'")))
+
+  const noNeeds = executorVerifyMutatePresetEntry(repo, 'persona', body =>
+    body.map(line => line.replaceAll('NEEDS_CONTEXT', 'NEEDS_INFO')))
+  const noNeedsResult = verifyInstall.assessExecutorBundle(noNeeds)
+  assert.equal(noNeedsResult.status, 'incomplete')
+  assert.ok(noNeedsResult.missing.some(detail =>
+    detail.includes('persona') && detail.includes('NEEDS_CONTEXT')))
+
+  const noSend = executorVerifyMutatePresetEntry(repo, 'persona', body =>
+    body.map(line => line.replaceAll('send_message', 'notify_message')))
+  const noSendResult = verifyInstall.assessExecutorBundle(noSend)
+  assert.equal(noSendResult.status, 'incomplete')
+  assert.ok(noSendResult.missing.some(detail =>
+    detail.includes('persona') && detail.includes('send_message')))
+
+  const noCompaction = verifyInstall.assessExecutorBundle(
+    executorVerifyRemovePresetEntry(repo, 'compaction'))
+  assert.equal(noCompaction.status, 'incomplete')
+  assert.ok(noCompaction.missing.some(detail => detail.includes('compaction')))
+
+  const prunerDrift = executorVerifyMutatePresetEntry(repo, 'tool-result-pruner', body =>
+    body.map(line => line.replace('thresholdChars: 8192', 'thresholdChars: 4096')))
+  const prunerResult = verifyInstall.assessExecutorBundle(prunerDrift)
+  assert.equal(prunerResult.status, 'incomplete')
+  assert.ok(prunerResult.missing.some(detail =>
+    detail.includes('thresholdChars: 8192')),
+  `expected readable pruner detail: ${prunerResult.missing.join(' | ')}`)
+
+  const fsDrift = executorVerifyMutatePresetEntry(repo, 'tool-fs', body =>
+    body.map(line => line.trim() === 'applyPatch: true' ? line.replace('true', 'false') : line))
+  const fsResult = verifyInstall.assessExecutorBundle(fsDrift)
+  assert.equal(fsResult.status, 'incomplete')
+  assert.ok(fsResult.missing.some(detail =>
+    detail.includes('tool-fs') && detail.includes('applyPatch: true')))
+})
+
+test('executor-verify: checkExecutorBundle emits one PASS or FAIL line with readable detail', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'dispatch-protocol-executor-verify-'))
+  try {
+    const ymlPath = join(dir, 'cordis.patch.yml')
+    const repo = executorVerifyRepoLines()
+    writeFileSync(ymlPath, repo.join('\n'))
+    const okLines = executorVerifyCapture(() => verifyInstall.checkExecutorBundle(dir))
+    assert.equal(okLines.length, 1)
+    assert.match(okLines[0], /^\[PASS\] executor-bundle — /)
+    assert.match(okLines[0], /preset-dispatch-executor/)
+    assert.match(okLines[0], /tool-subagent-exec/)
+
+    writeFileSync(ymlPath, repo
+      .filter(line => line.trim() !== '- id: preset-dispatch-executor').join('\n'))
+    const missingLines = executorVerifyCapture(() => verifyInstall.checkExecutorBundle(dir))
+    assert.equal(missingLines.length, 1)
+    assert.match(missingLines[0], /^\[FAIL\] executor-bundle — /)
+    assert.match(missingLines[0], /preset-dispatch-executor/)
+    assert.match(missingLines[0], /未找到/)
+
+    writeFileSync(ymlPath, [...repo, '    - id: tool-subagent-exec'].join('\n'))
+    const duplicateLines = executorVerifyCapture(() => verifyInstall.checkExecutorBundle(dir))
+    assert.equal(duplicateLines.length, 1)
+    assert.match(duplicateLines[0], /^\[FAIL\] executor-bundle — /)
+    assert.match(duplicateLines[0], /重复/)
+    assert.match(duplicateLines[0], /tool-subagent-exec/)
+
+    const wrongTool = executorVerifyMutateTool(repo, body =>
+      body.map(line => line.trim() === 'toolName: subagent_exec'
+        ? line.replace('subagent_exec', 'subagent')
+        : line))
+    writeFileSync(ymlPath, wrongTool.join('\n'))
+    const incompleteLines = executorVerifyCapture(() => verifyInstall.checkExecutorBundle(dir))
+    assert.equal(incompleteLines.length, 1)
+    assert.match(incompleteLines[0], /^\[FAIL\] executor-bundle — /)
+    assert.match(incompleteLines[0], /toolName: subagent_exec/)
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test('executor-verify: tool wrapper name is checked and top-level wrapper duplicates are reported', () => {
+  const repo = executorVerifyRepoLines()
+  const wrongName = executorVerifyMutateTool(repo, body =>
+    body.map(line => line.trim() === "name: '@deepseek-ai/dsh-tool-subagent'"
+      ? line.replace('dsh-tool-subagent', 'dsh-tool-other')
+      : line))
+  const wrongResult = verifyInstall.assessExecutorBundle(wrongName)
+  assert.equal(wrongResult.level, 'fail')
+  assert.equal(wrongResult.status, 'incomplete')
+  assert.ok(wrongResult.missing.some(detail =>
+    detail.includes('tool-subagent-exec') && detail.includes('name')),
+  `expected tool name detail: ${wrongResult.missing.join(' | ')}`)
+
+  const dir = mkdtempSync(join(tmpdir(), 'dispatch-protocol-executor-verify-name-'))
+  try {
+    writeFileSync(join(dir, 'cordis.patch.yml'), wrongName.join('\n'))
+    const failLines = executorVerifyCapture(() => verifyInstall.checkExecutorBundle(dir))
+    assert.equal(failLines.length, 1)
+    assert.match(failLines[0], /^\[FAIL\] executor-bundle — /)
+    assert.match(failLines[0], /tool-subagent-exec/)
+    assert.match(failLines[0], /name/)
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
+
+  const noName = executorVerifyMutateTool(repo, body =>
+    body.filter(line => line.trim() !== "name: '@deepseek-ai/dsh-tool-subagent'"))
+  const noNameResult = verifyInstall.assessExecutorBundle(noName)
+  assert.equal(noNameResult.status, 'incomplete')
+  assert.ok(noNameResult.missing.some(detail =>
+    detail.includes('tool-subagent-exec') && detail.includes('name')))
+
+  const duplicateName = executorVerifyMutateTool(repo, body => [
+    ...body,
+    "      name: '@deepseek-ai/dsh-tool-subagent'",
+  ])
+  const duplicateNameResult = verifyInstall.assessExecutorBundle(duplicateName)
+  assert.equal(duplicateNameResult.status, 'incomplete')
+  assert.ok(duplicateNameResult.missing.some(detail =>
+    detail.includes('name') && detail.includes('重复')))
+
+  const duplicateConfig = executorVerifyMutateTool(repo, body => [...body, '      config:'])
+  const duplicateConfigResult = verifyInstall.assessExecutorBundle(duplicateConfig)
+  assert.equal(duplicateConfigResult.status, 'incomplete')
+  assert.ok(duplicateConfigResult.missing.some(detail =>
+    detail.includes('config') && detail.includes('重复')),
+  `expected duplicate config detail: ${duplicateConfigResult.missing.join(' | ')}`)
+  assert.equal(duplicateConfigResult.missing.filter(detail => detail.includes('config')).length, 1,
+    'nested config fields are not miscounted as top-level config wrappers')
+})
+
+test('executor-verify: preset direct plugin list rejects extras and duplicates but ignores nested compaction entries', () => {
+  const repo = executorVerifyRepoLines()
+  const withToolWeb = executorVerifyWithPresetBody(repo, body => [
+    ...body,
+    '          - id: tool-web',
+    "            name: '@deepseek-ai/dsh-tool-web'",
+  ])
+  const extraResult = verifyInstall.assessExecutorBundle(withToolWeb)
+  assert.equal(extraResult.level, 'fail')
+  assert.equal(extraResult.status, 'incomplete')
+  assert.ok(extraResult.missing.some(detail => detail.includes('tool-web')),
+    `expected extra plugin detail: ${extraResult.missing.join(' | ')}`)
+
+  const duplicateJobs = executorVerifyWithPresetBody(repo, body => [
+    ...body,
+    '          - id: tool-jobs',
+    "            name: '@deepseek-ai/dsh-tool-jobs'",
+  ])
+  const duplicateResult = verifyInstall.assessExecutorBundle(duplicateJobs)
+  assert.equal(duplicateResult.status, 'incomplete')
+  assert.ok(duplicateResult.missing.some(detail =>
+    detail.includes('tool-jobs') && detail.includes('重复')),
+  `expected duplicate direct plugin detail: ${duplicateResult.missing.join(' | ')}`)
+
+  const withComments = executorVerifyMutateTool(
+    executorVerifyWithPresetBody(repo, body => [
+      ...body,
+      '          # 合法注释：- id: tool-web 不参与直接条目判定',
+    ]),
+    body => [...body, '      # config: 注释不是顶层 config 包装'],
+  )
+  const commentsResult = verifyInstall.assessExecutorBundle(withComments)
+  assert.equal(commentsResult.level, 'pass')
+  assert.equal(commentsResult.status, 'ok')
+  assert.deepEqual(commentsResult.missing, [])
+  assert.deepEqual(commentsResult.duplicates, [])
 })

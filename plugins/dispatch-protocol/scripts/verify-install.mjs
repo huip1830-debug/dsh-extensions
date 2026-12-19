@@ -3,10 +3,12 @@
  * verify-install.mjs — dispatch-protocol 安装核验（发布流程防漂移）
  *
  * 用途：核验 ~/.dsh/profiles/<profile>/node_modules/dispatch-protocol/ 的安装副本
- *       是否与仓库 plugins/dispatch-protocol/ 一致，以及两组 0.21.0/0.25.0 insert
- *       （`preset-dispatch-readonly` + `tool-subagent-readonly`、
- *       `preset-dispatch-spike` + `tool-subagent-spike`）仍在且带 `agentOptions`
- *       路由钉。profile 侧另核 0.25.0 的 roles 退役迁移（roles 表运行时忽略：
+ *       是否与仓库 plugins/dispatch-protocol/ 一致，以及三组 insert：
+ *       0.21.0 `preset-dispatch-readonly` + `tool-subagent-readonly`、
+ *       0.25.0 `preset-dispatch-spike` + `tool-subagent-spike`（均带 `agentOptions`
+ *       路由钉），以及 0.30.0 `preset-dispatch-executor` + `tool-subagent-exec`
+ *       （唯一 insert、stock 组合、条件 shell、persona/compaction 与无钉路五字段）。
+ *       profile 侧另核 0.25.0 的 roles 退役迁移（roles 表运行时忽略：
  *       纯路由角色是 WARN，带 `sandbox` 字段的角色失效方向是放宽约束，必须 FAIL）
  *       与 `readonlySandbox.presets` 是否仍收窄 spike。
  *
@@ -24,7 +26,8 @@
  * 输出：每行 [PASS] <name> — <detail> / [WARN] <name> — <detail> /
  *       [FAIL] <name> — <detail>；WARN 只提示，不计 fail。检查项为
  *       installed-dir / version / files / readonly-tool / spike-tool /
- *       whitelist-mode / route-coverage / roles-migration / presets-override
+ *       executor-bundle / whitelist-mode / route-coverage / roles-migration /
+ *       presets-override
  *       （whitelist-mode 恒 PASS，只把官方 defaultModel 真相源与 model-pin 0.6.0 的兜底边界说清；
  *       0.25.0 起 route-alignment
  *       退役——两份事实已由结构钉路消除，改为 route-coverage 的 WARN 级一致性
@@ -631,6 +634,287 @@ export function assessSpikeTool(lines) {
     : { level: 'fail', status: 'incomplete', preset, tool, missing }
 }
 
+// ---- 0.30.0 executor preset / tool（阶段 B2 冻结核验接口） -------------------
+// 行级计数复用 findInsertBlock 的同类 insert 行语法，不引入第二份 YAML parser。
+function countInsertRows(lines, id) {
+  let count = 0
+  for (const line of lines) {
+    const head = line.match(/^([ \t]*)-[ \t]*id:[ \t]*(\S+)[ \t]*(?:#.*)?$/)
+    if (head && head[2] === id) count += 1
+  }
+  return count
+}
+
+function hasTrimmedLine(body, expected) {
+  return body.some((line) => line.trim() === expected)
+}
+
+function bodyNameIs(body, expected) {
+  return body.some((line) => {
+    const match = line.match(/^[ \t]*name:[ \t]*(.+?)[ \t]*$/)
+    return match !== null && match[1].replace(/^['"]|['"]$/g, '') === expected
+  })
+}
+
+/** Collect only direct `plugins:` entry ids; deeper nested entries are ignored. */
+function directPresetPluginIds(body) {
+  let foundPlugins = false
+  let pluginsIndent
+  let directIndent
+  const ids = []
+  for (const line of body) {
+    const trimmed = line.trim()
+    if (trimmed === '' || trimmed.startsWith('#')) continue
+    if (!foundPlugins) {
+      const pluginsLine = line.match(/^([ \t]*)plugins:[ \t]*(?:#.*)?$/)
+      if (pluginsLine !== null) {
+        foundPlugins = true
+        pluginsIndent = pluginsLine[1].length
+      }
+      continue
+    }
+    const entry = line.match(/^([ \t]*)-[ \t]*id:[ \t]*(\S+)[ \t]*(?:#.*)?$/)
+    if (entry !== null) {
+      const indent = entry[1].length
+      if (indent <= pluginsIndent) break
+      if (directIndent === undefined) directIndent = indent
+      if (indent === directIndent) ids.push(entry[2])
+      continue
+    }
+    const indentMatch = line.match(/^([ \t]*)/)
+    if (indentMatch !== null && indentMatch[1].length <= pluginsIndent) break
+  }
+  return { foundPlugins, ids }
+}
+
+const EXECUTOR_PRESET_PLUGINS = [
+  ['persona', '@deepseek-ai/dsh-persona'],
+  ['agent-instructions', '@deepseek-ai/dsh-agent-instructions'],
+  ['tool-fs', '@deepseek-ai/dsh-tool-fs'],
+  ['tool-fs-search', '@deepseek-ai/dsh-tool-fs-search'],
+  ['tool-bash', '@deepseek-ai/dsh-tool-bash'],
+  ['tool-pwsh', '@deepseek-ai/dsh-tool-pwsh'],
+  ['tool-jobs', '@deepseek-ai/dsh-tool-jobs'],
+  ['skill-filesystem', '@deepseek-ai/dsh-skill-filesystem'],
+  ['tool-skill', '@deepseek-ai/dsh-tool-skill'],
+  ['tool-subagent-control', '@deepseek-ai/dsh-tool-subagent-control'],
+  ['compaction', 'cordis:group'],
+]
+
+const OFFICIAL_SKILL_DIRS_LINE = "- !!js process.getBuiltinModule('node:path').join(process.getBuiltinModule('node:path').dirname(process.getBuiltinModule('node:module').createRequire(baseUrl).resolve('@deepseek-ai/dsh-agent-preset/package.json')), 'skills')"
+
+/**
+ * 0.30.0 executor bundle 核验：preset-dispatch-executor 与 tool-subagent-exec 的
+ * 唯一 insert、工具五字段、无 agentOptions/allowedAgentPresets/钉路，以及 preset
+ * 必需 stock 组合、官方条件 shell、persona 停报约定与 compaction/pruner 配置。
+ * 纯函数：只读 cordis.patch.yml 行数组，不读盘、不跑 CLI。
+ * @param lines - cordis.patch.yml 按行拆分的数组。
+ * @returns `{ level, status, preset, tool, missing, duplicates }`：level 为
+ *   pass | fail；status 为 ok | missing | duplicate | incomplete；preset/tool 沿用
+ *   findInsertBlock 的 `{ line, body } | null`；missing 为缺字段/禁用字段/组合偏差
+ *   的可读字符串；duplicates 为重复的 insert 行 id。
+ */
+export function assessExecutorBundle(lines) {
+  const preset = findInsertBlock(lines, 'preset-dispatch-executor')
+  const tool = findInsertBlock(lines, 'tool-subagent-exec')
+  const duplicates = ['preset-dispatch-executor', 'tool-subagent-exec']
+    .filter(id => countInsertRows(lines, id) > 1)
+  if (duplicates.length > 0) {
+    return { level: 'fail', status: 'duplicate', preset, tool, missing: [], duplicates }
+  }
+  if (preset === null || tool === null) {
+    return { level: 'fail', status: 'missing', preset, tool, missing: [], duplicates }
+  }
+  const missing = []
+
+  // Tool instance: exactly the five frozen fields, no route/preset/effort/token pin.
+  for (const [key, value] of [
+    ['provider', 'spawn'],
+    ['toolName', 'subagent_exec'],
+    ['agentPreset', 'dispatch-executor'],
+    ['modelSelection', 'true'],
+    ['modelDiscovery', 'false'],
+  ]) {
+    if (!findInsertField(tool.body, key, value)) missing.push(`tool 缺字段 ${key}: ${value}`)
+  }
+  if (!bodyNameIs(tool.body, '@deepseek-ai/dsh-tool-subagent')) {
+    missing.push("tool-subagent-exec 缺 name: '@deepseek-ai/dsh-tool-subagent'")
+  }
+  const toolWrapperKeys = new Set(['name', 'config'])
+  const toolAllowedKeys = new Set(['provider', 'toolName', 'agentPreset', 'modelSelection', 'modelDiscovery'])
+  const toolForbiddenKeys = new Set(['agentOptions', 'allowedAgentPresets', 'model', 'reasoningEffort', 'effort', 'maxTokens'])
+  let toolTopIndent
+  for (const line of tool.body) {
+    const trimmed = line.trim()
+    if (trimmed === '' || trimmed.startsWith('#')) continue
+    const indentMatch = line.match(/^([ \t]*)/)
+    toolTopIndent = indentMatch[1].length
+    break
+  }
+  const toolWrapperCounts = new Map([['name', 0], ['config', 0]])
+  for (const line of tool.body) {
+    const wrapper = line.match(/^([ \t]*)(name|config):(?=[ \t]|$)/)
+    if (wrapper === null || wrapper[1].length !== toolTopIndent) continue
+    toolWrapperCounts.set(wrapper[2], toolWrapperCounts.get(wrapper[2]) + 1)
+  }
+  for (const key of ['name', 'config']) {
+    const count = toolWrapperCounts.get(key)
+    if (count > 1) missing.push(`工具顶层 ${key} 重复（只允许一次）`)
+  }
+  if (toolWrapperCounts.get('config') === 0) {
+    missing.push('tool-subagent-exec 缺顶层 config 块')
+  }
+  const toolKeyCounts = new Map()
+  const reportedKeys = new Set()
+  for (const line of tool.body) {
+    const match = line.match(/^[ \t]*([A-Za-z_][A-Za-z0-9_]*):(?=[ \t]|$)/)
+    if (!match) continue
+    const key = match[1]
+    if (toolWrapperKeys.has(key)) continue
+    toolKeyCounts.set(key, (toolKeyCounts.get(key) ?? 0) + 1)
+    if (toolForbiddenKeys.has(key)) {
+      if (!reportedKeys.has(key)) {
+        reportedKeys.add(key)
+        missing.push(`禁止字段 ${key}（executor 工具不得钉路由/preset/effort/token）`)
+      }
+    } else if (!toolAllowedKeys.has(key) && !reportedKeys.has(key)) {
+      reportedKeys.add(key)
+      missing.push(`禁止字段 ${key}（executor 工具 config 只允许五字段）`)
+    }
+  }
+  for (const key of toolAllowedKeys) {
+    if ((toolKeyCounts.get(key) ?? 0) > 1 && !reportedKeys.has(key)) {
+      reportedKeys.add(key)
+      missing.push(`字段 ${key} 重复（不得额外钉路）`)
+    }
+  }
+
+  // Preset declaration and stock plugin composition.
+  if (!bodyNameIs(preset.body, '@deepseek-ai/dsh-agent-preset')) {
+    missing.push("preset 缺字段 name: '@deepseek-ai/dsh-agent-preset'")
+  }
+  if (!findInsertField(preset.body, 'id', 'dispatch-executor')) {
+    missing.push('preset 缺字段 id: dispatch-executor')
+  }
+  if (!findInsertField(preset.body, 'order', '92')) {
+    missing.push('preset 缺字段 order: 92')
+  }
+  const { foundPlugins, ids: directIds } = directPresetPluginIds(preset.body)
+  if (!foundPlugins) missing.push('preset 缺 plugins: 配置块')
+  const directCounts = new Map()
+  for (const id of directIds) directCounts.set(id, (directCounts.get(id) ?? 0) + 1)
+  const allowedPresetIds = new Set(EXECUTOR_PRESET_PLUGINS.map(([id]) => id))
+  for (const [id, count] of directCounts) {
+    if (!allowedPresetIds.has(id)) {
+      missing.push(`preset plugins 含非允许直接插件 ${id}`)
+    }
+    if (count > 1) {
+      missing.push(`preset plugins 直接插件重复 ${id}`)
+    }
+  }
+  const entries = new Map()
+  for (const [id, name] of EXECUTOR_PRESET_PLUGINS) {
+    if (!directCounts.has(id)) {
+      missing.push(`preset 缺必需插件 ${id}（${name}）`)
+      continue
+    }
+    const entry = findInsertBlock(preset.body, id)
+    if (entry === null) {
+      missing.push(`preset 缺必需插件 ${id}（${name}）`)
+      continue
+    }
+    entries.set(id, entry)
+    if (!bodyNameIs(entry.body, name)) {
+      missing.push(`preset 插件 ${id} 缺 name: ${name}`)
+    }
+  }
+
+  const persona = entries.get('persona')
+  if (persona !== undefined) {
+    const personaText = persona.body.join('\n')
+    if (!personaText.includes('NEEDS_CONTEXT')) {
+      missing.push('persona 缺 NEEDS_CONTEXT 停报约定')
+    }
+    if (!personaText.includes('send_message')) {
+      missing.push('persona 缺 send_message 上报约定')
+    }
+  }
+  const instructions = entries.get('agent-instructions')
+  if (instructions !== undefined && !findInsertField(instructions.body, 'maxBytes', '65536')) {
+    missing.push('agent-instructions 缺 maxBytes: 65536')
+  }
+  const fsEntry = entries.get('tool-fs')
+  if (fsEntry !== undefined) {
+    for (const key of ['read', 'readImage', 'write', 'edit', 'applyPatch']) {
+      if (!findInsertField(fsEntry.body, key, 'true')) {
+        missing.push(`tool-fs 缺 ${key}: true`)
+      }
+    }
+  }
+  const searchEntry = entries.get('tool-fs-search')
+  if (searchEntry !== undefined
+    && !findInsertField(searchEntry.body, 'sampleOverCapGlobResults', 'false')) {
+    missing.push('tool-fs-search 缺 sampleOverCapGlobResults: false')
+  }
+  const bashEntry = entries.get('tool-bash')
+  if (bashEntry !== undefined
+    && !hasTrimmedLine(bashEntry.body, "disabled: !!js process.platform === 'win32'")) {
+    missing.push("tool-bash 缺平台条件 disabled: !!js process.platform === 'win32'")
+  }
+  const pwshEntry = entries.get('tool-pwsh')
+  if (pwshEntry !== undefined
+    && !hasTrimmedLine(pwshEntry.body, "disabled: !!js process.platform !== 'win32'")) {
+    missing.push("tool-pwsh 缺平台条件 disabled: !!js process.platform !== 'win32'")
+  }
+  const skillsEntry = entries.get('skill-filesystem')
+  if (skillsEntry !== undefined && !hasTrimmedLine(skillsEntry.body, OFFICIAL_SKILL_DIRS_LINE)) {
+    missing.push('skill-filesystem 缺官方 customSkillDirs 表达式（逐字保留 baseUrl 语义）')
+  }
+  const controlEntry = entries.get('tool-subagent-control')
+  if (controlEntry !== undefined && !findInsertField(controlEntry.body, 'interrupt', 'false')) {
+    missing.push('tool-subagent-control 缺 interrupt: false')
+  }
+  const compaction = entries.get('compaction')
+  if (compaction !== undefined) {
+    if (!findInsertField(compaction.body, 'group', 'true')) {
+      missing.push('compaction 缺 group: true')
+    }
+    if (!findInsertField(compaction.body, 'compaction', 'true')) {
+      missing.push('compaction 缺 isolate compaction: true')
+    }
+    if (!findInsertField(compaction.body, 'toolResultPruner', 'true')) {
+      missing.push('compaction 缺 isolate toolResultPruner: true')
+    }
+    const basic = findInsertBlock(compaction.body, 'compaction-basic')
+    if (basic === null) {
+      missing.push('compaction 缺插件 compaction-basic')
+    } else if (!bodyNameIs(basic.body, '@deepseek-ai/dsh-compaction-basic')) {
+      missing.push('compaction-basic 缺 name: @deepseek-ai/dsh-compaction-basic')
+    }
+    const pruner = findInsertBlock(compaction.body, 'tool-result-pruner')
+    if (pruner === null) {
+      missing.push('compaction 缺插件 tool-result-pruner')
+    } else {
+      if (!bodyNameIs(pruner.body, '@deepseek-ai/dsh-compaction-tool-result-pruner')) {
+        missing.push('tool-result-pruner 缺 name: @deepseek-ai/dsh-compaction-tool-result-pruner')
+      }
+      for (const [key, value] of [
+        ['thresholdChars', '8192'],
+        ['headChars', '4096'],
+        ['tailChars', '1024'],
+      ]) {
+        if (!findInsertField(pruner.body, key, value)) {
+          missing.push(`tool-result-pruner 缺 ${key}: ${value}`)
+        }
+      }
+    }
+  }
+
+  return missing.length === 0
+    ? { level: 'pass', status: 'ok', preset, tool, missing, duplicates }
+    : { level: 'fail', status: 'incomplete', preset, tool, missing, duplicates }
+}
+
 /** 逐条读 yml 行；不可读返回 null（0.25.0 新增项共用）。 */
 function readYmlLines(ymlPath) {
   try {
@@ -731,6 +1015,40 @@ function checkSpikeTool(installedDir) {
   );
 }
 
+/** executor-bundle：唯一 insert、五字段无钉路与 stock 组合/条件 shell/persona/compaction 核验。 */
+export function checkExecutorBundle(installedDir) {
+  const ymlPath = path.join(installedDir, 'cordis.patch.yml');
+  const lines = readYmlLines(ymlPath);
+  if (lines === null) {
+    fail('executor-bundle', `无法读取 ${ymlPath}`);
+    return;
+  }
+  const { level, status, preset, tool, missing, duplicates } = assessExecutorBundle(lines);
+  if (status === 'missing') {
+    const found = [
+      preset === null ? '"- id: preset-dispatch-executor"' : null,
+      tool === null ? '"- id: tool-subagent-exec"' : null,
+    ].filter(Boolean);
+    fail('executor-bundle', `未找到 ${found.join('、')}（${ymlPath}）`);
+    return;
+  }
+  if (status === 'duplicate') {
+    fail('executor-bundle', `重复的 insert 行 id：${duplicates.join('、')}（${ymlPath}）`);
+    return;
+  }
+  if (status === 'incomplete' || level === 'fail') {
+    fail(
+      'executor-bundle',
+      `preset-dispatch-executor（L${preset.line}）+ tool-subagent-exec（L${tool.line}）漂移：${missing.join('；')}（${ymlPath}）`,
+    );
+    return;
+  }
+  pass(
+    'executor-bundle',
+    `preset-dispatch-executor（L${preset.line}）+ tool-subagent-exec（L${tool.line}）唯一 insert：五字段无钉路、stock 组合、官方条件 shell、persona 停报与 compaction/pruner 配置完整`,
+  );
+}
+
 /** presets-override：profile 覆盖了 presets 却漏了 dispatch-spike → spike 不收窄，WARN。 */
 function checkPresetsOverride(ymlPath) {
   const lines = readYmlLines(ymlPath);
@@ -777,6 +1095,7 @@ function main() {
   checkFiles(installedDir);
   checkReadonlyTool(installedDir);
   checkSpikeTool(installedDir);
+  checkExecutorBundle(installedDir);
   checkWhitelistMode(ymlPath);
   checkRouteCoverage(installedDir, ymlPath);
   checkRolesMigration(ymlPath);

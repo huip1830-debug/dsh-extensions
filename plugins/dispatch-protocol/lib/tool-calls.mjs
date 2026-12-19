@@ -11,14 +11,17 @@
 // 变更动词也算——样本 session-82db5b7d 的 W-5 用 `Remove-Item` 删死代码、零
 // write/edit，被判只读而静默。
 
+import { EXECUTOR_TOOL_NAME } from './executor.mjs'
+
 /**
  * Delegation tools: a turn that used one of these did not miss the dispatch.
  * 0.21.0: `subagent_readonly` (review/re-review/recon) is a delegation too — the
  * read-only review child counts as "dispatched" for the observation rows.
  * 0.25.0: `subagent_spike` (read-only measurement with a shell) counts the same
  * way, so the guard exemption and the observation rows share one list.
+ * 0.30.0: `subagent_exec` (the slim executor role) joins the same list.
  */
-export const DEFAULT_DELEGATION_TOOLS = ['subagent', 'subagent_fork', 'workflow', 'subagent_readonly', 'subagent_spike']
+export const DEFAULT_DELEGATION_TOOLS = ['subagent', 'subagent_fork', 'workflow', 'subagent_readonly', 'subagent_spike', EXECUTOR_TOOL_NAME]
 
 /** Tools whose calls count as "touched a file" for this check. */
 export const DEFAULT_WRITE_TOOLS = ['write', 'edit']
@@ -346,7 +349,10 @@ export function readWorkdir(raw) {
  * @param options - `{ writeTools, delegationTools, controlPlanePatterns, shellPattern, cwd }`.
  * @param shellPattern - shell-mutation pattern for `shellWrites`; defaults to
  *   the observation tier, which excludes `git commit` (0.4.1).
- * @returns `{ writes, files, shellWrites, failedWrites, delegations, waitCalls, collectCalls }` for that turn.
+ * @returns `{ writes, files, shellWrites, failedWrites, delegations, executorDelegations, waitCalls, collectCalls }` for that turn.
+ * 0.30.0: `executorDelegations` counts `subagent_exec` independently of the
+ * `delegationTools` list and before the delegation branch (failed calls count
+ * too), so a custom list cannot hide executor work from observation rows.
  */
 export function summarizeTurn(events, turn, options = {}, shellPattern) {
   const config = options ?? {}
@@ -363,6 +369,7 @@ export function summarizeTurn(events, turn, options = {}, shellPattern) {
   const writes = []
   const files = []
   let delegations = 0
+  let executorDelegations = 0
   let shellWrites = 0
   let failedWrites = 0
   let waitCalls = 0
@@ -378,6 +385,9 @@ export function summarizeTurn(events, turn, options = {}, shellPattern) {
     // 0.29.0 阶段 A：等待/收集独立计数，不进 delegations，也不受结果影响。
     if (tool === 'wait_agent') waitCalls += 1
     if (tool === 'dispatch_collect') collectCalls += 1
+    // 0.30.0：executor 委派独立计数；放在 delegation 分支前，失败调用也计，
+    // 且不受自定义 delegationTools 是否包含 subagent_exec 影响。
+    if (tool === EXECUTOR_TOOL_NAME) executorDelegations += 1
 
     if (delegationTools.includes(tool)) {
       delegations += 1
@@ -412,7 +422,7 @@ export function summarizeTurn(events, turn, options = {}, shellPattern) {
     if (command !== undefined && pattern.test(command)) shellWrites += 1
   }
 
-  return { writes: writes.length, files, shellWrites, failedWrites, delegations, waitCalls, collectCalls }
+  return { writes: writes.length, files, shellWrites, failedWrites, delegations, executorDelegations, waitCalls, collectCalls }
 }
 
 /**

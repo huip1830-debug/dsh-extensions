@@ -23,6 +23,8 @@
           # text: ''          # overrides DEFAULT_CHECKPOINT; supports {childId} and {label}
         waveWait:             # 0.29.0 full 根代理整波收集：dispatch_collect 只给 full 根代理，正常生效时隐藏 wait_agent
           enabled: true       # stock 可用：只依赖宿主公开 subagents.rootOf / waitForTreeWork / tools.restrict，缺任一能力自动严格降级并保留 wait_agent；false 回滚到 0.28.0 等待行为
+        executor:             # 0.30.0 精简执行角色：full 根代理可见 subagent_exec + dispatch-executor preset，普通批默认走它
+          enabled: true       # 默认启用；false 回滚到 0.29.0（隐藏 subagent_exec、撤销 executor 角色 deny），与 waveWait 独立
         # projectSwitch:        # 0.13.0 per-project switch: {"mode":"off"|"auto"|"shadow"|"full"} in a marker file
         #   enabled: true       # master switch; false restores 0.12.3 behavior (the marker file is never read)
         #   path: 'dispatch/protocol.json'   # marker file, session-cwd relative; missing/bad file falls back to auto (0.16.0)
@@ -121,13 +123,15 @@
               # 必填且无默认值（宿主 z.boolean().required()）：缺了会在子代理启动时
               # 报 invalid config，glob/grep 整体不可用。false = 保留按修改时间排序的前部。
               sampleOverCapGlobResults: false
-          # 0.25.0：shell 双挂，与 stock standard preset 同款（各平台自我裁剪）——
+          # 0.25.0/0.30.0：shell 双挂并采用官方 standard 的平台条件（各平台自我裁剪）——
           # spike 的全部价值就是跑只读探测命令；写约束由沙箱（read-only）承担，
           # 工具面只剩 write/edit 关闭。
           - id: tool-bash
             name: '@deepseek-ai/dsh-tool-bash'
+            disabled: !!js process.platform === 'win32'
           - id: tool-pwsh
             name: '@deepseek-ai/dsh-tool-pwsh'
+            disabled: !!js process.platform !== 'win32'
           - id: compaction
             name: cordis:group
             group: true
@@ -151,3 +155,89 @@
         agentOptions:
           provider: deepseek-official
           model: deepseek-flash
+    # 0.30.0 阶段 B：精简执行角色（普通编码/文档/窄验证/失败修复批默认走它）。
+    # 组合全部来自 stock 插件：文件、检索、apply_patch、当前平台唯一 shell、后台
+    # 命令、skill、send_message 与 compaction + tool-result-pruner；不含 CUA、目标/
+    # 定时任务、插件管理、workflow、任何委派、collect/wait/list_agents、ask-user、
+    # Web、present、load_workspace_dependencies、cordis_inspect。缺必需工具或需
+    # 特殊能力时子代理停报 NEEDS_CONTEXT，由主控显式改回原 subagent + standard。
+    - id: preset-dispatch-executor
+      name: '@deepseek-ai/dsh-agent-preset'
+      config:
+        id: dispatch-executor
+        name: 精简执行
+        order: 92
+        plugins:
+          - id: persona
+            name: '@deepseek-ai/dsh-persona'
+            config:
+              prefix: >-
+                你是派发纪律的精简执行子代理（executor）。你的组合覆盖普通编码、文档、
+                窄验证与失败修复：文件读写与检索、apply_patch、当前平台 shell、后台命令、
+                skill、send_message 与历史压缩；没有 CUA、目标/定时任务、插件管理、
+                workflow、嵌套委派、collect/wait/list_agents、ask_user_question、Web、
+                present、load_workspace_dependencies、cordis_inspect。
+                缺任一必需工具或任务需要特殊能力时，停止并 send_message 主控
+                NEEDS_CONTEXT，由主控显式改用原 subagent + standard；不得自行扩大工具面，
+                不得假装能力存在。发送决策消息不结束任务；完成正文走自动回传。结论以
+                final message 回传。
+          - id: agent-instructions
+            name: '@deepseek-ai/dsh-agent-instructions'
+            config:
+              maxBytes: 65536
+          - id: tool-fs
+            name: '@deepseek-ai/dsh-tool-fs'
+            config:
+              read: true
+              readImage: true
+              write: true
+              edit: true
+              applyPatch: true
+          - id: tool-fs-search
+            name: '@deepseek-ai/dsh-tool-fs-search'
+            config:
+              sampleOverCapGlobResults: false
+          - id: tool-bash
+            name: '@deepseek-ai/dsh-tool-bash'
+            disabled: !!js process.platform === 'win32'
+          - id: tool-pwsh
+            name: '@deepseek-ai/dsh-tool-pwsh'
+            disabled: !!js process.platform !== 'win32'
+          - id: tool-jobs
+            name: '@deepseek-ai/dsh-tool-jobs'
+          - id: skill-filesystem
+            name: '@deepseek-ai/dsh-skill-filesystem'
+            config:
+              customSkillDirs:
+                - !!js process.getBuiltinModule('node:path').join(process.getBuiltinModule('node:path').dirname(process.getBuiltinModule('node:module').createRequire(baseUrl).resolve('@deepseek-ai/dsh-agent-preset/package.json')), 'skills')
+          - id: tool-skill
+            name: '@deepseek-ai/dsh-tool-skill'
+          - id: tool-subagent-control
+            name: '@deepseek-ai/dsh-tool-subagent-control'
+            config:
+              interrupt: false
+          - id: compaction
+            name: cordis:group
+            group: true
+            isolate:
+              compaction: true
+              toolResultPruner: true
+            config:
+              - id: compaction-basic
+                name: '@deepseek-ai/dsh-compaction-basic'
+              - id: tool-result-pruner
+                name: '@deepseek-ai/dsh-compaction-tool-result-pruner'
+                config:
+                  thresholdChars: 8192
+                  headChars: 4096
+                  tailChars: 1024
+    # 0.30.0：subagent_exec 的模型选择沿用官方 defaultModel 与显式路由授权；
+    # 不写 agentOptions/allowedAgentPresets，不钉仓库级 provider/model/effort。
+    - id: tool-subagent-exec
+      name: '@deepseek-ai/dsh-tool-subagent'
+      config:
+        provider: spawn
+        toolName: subagent_exec
+        agentPreset: dispatch-executor
+        modelSelection: true
+        modelDiscovery: false

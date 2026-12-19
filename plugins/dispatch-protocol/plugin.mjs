@@ -70,6 +70,9 @@ import {
 } from 'node:fs'
 import { dirname, join } from 'node:path'
 import { AUTO_TEXT, resolveConfig, resolveRulesPreset } from './lib/config.mjs'
+import {
+  EXECUTOR_DENY_TOOLS, EXECUTOR_PRESET_ID, EXECUTOR_TOOL_NAME, READONLY_SPIKE_DENY_TOOLS,
+} from './lib/executor.mjs'
 import { DEFAULT_PROJECT_SWITCH, PROJECT_MODES, readProjectMode, readProjectPolicy, writeProjectMode } from './lib/project.mjs'
 import { callTouchesFile, summarizeTurn } from './lib/tool-calls.mjs'
 import { evaluateWritePolicy, normalizePath, renderDenyText, toCwdRelative } from './lib/write-policy.mjs'
@@ -773,6 +776,25 @@ function warnWaveWait(ctx, message) {
   }
 }
 
+/** 0.30.0: emit one executor diagnostic; diagnostics must never break the host. */
+function warnExecutor(ctx, message) {
+  try {
+    ctx?.logger?.warn?.(`dispatch-protocol: ${message}`)
+  } catch {
+    // diagnostics are advisory
+  }
+}
+
+/** Read the per-Agent scoped `tools.restrict` function without throwing. */
+function restrictFnOf(agent) {
+  try {
+    const restrict = agent?.ctx?.tools?.restrict
+    return typeof restrict === 'function' ? restrict : undefined
+  } catch {
+    return undefined
+  }
+}
+
 /** 0.29.0: the render text carries only the status outcome, never child prose. */
 const COLLECT_STATUS_HINT = {
   settled: '当前树内工作已全部收尾；统一读取完成通知并验收。',
@@ -1082,6 +1104,317 @@ function registerWaveWait(ctx, config) {
 }
 
 /**
+ * 0.30.0：`subagent_exec` 的 root 可见性协调器。
+ *
+ * 官方 spawn 工具仍全局注册，本机制不改写它；每个 Agent 默认安装一次
+ * `restrict({ deny: ['subagent_exec'] })`，只有 `executor.enabled && full &&
+ * rootOf(agent) === agent` 的精确 live root 才撤销本机制保存的 deny。子代理先按
+ * origin 排除，不在 created 早期调用 rootOf；状态与 disposer 全部独立于 waveWait。
+ * @param ctx - plugin context.
+ * @param config - resolved plugin config (`executor` and `projectSwitch`).
+ * @returns `refresh(agent)` always present, even when executor is disabled.
+ */
+function registerExecutorVisibility(ctx, config) {
+  const states = new Map()
+  const entryFor = (agent) => {
+    let entry = states.get(agent)
+    if (entry === undefined) {
+      entry = { visible: false, denyDispose: null, blockedKey: undefined, unavailableReasons: new Set() }
+      states.set(agent, entry)
+    }
+    return entry
+  }
+  const logUnavailable = (agent, entry, reason, { warn = true, error } = {}) => {
+    if (entry.unavailableReasons.has(reason)) return
+    entry.unavailableReasons.add(reason)
+    recordDecision(config.log, agent, { kind: 'executor-visibility', decision: 'unavailable', reason })
+    if (warn) {
+      const detail = error?.message === undefined ? '' : `: ${error.message}`
+      warnExecutor(ctx, `executor visibility unavailable for agent ${agent?.id ?? '?'} (${reason})${detail}`)
+    }
+  }
+  const disposeSaved = (agent, entry) => {
+    const dispose = entry.denyDispose
+    entry.denyDispose = null
+    if (typeof dispose !== 'function') return
+    try {
+      dispose()
+    } catch (error) {
+      warnExecutor(ctx, `cannot restore ${EXECUTOR_TOOL_NAME} visibility for agent ${agent?.id ?? '?'}: ${error?.message ?? String(error)}`)
+    }
+  }
+  const evaluate = (agent) => {
+    if (!config.executor.enabled) return { visible: false, reason: 'executor-disabled' }
+    const header = agent?.session?.header
+    if (header?.origin === 'subagent') return { visible: false, reason: 'subagent' }
+    const cwd = header?.cwd
+    if (typeof cwd !== 'string' || cwd.trim() === '') return { visible: false, reason: 'cwd-unavailable' }
+    let mode
+    try {
+      mode = readProjectPolicy(cwd, config.projectSwitch).mode
+    } catch {
+      mode = undefined
+    }
+    if (mode !== 'full') {
+      return { visible: false, reason: mode === undefined ? 'project-unavailable' : `project-${mode}` }
+    }
+    const subagents = optionalSubagents(ctx)
+    if (subagents === undefined || subagents === null) {
+      return { visible: false, unavailable: true, reason: 'subagents-unavailable' }
+    }
+    const rootOf = subagents.rootOf
+    if (typeof rootOf !== 'function') {
+      return { visible: false, unavailable: true, reason: 'rootOf-unavailable' }
+    }
+    let root
+    try {
+      root = rootOf.call(subagents, agent)
+    } catch {
+      return { visible: false, unavailable: true, reason: 'rootOf-failed' }
+    }
+    if (root !== agent) return { visible: false, reason: 'not-root' }
+    return { visible: true }
+  }
+  const sameKey = (left, right) => left !== undefined && left.length === right.length
+    && left.every((value, index) => value === right[index])
+  const refresh = (agent) => {
+    if (agent === undefined || agent === null) return
+    try {
+      const target = evaluate(agent)
+      let entry = states.get(agent)
+      if (target.visible) {
+        if (entry === undefined) entry = entryFor(agent)
+        if (entry.denyDispose !== null) disposeSaved(agent, entry)
+        entry.blockedKey = undefined
+        if (!entry.visible) {
+          entry.visible = true
+          entry.unavailableReasons.clear()
+          recordDecision(config.log, agent, { kind: 'executor-visibility', decision: 'applied' })
+        }
+        return
+      }
+
+      if (entry === undefined) entry = entryFor(agent)
+      const restrict = restrictFnOf(agent)
+      const key = [restrict, target.reason ?? '', target.unavailable === true]
+      if (entry.visible) {
+        if (sameKey(entry.blockedKey, key)) return
+        if (restrict === undefined) {
+          entry.blockedKey = key
+          if (target.unavailable === true) logUnavailable(agent, entry, target.reason)
+          logUnavailable(agent, entry, 'restrict-unavailable')
+          return
+        }
+        try {
+          const dispose = restrict.call(agent.ctx.tools, { deny: [EXECUTOR_TOOL_NAME] })
+          if (typeof dispose !== 'function') throw new Error('tools.restrict() returned no disposer')
+          entry.denyDispose = dispose
+          entry.visible = false
+          entry.blockedKey = undefined
+          entry.unavailableReasons.clear()
+          recordDecision(config.log, agent, {
+            kind: 'executor-visibility',
+            decision: 'restored',
+            ...(target.reason === undefined ? {} : { reason: target.reason }),
+          })
+          if (target.unavailable === true) logUnavailable(agent, entry, target.reason)
+        } catch (error) {
+          entry.blockedKey = key
+          if (target.unavailable === true) logUnavailable(agent, entry, target.reason)
+          logUnavailable(agent, entry, 'restrict-failed', { error })
+        }
+        return
+      }
+
+      if (entry.denyDispose !== null) {
+        if (target.unavailable === true) logUnavailable(agent, entry, target.reason)
+        return
+      }
+      if (sameKey(entry.blockedKey, key)) return
+      if (restrict === undefined) {
+        entry.blockedKey = key
+        if (target.unavailable === true) logUnavailable(agent, entry, target.reason)
+        logUnavailable(agent, entry, 'restrict-unavailable')
+        return
+      }
+      try {
+        const dispose = restrict.call(agent.ctx.tools, { deny: [EXECUTOR_TOOL_NAME] })
+        if (typeof dispose !== 'function') throw new Error('tools.restrict() returned no disposer')
+        entry.denyDispose = dispose
+        entry.blockedKey = undefined
+        entry.unavailableReasons.clear()
+        if (target.unavailable === true) logUnavailable(agent, entry, target.reason)
+      } catch (error) {
+        entry.blockedKey = key
+        if (target.unavailable === true) logUnavailable(agent, entry, target.reason)
+        logUnavailable(agent, entry, 'restrict-failed', { error })
+      }
+    } catch {
+      // visibility refresh is advisory and must never break a host event
+    }
+  }
+
+  if (typeof ctx?.on === 'function') {
+    ctx.on('agent/disposed', ({ agent } = {}) => {
+      if (agent === undefined || agent === null) return
+      const entry = states.get(agent)
+      if (entry === undefined) return
+      if (entry.denyDispose !== null) disposeSaved(agent, entry)
+      states.delete(agent)
+    })
+  }
+  ctx.effect(() => () => {
+    for (const [agent, entry] of [...states]) {
+      if (entry.denyDispose !== null) disposeSaved(agent, entry)
+    }
+    states.clear()
+  }, 'dispatch-protocol: executor visibility cleanup')
+  return refresh
+}
+
+/**
+ * 0.30.0：三类 dispatch 子代理角色的 Agent 级 deny。
+ *
+ * 仅在 executor 开启、项目 full、origin=subagent 且 readChildPreset 命中时安装；
+ * readonly/spike 用 READONLY_SPIKE_DENY_TOOLS，executor 用 EXECUTOR_DENY_TOOLS。
+ * 每 Agent 每角色至多一层，preset 改变先撤旧再装新；root 不按 preset 被 deny。
+ * @param ctx - plugin context.
+ * @param config - resolved plugin config.
+ * @returns `refresh(agent)`; no-op when executor is disabled.
+ */
+function registerExecutorRoles(ctx, config) {
+  const noRefresh = () => {}
+  if (!config.executor.enabled) return noRefresh
+  const states = new Map()
+  const denyByPreset = new Map([
+    ['dispatch-readonly', READONLY_SPIKE_DENY_TOOLS],
+    ['dispatch-spike', READONLY_SPIKE_DENY_TOOLS],
+    [EXECUTOR_PRESET_ID, EXECUTOR_DENY_TOOLS],
+  ])
+  const entryFor = (agent) => {
+    let entry = states.get(agent)
+    if (entry === undefined) {
+      entry = {
+        active: false,
+        preset: undefined,
+        dispose: null,
+        blockedKey: undefined,
+        unavailableReasons: new Set(),
+      }
+      states.set(agent, entry)
+    }
+    return entry
+  }
+  const logUnavailable = (agent, entry, reason, { warn = true, error } = {}) => {
+    if (entry.unavailableReasons.has(reason)) return
+    entry.unavailableReasons.add(reason)
+    recordDecision(config.log, agent, { kind: 'executor-role', decision: 'unavailable', reason })
+    if (warn) {
+      const detail = error?.message === undefined ? '' : `: ${error.message}`
+      warnExecutor(ctx, `executor role unavailable for agent ${agent?.id ?? '?'} (${reason})${detail}`)
+    }
+  }
+  const restore = (agent, entry, reason) => {
+    if (!entry.active) return
+    const dispose = entry.dispose
+    entry.dispose = null
+    entry.active = false
+    entry.preset = undefined
+    entry.blockedKey = undefined
+    if (typeof dispose === 'function') {
+      try {
+        dispose()
+      } catch (error) {
+        warnExecutor(ctx, `cannot restore executor role for agent ${agent?.id ?? '?'}: ${error?.message ?? String(error)}`)
+      }
+    }
+    recordDecision(config.log, agent, { kind: 'executor-role', decision: 'restored', reason })
+  }
+  const evaluate = (agent) => {
+    const session = agent?.session
+    const header = session?.header
+    if (header?.origin !== 'subagent') return { active: false, reason: 'not-subagent' }
+    const cwd = header?.cwd
+    if (typeof cwd !== 'string' || cwd.trim() === '') return { active: false, reason: 'cwd-unavailable' }
+    let mode
+    try {
+      mode = readProjectPolicy(cwd, config.projectSwitch).mode
+    } catch {
+      mode = undefined
+    }
+    if (mode !== 'full') {
+      return { active: false, reason: mode === undefined ? 'project-unavailable' : `project-${mode}` }
+    }
+    const preset = readChildPreset(agent)
+    if (preset === undefined) return { active: false, reason: 'no-preset' }
+    const deny = denyByPreset.get(preset)
+    if (deny === undefined) return { active: false, reason: 'preset-not-role' }
+    return { active: true, preset, deny }
+  }
+  const sameKey = (left, right) => left !== undefined && left.length === right.length
+    && left.every((value, index) => value === right[index])
+  const refresh = (agent) => {
+    if (agent === undefined || agent === null) return
+    try {
+      const target = evaluate(agent)
+      let entry = states.get(agent)
+      if (!target.active) {
+        if (entry?.active) {
+          const reason = target.reason === 'preset-not-role' || target.reason === 'no-preset'
+            ? 'preset-changed'
+            : target.reason
+          restore(agent, entry, reason)
+        }
+        return
+      }
+      if (entry === undefined) entry = entryFor(agent)
+      if (entry.active && entry.preset !== target.preset) restore(agent, entry, 'preset-changed')
+      if (entry.active) return
+      const restrict = restrictFnOf(agent)
+      const key = [restrict, target.preset, target.deny]
+      if (sameKey(entry.blockedKey, key)) return
+      if (restrict === undefined) {
+        entry.blockedKey = key
+        logUnavailable(agent, entry, 'restrict-unavailable')
+        return
+      }
+      try {
+        const dispose = restrict.call(agent.ctx.tools, { deny: target.deny })
+        if (typeof dispose !== 'function') throw new Error('tools.restrict() returned no disposer')
+        entry.active = true
+        entry.preset = target.preset
+        entry.dispose = dispose
+        entry.blockedKey = undefined
+        entry.unavailableReasons.clear()
+        recordDecision(config.log, agent, { kind: 'executor-role', decision: 'applied' })
+      } catch (error) {
+        entry.blockedKey = key
+        logUnavailable(agent, entry, 'restrict-failed', { error })
+      }
+    } catch {
+      // role refresh is advisory and must never break a host event
+    }
+  }
+
+  if (typeof ctx?.on === 'function') {
+    ctx.on('agent/disposed', ({ agent } = {}) => {
+      if (agent === undefined || agent === null) return
+      const entry = states.get(agent)
+      if (entry === undefined) return
+      if (entry.active) restore(agent, entry, 'agent-disposed')
+      states.delete(agent)
+    })
+  }
+  ctx.effect(() => () => {
+    for (const [agent, entry] of [...states]) {
+      if (entry.active) restore(agent, entry, 'plugin-unload')
+    }
+    states.clear()
+  }, 'dispatch-protocol: executor role cleanup')
+  return refresh
+}
+
+/**
  * Wire the single composite visibility refresh: history agents plus
  * `agent/created`, `agent-preset/selected`, and `agent/pre-step`. Every write
  * entry (command and upgrade execute) calls this same composite.
@@ -1237,7 +1570,14 @@ export function apply(ctx, rawConfig) {
   const refreshRef = { current: () => {} }
   const refreshUpgradeTool = registerUpgradeTool(ctx, config, () => refreshRef.current)
   const refreshWaveWait = registerWaveWait(ctx, config)
-  const refreshAgent = registerAgentVisibilityRefresh(ctx, [refreshUpgradeTool, refreshWaveWait])
+  const refreshExecutorVisibility = registerExecutorVisibility(ctx, config)
+  const refreshExecutorRoles = registerExecutorRoles(ctx, config)
+  const refreshAgent = registerAgentVisibilityRefresh(ctx, [
+    refreshUpgradeTool,
+    refreshWaveWait,
+    refreshExecutorVisibility,
+    refreshExecutorRoles,
+  ])
   refreshRef.current = refreshAgent
 
   // 0.14.0 `/dispatch` 宿主命令：无参查询、带参写标记文件（spec §3.1）。
@@ -1436,6 +1776,7 @@ function registerReminders(ctx, config) {
         cwd,
       })
       if (summary.writes === 0 && summary.shellWrites === 0 && summary.delegations === 0
+        && summary.executorDelegations === 0
         && summary.waitCalls === 0 && summary.collectCalls === 0) return
       const dir = join(cwd, observation.dir)
       mkdirSync(dir, { recursive: true })
@@ -1449,6 +1790,7 @@ function registerReminders(ctx, config) {
         shellWrites: summary.shellWrites,
         failedWrites: summary.failedWrites,
         delegations: summary.delegations,
+        executorDelegations: summary.executorDelegations,
         waitCalls: summary.waitCalls,
         collectCalls: summary.collectCalls,
       })}\n`)
