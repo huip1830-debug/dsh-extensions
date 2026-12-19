@@ -230,15 +230,24 @@ function checkVersion(installedDir) {
   pass('version', `installed ${instVersion} = 仓库 ${repoVersion}`);
 }
 
-function checkFiles(installedDir) {
-  if (!isDirectory(repoPluginDir)) {
-    fail('files', `仓库插件目录不存在: ${repoPluginDir}`);
-    return;
-  }
-  const relFiles = listFiles(repoPluginDir);
+/**
+ * 比较仓库插件目录与 installed 副本的文件集与内容（只读纯比较，不打印、不记账）。
+ * 排除 node_modules（既有契约）与**仅仓库根**的 package-lock.json：后者只服务源码侧
+ * `npm ci` 安装 devDependency，是 dev-only 工件——设计 §6.6 L293-295 写的是让离线测试
+ * 与 CI 用 `npm ci` 装 devDependency 副本，devDependency 副本只供类型检查与独立测试，
+ * `files` 保持运行时清单（docs/superpowers/specs/2026-12-13-dsh-0.3-plugin-compatibility-design.md）；
+ * pnpm packlist 有意不把它放进运行包。它不是运行包缺失，也不该补进安装副本。不要泛化忽略
+ * 其它 lockfile（如 pnpm-lock.yaml、子目录 package-lock.json）或其它路径。
+ * @returns `{ relFiles, mismatches }`：relFiles 为过滤后相对 `/` 排序的文件列表；
+ *   mismatches 文本沿用 `${rel}: installed 缺失` / `${rel}: 内容不同（… B）`。
+ */
+export function compareInstalledFiles(repoDir, installedDir) {
+  const relFiles = listFiles(repoDir)
+    .filter((rel) => rel !== 'package-lock.json')
+    .sort((a, b) => a.localeCompare(b));
   const mismatches = [];
   for (const rel of relFiles) {
-    const repoPath = path.join(repoPluginDir, ...rel.split('/'));
+    const repoPath = path.join(repoDir, ...rel.split('/'));
     const instPath = path.join(installedDir, ...rel.split('/'));
     if (!isFile(instPath)) {
       mismatches.push(`${rel}: installed 缺失`);
@@ -251,6 +260,15 @@ function checkFiles(installedDir) {
       mismatches.push(`${rel}: 内容不同（仓库 ${repoBuf.length} B / installed ${instBuf.length} B）`);
     }
   }
+  return { relFiles, mismatches };
+}
+
+function checkFiles(installedDir) {
+  if (!isDirectory(repoPluginDir)) {
+    fail('files', `仓库插件目录不存在: ${repoPluginDir}`);
+    return;
+  }
+  const { relFiles, mismatches } = compareInstalledFiles(repoPluginDir, installedDir);
   if (mismatches.length > 0) {
     for (const detail of mismatches) fail('files', detail);
     return;

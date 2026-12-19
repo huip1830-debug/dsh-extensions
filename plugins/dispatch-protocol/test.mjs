@@ -33,6 +33,7 @@ import {
 import {
   assessPresetsOverride, assessRolesMigration, assessRouteCoverage, assessSpikeTool,
 } from './scripts/verify-install.mjs'
+import * as verifyInstall from './scripts/verify-install.mjs'
 // 0.27.0: the upgrade tool uses the host's real registry class, not a fake.
 import { AgentToolRegistry } from '@deepseek-ai/dsh-tools/pipeline'
 import { validateJsonSchemaValue } from '@deepseek-ai/dsh-tools'
@@ -5478,3 +5479,70 @@ function waveWaitRunnerEnv(options = {}) {
     },
   }
 }
+
+test('0.29.0/install-files: installed missing only the root dev-only package-lock.json is clean', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'dsh-dispatch-install-files-'))
+  const repo = join(dir, 'repo')
+  const installed = join(dir, 'installed')
+  try {
+    for (const [root, withLock] of [[repo, true], [installed, false]]) {
+      mkdirSync(join(root, 'lib'), { recursive: true })
+      mkdirSync(join(root, 'node_modules', 'dep'), { recursive: true })
+      writeFileSync(join(root, 'plugin.mjs'), 'export const name = "dispatch-protocol"\n')
+      writeFileSync(join(root, 'package.json'), '{"name":"dispatch-protocol"}\n')
+      writeFileSync(join(root, 'lib', 'config.mjs'), 'export const x = 1\n')
+      writeFileSync(join(root, 'node_modules', 'dep', 'index.js'), 'module.exports = 1\n')
+      // 只排除「根」package-lock.json；嵌套 lockfile 是普通文件，仍参与核验。
+      writeFileSync(join(root, 'lib', 'package-lock.json'), '{"locked":true}\n')
+      if (withLock) writeFileSync(join(root, 'package-lock.json'), '{"lockfileVersion":3}\n')
+    }
+
+    const { relFiles, mismatches } = verifyInstall.compareInstalledFiles(repo, installed)
+
+    assert.deepEqual(mismatches, [], '缺根 package-lock.json 是预期状态，不是缺运行文件')
+    assert.deepEqual(relFiles, ['lib/config.mjs', 'lib/package-lock.json', 'package.json', 'plugin.mjs'])
+    assert.ok(!relFiles.includes('package-lock.json'), '根 dev-only lockfile 不进入比较列表')
+    assert.ok(!relFiles.some(rel => rel.startsWith('node_modules/')), 'node_modules 沿用排除')
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test('0.29.0/install-files: missing runtime file is still named and content drift still fails', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'dsh-dispatch-install-files-'))
+  const repo = join(dir, 'repo')
+  const installed = join(dir, 'installed')
+  const repoRuntime = 'export const mode = "repo"\n'
+  const installedRuntime = 'export const mode = "instal"\n'
+  try {
+    for (const root of [repo, installed]) {
+      mkdirSync(join(root, 'lib'), { recursive: true })
+      writeFileSync(join(root, 'package.json'), '{"name":"dispatch-protocol"}\n')
+    }
+    writeFileSync(join(repo, 'package-lock.json'), '{"lockfileVersion":3}\n')
+    writeFileSync(join(repo, 'plugin.mjs'), 'export const name = "dispatch-protocol"\n')
+    writeFileSync(join(repo, 'lib', 'config.mjs'), repoRuntime)
+    writeFileSync(join(installed, 'lib', 'config.mjs'), installedRuntime)
+
+    const { relFiles, mismatches } = verifyInstall.compareInstalledFiles(repo, installed)
+
+    assert.ok(relFiles.includes('plugin.mjs'))
+    assert.ok(mismatches.includes('plugin.mjs: installed 缺失'),
+      '真正的运行文件缺失仍然点名')
+    assert.equal(
+      mismatches.find(m => m.startsWith('lib/config.mjs: ')),
+      `lib/config.mjs: 内容不同（仓库 ${Buffer.byteLength(repoRuntime)} B / installed ${Buffer.byteLength(installedRuntime)} B）`,
+      '运行时内容不同仍按既有文本失败',
+    )
+    assert.ok(!mismatches.some(m => m.startsWith('package-lock.json')), '根 lockfile 不产生 mismatch')
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test('0.29.0/install-files: package manifest keeps the dev-only lockfile out of files', () => {
+  const manifest = JSON.parse(readFileSync(new URL('./package.json', import.meta.url), 'utf8'))
+  assert.ok(!manifest.files.includes('package-lock.json'), 'lockfile 不进 package.files')
+  assert.ok(!manifest.files.some(entry => entry.includes('package-lock')),
+    '打包清单不声明任何 lockfile')
+})
