@@ -274,7 +274,7 @@ preset 使用 stock 自带插件组合，保留：
 
 旧观测行没有这些字段，分析时按“未记录”而不是证明为零。观测只用于验收，不回读、不提醒、不改变下一步动作。
 
-**观测已知边界（阶段 A 交互发现）**：`dispatch_collect` 所在回合被 abort 时，宿主 `agent/turn-stopping` 可能不触发，因此该回合在 `dispatch/runs/` 中可能没有观测行；缺行不能证明本回合 `waitCalls` / `collectCalls` 为 0。交互取消行为本身与 child 完成通知已验收；这里只把它记录为已知观测边界，不表示代码已修复。
+**观测已知边界（阶段 A 交互发现）**：`dispatch_collect` 所在回合被 abort 时，宿主 `agent/turn-stopping` 可能不触发，因此该回合在 `dispatch/runs/` 中可能没有观测行；缺行不能证明本回合 `waitCalls` / `collectCalls` 为 0。交互取消行为本身与 child 完成通知已验收；这里只把它记录为已知观测边界，不表示代码已修复。（后续：0.30.2 已改为同时从 `session/event` 的 `turn/end` 补写，本条保留为阶段 A 历史边界。）
 
 决定日志只记录机制 applied / restored / unavailable 的一次性状态迁移，不记录每次等待内容。宿主 `request/header` 仍是实际工具名与 schema 大小的真相源；插件不自行估算账单。
 

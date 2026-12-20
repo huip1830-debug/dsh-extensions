@@ -12,6 +12,9 @@
 //      nudge deliveries happened after the final answer and none produced a
 //      dispatch (spec 2026-11-04-dispatch-write-policy.md §1). The correction
 //      point moved from "after the fact" to "before the action".
+//      0.31.0 adds the same guard's full-root execution branch: the default
+//      `executionGuard` rejects `cua_run_code` for a full root before it runs;
+//      subagents, auto/off and shadow keep their existing behavior.
 //   3. A completion checkpoint: when a child agent finishes, the parent gets one
 //      short reminder to read the diff and re-run the command the child claims.
 //      Delivery waits for the parent's next turn-stopping, so a parent that
@@ -70,6 +73,7 @@ import {
 } from 'node:fs'
 import { dirname, join } from 'node:path'
 import { AUTO_TEXT, resolveConfig, resolveRulesPreset } from './lib/config.mjs'
+import { evaluateExecutionGuard, renderExecutionDenyText } from './lib/execution-guard.mjs'
 import { EXECUTOR_TOOL_NAME } from './lib/executor.mjs'
 import { DEFAULT_PROJECT_SWITCH, PROJECT_MODES, readProjectMode, readProjectPolicy, writeProjectMode } from './lib/project.mjs'
 import { callTouchesFile, summarizeTurn } from './lib/tool-calls.mjs'
@@ -419,13 +423,15 @@ function readSessionStart(session) {
 }
 
 /**
- * Build the tool-boundary guard (0.9.0, spec §4).
+ * Build the combined tool-boundary guard (0.9.0 write policy + 0.31.0
+ * executionGuard).
  *
  * 豁免顺序：没有 `agent`（宿主无作用域）→ 子代理（执行面，`origin ===
- * 'subagent'`）→ 工具不在 `writePolicy.tools` → 参数里没有路径。剩下的一律
- * 交给 `evaluateWritePolicy` 判定；判定为名单内时不写日志（控制面写入不制造
- * 噪音），override 放行记 `reason: 'override'`，拒绝记 `no-override`/`stale`/
- * `invalid` 并在 enforce 下返回拒绝串。
+ * 'subagent'`）→ 不在 `writePolicy.tools` 也不在 `executionGuard.tools` → 写入
+ * 工具参数里没有路径。写入交给 `evaluateWritePolicy`；full 根的执行工具交给
+ * `evaluateExecutionGuard`（override 同源、shadow 只记日志）。名单内写入不写
+ * 日志（控制面写入不制造噪音），override 放行记 `allowed`，拒绝记
+ * `no-override`/`stale`/`invalid` 并在 enforce 下返回拒绝串。
  *
  * 整个守卫包在 try/catch 里：守卫的 bug 绝不能影响宿主，任何异常都按放行处理
  * （fail-open）。
@@ -434,6 +440,7 @@ function readSessionStart(session) {
  */
 function makeGuard(config) {
   const policy = config.writePolicy
+  const executionPolicy = config.executionGuard
   // 0.13.0 项目级开关：`off` 的决定日志每 `(session, cwd)` 只记一条（spec §3.4），
   // 否则一次会话里每次写入都会多一行噪音。
   const reported = new Set()
@@ -445,9 +452,12 @@ function makeGuard(config) {
       // 子代理是执行面：它写 src/tests/scripts 正是派发要的结果。
       if (session?.header?.origin === 'subagent') return undefined
       const tool = exec?.name
-      if (typeof tool !== 'string' || !policy.tools.includes(tool)) return undefined
-      const file = readArgumentPath(exec?.arguments)
-      if (file === undefined) return undefined
+      if (typeof tool !== 'string') return undefined
+      const isWriteTool = policy.tools.includes(tool)
+      const isExecutionTool = executionPolicy.enabled === true && executionPolicy.tools.includes(tool)
+      if (!isWriteTool && !isExecutionTool) return undefined
+      const file = isWriteTool ? readArgumentPath(exec?.arguments) : undefined
+      if (!isExecutionTool && file === undefined) return undefined
 
       const cwd = session?.header?.cwd
       // 0.13.0 项目级开关（spec §3.3）：`off` 直接放行（只留一条决定日志），
@@ -470,6 +480,35 @@ function makeGuard(config) {
           }
         }
         return undefined
+      }
+      // 0.31.0：full 根代理的明确执行工具。先于写入分支，按工具名判定；
+      // 不解析 arguments，不触碰子代理 / auto / off / shadow 的既有语义。
+      if (isExecutionTool) {
+        const result = evaluateExecutionGuard({
+          tool,
+          cwd,
+          config: executionPolicy,
+          overridePath: policy.overridePath,
+          sessionStart: readSessionStart(session),
+        })
+        if (result.decision === 'allow') {
+          if (result.reason !== 'not-guarded') {
+            recordDecision(config.log, agent, {
+              kind: 'execution-guard', decision: 'allowed', reason: result.reason, tool,
+            })
+          }
+          return undefined
+        }
+        if (projectMode === 'shadow') {
+          recordDecision(config.log, agent, {
+            kind: 'execution-guard', decision: 'allowed', reason: 'project-shadow', tool, mode: 'shadow',
+          })
+          return undefined
+        }
+        recordDecision(config.log, agent, {
+          kind: 'execution-guard', decision: 'denied', reason: result.reason, tool, mode: 'enforce',
+        })
+        return renderExecutionDenyText({ tool, overridePath: policy.overridePath })
       }
       const effectivePolicy = applyPolicyToWritePolicy(policy, projectPolicy)
       const result = evaluateWritePolicy({
@@ -796,7 +835,7 @@ function restrictFnOf(agent) {
 /** 0.29.0: the render text carries only the status outcome, never child prose. */
 const COLLECT_STATUS_HINT = {
   settled: '当前树内工作已全部收尾；统一读取完成通知并验收。',
-  message: '收到用户或子代理消息；先处理该消息，不要立即盲目续等。',
+  message: '收到用户或子代理消息；先停止调用工具，让宿主把消息投递到上下文后再处理，不要立即再次调用 dispatch_collect。',
   timeout: '等待达到预算；子代理未取消，检查一次状态或处理停滞。',
   idle: '调用时没有进行中的树工作；读取已有结果或继续现有工作，不重复收集。',
 }
@@ -814,7 +853,7 @@ function registerWaveWait(ctx, config) {
 
   const definition = {
     name: COLLECT_TOOL_NAME,
-    description: 'Wait once for all active subagent work under the current root agent to settle. Use after dispatching a wave of independent subagents when only waiting remains; do not poll with wait_agent or shell sleep. Returns early on a user or child-agent message; timeout never cancels children.',
+    description: 'Wait once for all active subagent work under the current root agent to settle. Use after dispatching a wave of independent subagents when only waiting remains; do not poll with wait_agent or shell sleep. Returns early on a user or child-agent message; on message stop calling tools and let the host deliver it before another call. Timeout never cancels children.',
     parameters: {
       type: 'object',
       properties: {
@@ -1697,6 +1736,24 @@ function registerReminders(ctx, config) {
     }
     attach(agent)
   })
+
+  // 0.30.2: the host loop only fires `agent/turn-stopping` on its normal path
+  // (dsh-agent-loop `agent.ts#turn`); provider-error, abort, and pre-step
+  // blocked turns go straight to `turn/end`. Observe that committed event as
+  // a fallback, without requiring a live agent handle. Normal turns are
+  // already in `lastObservedTurn`, so they remain one row.
+  if (observation.enabled && typeof ctx.on === 'function') {
+    ctx.on('session/event', (session, event) => {
+      try {
+        if (event?.type !== 'turn/end') return
+        if (typeof session?.id !== 'string' || session.id === '') return
+        if (session?.header?.origin === 'subagent') return
+        observeTurn({ session }, session.id, event?.data?.turn, true)
+      } catch {
+        // Observation is advisory: never fail a turn on it.
+      }
+    })
+  }
 
   ctx.on('subagent/end', (info) => {
     const childId = info?.childId ?? info?.id

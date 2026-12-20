@@ -15,11 +15,11 @@
  * 输出逐条 `PASS|FAIL <code> <file>:<line> <detail>`，末行
  * `docs-check: files=<N> fail=<M>`；M>0 → exit 1。
  *
- * DOC005 的「键名是真实配置键」在运行时推导：对 `resolveWritePolicy({})` 的
- * 解析结果递归取叶子键（普通对象递归，数组/RegExp 视为叶子），逐字命中才算
- * 输入键。0.12.0 前的「末段属性名兜底」已删除——兜底会让已删除的键靠注释/错误
- * 串里的属性名蒙混过关。0.17.0 删除五个收尾闸门后，`resolveGates` 不再存在，
- * 集合只剩 `writePolicy.*`；表格里再写 `gates.*` 键一律 FAIL（旧键回归守卫）。
+ * DOC005 的「键名是真实配置键」在运行时推导：对 `resolveWritePolicy({})` 与
+ * `resolveExecutionGuard({})` 的解析结果递归取叶子键（普通对象递归，数组/RegExp
+ * 视为叶子），逐字命中才算输入键。0.12.0 前的「末段属性名兜底」已删除——兜底会
+ * 让已删除的键靠注释/错误串里的属性名蒙混过关。0.17.0 删除五个收尾闸门后，
+ * `resolveGates` 不再存在；表格里再写 `gates.*` 键一律 FAIL（旧键回归守卫）。
  *
  * 只读：仅 --self-test 会写 os.tmpdir()，结束即删除；绝不写被检查文件。
  */
@@ -30,6 +30,7 @@ import { tmpdir } from 'node:os'
 import process from 'node:process'
 import { fileURLToPath } from 'node:url'
 
+import { resolveExecutionGuard } from '../lib/execution-guard.mjs'
 import { resolveWritePolicy } from '../lib/write-policy.mjs'
 
 const SKIP_DIRS = new Set(['node_modules', '.git', 'tmp'])
@@ -44,12 +45,16 @@ function leafKeys(value, prefix) {
 }
 
 /**
- * 输入键的**唯一真源**是解析器本身：`resolveWritePolicy({})` 取叶子键，前缀
- * `writePolicy.`。不再维护手写清单——手写清单的正确性只能靠「与推导比对」的
+ * 输入键的**唯一真源**是解析器本身：`resolveWritePolicy({})` 与
+ * `resolveExecutionGuard({})` 取叶子键，前缀分别为 `writePolicy.` /
+ * `executionGuard.`。不再维护手写清单——手写清单的正确性只能靠「与推导比对」的
  * 测试保证，那是循环论证，且代码新增输入键时就地漂移。0.17.0 起五个收尾闸门
  * 的 `gates.*` 键已不存在，配置表里出现它们即 FAIL。
  */
-const CONFIG_KEYS = leafKeys(resolveWritePolicy({}), 'writePolicy')
+const CONFIG_KEYS = [
+  ...leafKeys(resolveWritePolicy({}), 'writePolicy'),
+  ...leafKeys(resolveExecutionGuard({}), 'executionGuard'),
+]
 const CONFIG_KEY_SET = new Set(CONFIG_KEYS)
 
 /** 结果记录：{ code, file, line, detail }。 */
@@ -271,7 +276,7 @@ function analyzeDocument(text, ctx) {
   }
 
   // DOC005：配置表行首键必须逐字命中运行时推导的输入键集合（只查表格行）。
-  const keyRe = /^\|\s*`(gates|writePolicy)\.[A-Za-z.]+`/
+  const keyRe = /^\|\s*`(gates|writePolicy|executionGuard)\.[A-Za-z.]+`/
   for (let i = 0; i < lines.length; i += 1) {
     if (inFence[i]) continue
     const m = keyRe.exec(lines[i])
@@ -495,12 +500,17 @@ function selfTest() {
       const fs10b = analyzeDocument(readFileSync(p, 'utf8'), { file: 'doc005-noleaf.md', docDir: docs, root: base })
       t('DOC005 不做末段兜底', fs10b.some((f) => f.code === 'DOC005'), JSON.stringify(fs10b))
     }
-    // 11c) 推导集只含 writePolicy.*；镜像/编译产物一类旧键（gates.review.docPatterns）→ FAIL。
+    // 11c) 推导集含 writePolicy.* 与 executionGuard.*；镜像/旧键（gates.review.docPatterns）→ FAIL。
     {
-      t('推导集只含 writePolicy.*', CONFIG_KEYS.every((key) => key.startsWith('writePolicy.')), JSON.stringify(CONFIG_KEYS))
+      t('推导集含 writePolicy.* 与 executionGuard.*',
+        CONFIG_KEYS.every((key) => key.startsWith('writePolicy.') || key.startsWith('executionGuard.')),
+        JSON.stringify(CONFIG_KEYS))
       const p = writeFixture('doc005-mirror.md', ['| 键 | 默认 |', '| --- | --- |', '| `gates.review.docPatterns` | `[]` |'].join('\n'))
       const fs10c = analyzeDocument(readFileSync(p, 'utf8'), { file: 'doc005-mirror.md', docDir: docs, root: base })
       t('DOC005 非输入键失败（旧 gate 镜像形态）', fs10c.some((f) => f.code === 'DOC005'), JSON.stringify(fs10c))
+      const q = writeFixture('doc005-exec.md', ['| 键 | 默认 |', '| --- | --- |', '| `executionGuard.allowlist` | `[]` |'].join('\n'))
+      const fsExec = analyzeDocument(readFileSync(q, 'utf8'), { file: 'doc005-exec.md', docDir: docs, root: base })
+      t('DOC005 executionGuard 非输入键失败', fsExec.some((f) => f.code === 'DOC005'), JSON.stringify(fsExec))
     }
     // 12) 文件不存在 → DOC000，且整体 exit 1。
     {

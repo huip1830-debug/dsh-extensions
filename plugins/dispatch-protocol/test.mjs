@@ -892,6 +892,75 @@ test('a commit-only turn leaves no observation row', () => {
   }
 })
 
+test('0.30.2: turn/end fallback observes root error/aborted turns without turn-stopping, once', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'dispatch-protocol-observe-turn-end-'))
+  try {
+    const h = harness()
+    plugin.apply(h.ctx, { log: false })
+    const cwd = fullProject(join(dir, 'root'))
+    const sessionEvents = [
+      call(1, 'edit', { file_path: 'a.ts' }),
+      call(2, 'subagent_exec', {}, 'turn-end-error-exec'),
+      call(2, 'dispatch_collect', {}, 'turn-end-error-collect'),
+      call(3, 'subagent', { description: '实现 X' }, 'turn-end-aborted-subagent'),
+      call(4, 'write', { file_path: 'b.ts' }),
+    ]
+    const parent = h.main('parent-turn-end', sessionEvents, {}, 'session-turn-end', cwd)
+    h.created(parent)
+    const end = (turn, kind) => ({
+      type: 'turn/end',
+      time: Date.now(),
+      data: { turn, reason: { kind } },
+    })
+
+    // A normal turn: turn-stopping writes the row first; turn/end must dedupe.
+    h.turnStopping(parent, 1)
+    const completed = end(1, 'completed')
+    sessionEvents.push(completed)
+    h.sessionEvent(parent.session, completed)
+
+    // Provider error and abort never fire agent/turn-stopping in the host loop.
+    for (const [turn, kind] of [[2, 'error'], [3, 'aborted']]) {
+      const event = end(turn, kind)
+      sessionEvents.push(event)
+      h.sessionEvent(parent.session, event)
+    }
+
+    const rows = readRows(join(cwd, 'dispatch', 'runs', 'session-turn-end.jsonl'))
+    assert.deepEqual(rows.map(row => row.turn), [1, 2, 3])
+    assert.equal(rows[0].writes, 1)
+    assert.equal(rows[1].executorDelegations, 1)
+    assert.equal(rows[1].delegations, 1)
+    assert.equal(rows[1].collectCalls, 1)
+    assert.equal(rows[2].delegations, 1)
+    assert.equal(rows[2].executorDelegations, 0)
+
+    // The fallback reads the committed Session directly, without ctx.agents.
+    const h2 = harness()
+    plugin.apply(h2.ctx, { log: false })
+    const orphanCwd = fullProject(join(dir, 'orphan'))
+    const orphanEvents = [call(1, 'edit', { file_path: 'c.ts' })]
+    const orphanSession = {
+      id: 'session-orphan',
+      header: { cwd: orphanCwd },
+      snapshotEvents: () => orphanEvents,
+    }
+    const orphanEnd = end(1, 'error')
+    orphanEvents.push(orphanEnd)
+    h2.sessionEvent(orphanSession, orphanEnd)
+    assert.equal(readRows(join(orphanCwd, 'dispatch', 'runs', 'session-orphan.jsonl')).length, 1,
+      'the turn/end fallback observes from the Session alone')
+
+    // Child sessions are not observed even when their turn/end reaches the plugin.
+    const child = h2.child('child-turn-end', 'parent-orphan', '实现子任务', [call(1, 'edit', { file_path: 'd.ts' })])
+    h2.sessionEvent(child.session, end(1, 'error'))
+    assert.equal(existsSync(join(orphanCwd, 'dispatch', 'runs', 'child-turn-end.jsonl')), false,
+      'subagent turn/end never creates a root observation row')
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+
 // ---------------------------------------------------------------------------
 // 规则正文与提示词段
 
@@ -1276,6 +1345,147 @@ test('writePolicy executor: carries the 0.9.0 defaults and rejects silent breaka
   assert.throws(() => resolveConfig({ writePolicy: { tools: [] } }), /writePolicy\.tools/)
   assert.throws(() => resolveConfig({ writePolicy: { delegationTools: [] } }), /writePolicy\.delegationTools/)
   assert.throws(() => resolveConfig({ writePolicy: { overridePath: '  ' } }), /writePolicy\.overridePath/)
+})
+
+test('0.31.0 executionGuard: full root cua_run_code is denied with dispatch/override exits', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'dispatch-protocol-exec-guard-deny-'))
+  try {
+    const log = join(dir, 'decisions.jsonl')
+    const h = harness()
+    plugin.apply(h.ctx, { log })
+    const cwd = fullProject(join(dir, 'full'))
+    const root = h.main('parent-exec-guard', [], {}, 'session-exec-guard', cwd)
+
+    const verdict = h.guard({ agent: root, name: 'cua_run_code', arguments: { code: 'await cua.getCapabilities()' } })
+    assert.equal(typeof verdict, 'string', 'full root CUA is rejected before execution')
+    assert.match(verdict, /cua_run_code/, 'the blocked tool is named')
+    assert.match(verdict, /full/, 'the mode is named')
+    assert.match(verdict, /执行面/, 'the reason is the control-plane boundary')
+    assert.match(verdict, /subagent/, 'the dispatch exit is named')
+    assert.match(verdict, /standard/, 'the capable fallback role is named')
+    assert.match(verdict, /dispatch\/override\.json/, 'the single override credential is named')
+
+    const row = readRows(log).find(entry => entry.kind === 'execution-guard')
+    assert.ok(row, 'a rejected execution-guard decision is logged')
+    assert.equal(row.decision, 'denied')
+    assert.equal(row.reason, 'no-override')
+    assert.equal(row.tool, 'cua_run_code')
+    assert.equal(row.turn, null)
+    assert.equal(row.file, undefined, 'a tool without a path carries no file')
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test('0.31.0 executionGuard: only full roots are guarded; children, projects, and other tools pass', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'dispatch-protocol-exec-guard-scope-'))
+  try {
+    const log = join(dir, 'decisions.jsonl')
+    const h = harness()
+    plugin.apply(h.ctx, { log })
+    const fullCwd = fullProject(join(dir, 'full'))
+    const root = h.main('parent-exec-guard-scope', [], {}, 'session-exec-guard-scope', fullCwd)
+
+    for (const name of ['pwsh', 'web_fetch', 'read']) {
+      assert.equal(h.guard({
+        agent: root,
+        name,
+        arguments: name === 'pwsh' ? { command: 'npm test', description: 'run tests' } : { url: 'http://127.0.0.1:3100/api/health' },
+      }), undefined, `${name} is not a configured execution tool`)
+    }
+    assert.equal(existsSync(log), false, 'non-target tools leave no guard decision log')
+
+    const child = h.main('child-exec-guard-scope', [], { origin: 'subagent', parentSession: 'parent-exec-guard-scope' },
+      'session-child-exec-guard-scope', fullCwd)
+    assert.equal(h.guard({ agent: child, name: 'cua_run_code', arguments: { code: 'await cua.listApps()' } }), undefined,
+      'a subagent standard CUA child is never blocked')
+    assert.equal(existsSync(log), false, 'a child CUA call writes no execution-guard log')
+
+    const autoCwd = join(dir, 'auto')
+    mkdirSync(autoCwd, { recursive: true })
+    const autoRoot = h.main('parent-exec-guard-auto', [], {}, 'session-exec-guard-auto', autoCwd)
+    assert.equal(h.guard({ agent: autoRoot, name: 'cua_run_code', arguments: {} }), undefined,
+      'auto is not full discipline')
+
+    const shadowCwd = join(dir, 'shadow')
+    mkdirSync(shadowCwd, { recursive: true })
+    writeProjectMarker(shadowCwd, '{"mode":"shadow"}')
+    const shadowRoot = h.main('parent-exec-guard-shadow', [], {}, 'session-exec-guard-shadow', shadowCwd)
+    assert.equal(h.guard({ agent: shadowRoot, name: 'cua_run_code', arguments: {} }), undefined,
+      'shadow mode records but never blocks')
+    const shadowRow = readRows(log).find(row => row.kind === 'execution-guard' && row.mode === 'shadow')
+    assert.ok(shadowRow, 'shadow mode records the would-be denial')
+    assert.equal(shadowRow.reason, 'project-shadow')
+
+    const offCwd = join(dir, 'off')
+    mkdirSync(offCwd, { recursive: true })
+    writeProjectMarker(offCwd, '{"mode":"off"}')
+    const offRoot = h.main('parent-exec-guard-off', [], {}, 'session-exec-guard-off', offCwd)
+    assert.equal(h.guard({ agent: offRoot, name: 'cua_run_code', arguments: {} }), undefined,
+      'off mode never blocks')
+
+    const h2 = harness()
+    plugin.apply(h2.ctx, { log, executionGuard: { enabled: false } })
+    assert.equal(h2.guards.length, 1, 'the write guard remains when only executionGuard is disabled')
+    const root2 = h2.main('parent-exec-guard-disabled', [], {}, 'session-exec-guard-disabled', fullCwd)
+    assert.equal(h2.guard({ agent: root2, name: 'cua_run_code', arguments: {} }), undefined,
+      'executionGuard.enabled:false is the local rollback')
+
+    const h3 = harness()
+    plugin.apply(h3.ctx, { log, writePolicy: { enabled: false } })
+    assert.equal(h3.guards.length, 0, 'writePolicy.enabled:false remains the tool-boundary master off')
+    assert.equal(h3.guard({ agent: root2, name: 'cua_run_code', arguments: {} }), undefined,
+      'the master off also leaves CUA unguarded')
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test('0.31.0 executionGuard: valid same-session override allows CUA; stale/invalid override denies it', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'dispatch-protocol-exec-guard-override-'))
+  try {
+    const log = join(dir, 'decisions.jsonl')
+    const h = harness()
+    plugin.apply(h.ctx, { log })
+    const cwd = fullProject(join(dir, 'full'))
+    const root = h.main('parent-exec-guard-override', [], {}, 'session-exec-guard-override', cwd)
+    const overrideFile = join(cwd, 'dispatch', 'override.json')
+
+    writeFileSync(overrideFile, JSON.stringify({ reason: '用户要求主控直接检查桌面解锁' }))
+    assert.equal(h.guard({ agent: root, name: 'cua_run_code', arguments: {} }), undefined,
+      'a valid same-session override allows the root CUA call')
+    let row = readRows(log).filter(entry => entry.kind === 'execution-guard').at(-1)
+    assert.equal(row.decision, 'allowed')
+    assert.equal(row.reason, 'override')
+
+    utimesSync(overrideFile, new Date(Date.now() - 60_000), new Date(Date.now() - 60_000))
+    assert.equal(typeof h.guard({ agent: root, name: 'cua_run_code', arguments: {} }), 'string',
+      'a stale override does not allow CUA')
+    row = readRows(log).filter(entry => entry.kind === 'execution-guard').at(-1)
+    assert.equal(row.decision, 'denied')
+    assert.equal(row.reason, 'stale')
+
+    writeFileSync(overrideFile, '{}')
+    assert.equal(typeof h.guard({ agent: root, name: 'cua_run_code', arguments: {} }), 'string',
+      'an override without a reason is invalid')
+    row = readRows(log).filter(entry => entry.kind === 'execution-guard').at(-1)
+    assert.equal(row.decision, 'denied')
+    assert.equal(row.reason, 'invalid')
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test('0.31.0 executionGuard: carries defaults and rejects silent config breakage', () => {
+  const resolved = resolveConfig({})
+  assert.deepEqual(resolved.executionGuard, { enabled: true, tools: ['cua_run_code'] })
+  assert.equal(resolveConfig({ executionGuard: { enabled: false } }).executionGuard.enabled, false)
+  assert.throws(() => resolveConfig({ executionGuard: 42 }), /executionGuard must be an object/)
+  assert.throws(() => resolveConfig({ executionGuard: [] }), /executionGuard must be an object/)
+  assert.throws(() => resolveConfig({ executionGuard: { enabled: 'yes' } }), /executionGuard\.enabled must be a boolean/)
+  for (const tools of [[], 'cua_run_code', [' '], [42]]) {
+    assert.throws(() => resolveConfig({ executionGuard: { tools } }), /executionGuard\.tools/)
+  }
 })
 
 test('the decision log defaults to the temp dir, accepts false and rejects non-paths', () => {
@@ -3386,7 +3596,7 @@ test('0.28.0: a legacy top-level session.createdAt never anchors override freshn
 
 test('0.30.0/waveWait: the package declares the 0.3 host contract and ships a lockfile', () => {
   const manifest = JSON.parse(readFileSync(new URL('./package.json', import.meta.url), 'utf8'))
-  assert.equal(manifest.version, '0.30.1')
+  assert.equal(manifest.version, '0.31.0')
   assert.equal(manifest.engines?.dsh, '>=0.3.0-rc.1', 'the host gates old DSH versions before load')
   assert.equal(manifest.peerDependencies?.['@deepseek-ai/dsh-tools'], '>=0.3.0-rc.1',
     'the peer declaration shares the host instance')
@@ -4982,6 +5192,15 @@ test('waveWait: dispatch_collect schema is strict and render returns status only
       assert.match(rendered[0].text, new RegExp(status))
       assert.equal(rendered[0].text.includes('子代理正文'), false, 'render returns no child body')
     }
+    const messageText = definition.output.render({}, { status: 'message' })[0].text
+    assert.match(messageText, /停止调用工具/, '0.30.2: the model must stop calling tools on a pending message')
+    assert.match(messageText, /宿主把消息投递到上下文后再处理/,
+      '0.30.2: a message pending in the inbox is not yet in the model context')
+    assert.match(messageText, /不要立即再次调用 dispatch_collect/,
+      '0.30.2: explicitly forbid the immediate collect retry that burned two empty steps')
+    assert.doesNotMatch(messageText, /先处理该消息/, '0.30.2: the old impossible in-turn instruction is gone')
+    assert.match(definition.description, /on message stop calling tools/i,
+      '0.30.2: the tool description also says to stop calling tools on message')
   } finally {
     rmSync(dir, { recursive: true, force: true })
   }

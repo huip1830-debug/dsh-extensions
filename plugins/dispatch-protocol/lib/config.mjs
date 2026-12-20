@@ -83,9 +83,16 @@
 // on (`executor.enabled`, independent of `waveWait`). Rule 1 gains one sentence
 // routing ordinary batches to `subagent_exec` and special capabilities back to
 // `subagent` + `standard`; `AUTO_TEXT` and custom `rules` stay untouched.
+//
+// 0.31.0: `executionGuard` (default `cua_run_code`) rejects a full root's
+// explicit execution tool at the same ctx.tools.guard boundary as writePolicy;
+// no prompt text, preset or tool schema changes. `writePolicy.enabled` stays the
+// tool-boundary master switch; `executionGuard.enabled:false` disables only the
+// new branch.
 
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
+import { resolveExecutionGuard } from './execution-guard.mjs'
 import { resolveWritePolicy } from './write-policy.mjs'
 import { DEFAULT_PROJECT_SWITCH } from './project.mjs'
 
@@ -94,6 +101,9 @@ export {
   DEFAULT_ALLOWLIST, DEFAULT_OVERRIDE_PATH, DEFAULT_WRITE_POLICY_MODE,
   evaluateWritePolicy, isAllowedPath, readOverride, renderDenyText, resolveWritePolicy,
 } from './write-policy.mjs'
+
+// 0.31.0：full 根代理执行工具守卫的默认值；与解析器同一个来源。
+export { DEFAULT_EXECUTION_GUARD_TOOLS } from './execution-guard.mjs'
 
 // 0.13.0 项目级开关：默认值与模式常量同样只有一个入口（实现与判定在
 // `lib/project.mjs`），`resolveConfig` 只做加载期校验与转发。
@@ -346,6 +356,11 @@ export function resolveConfig(config = {}) {
   // 守卫会「永远放行」或「永远不拦」，和「配置正确但没命中」在日志里无法区分。
   const writePolicy = resolveWritePolicy(source.writePolicy)
 
+  // 0.31.0：full 根代理执行工具守卫。默认只拦 cua_run_code；`writePolicy.enabled`
+  // 仍是工具边界守卫总闸（false 时两者都不注册），`executionGuard.enabled:false`
+  // 只关闭这一个分支。
+  const executionGuard = resolveExecutionGuard(source.executionGuard)
+
   // 0.17.0：`gates` 段随五个收尾闸门一起删除。出现即加载期抛错——静默忽略会
   // 让旧配置以为提醒仍在生效，实际一条都不会发。
   if (source.gates !== undefined) {
@@ -371,5 +386,5 @@ export function resolveConfig(config = {}) {
   }
   const projectSwitch = { enabled: projectSwitchEnabled, path: projectSwitchPath }
 
-  return { enabled: source.enabled !== false, order, rules, footer, text, checkpoint, observation, readonlySandbox, waveWait, executor, writePolicy, log, projectSwitch }
+  return { enabled: source.enabled !== false, order, rules, footer, text, checkpoint, observation, readonlySandbox, waveWait, executor, writePolicy, executionGuard, log, projectSwitch }
 }
