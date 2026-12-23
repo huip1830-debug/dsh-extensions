@@ -89,6 +89,14 @@
 // no prompt text, preset or tool schema changes. `writePolicy.enabled` stays the
 // tool-boundary master switch; `executionGuard.enabled:false` disables only the
 // new branch.
+//
+// 0.32.0: subagent_readonly / subagent_spike stop pinning agentOptions and enable
+// `modelSelection: true` (`modelDiscovery: false`), matching `subagent_exec`:
+// default route comes from the official subagent `defaultModel` setting (parent
+// route when unset), explicit routes go through official authorization. The
+// preset tool surfaces and readonlySandbox narrowing are unchanged. Only the
+// footer's ownership sentence changes (route no longer pinned by preset);
+// `AUTO_TEXT` and custom `rules` / `footer` stay untouched.
 
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -157,7 +165,7 @@ export const DEFAULT_RULES = [
  * A second file or an exceeded budget hands the work to a child. Gates classify
  * by artifact (control / document / code / unknown), not by activity.
  */
-export const DEFAULT_FOOTER = '白名单与循环批：主控的权限按「产出物归属」判定，不按「是否判断密集」判定（分界见第 1 条）。交付通道按风险缩放，不搞全有或全无：控制面主控直写；轻批（判据见第 6 条）子代理直做、免独立评审；其余为全批（spec 冻结 + 独立评审 + 集成）。循环型工作（结果未知、需 ≥3 轮「跑→看→改」）派成循环批：目标判定 + 环境（凭据/端口/库/账号）+ 每轮证据（命令/退出码/错误原文）+ 预算（轮数与墙钟）+ 停止条件 + 契约分叉上报；分叉用 NEEDS_DECISION 三行（现象/选项/建议）回主控，主控只回决策、不接管循环。真实环境的外部未知先派只读 spike 实测出「实测契约表」，再冻结、再实现，不得先实现后验证。预算对称：子代理单批 15 分钟/30 次编辑；主控单回合 15 分钟/20 步，触顶即停、不产生第二个未派发的写批次，剩余工作转成循环批或下一批。多文件机械活（同模式批量改写、大范围检索、跑长命令）默认派给子代理；同需求的多个轻批合并为一个子代理，修改清单取并集、内部串行。拆批时先勘察后实现、按互斥文件切分、可多批陆续派发，不许整包留给自己。缺计划类 skill 时，先写「每条 = 一个决策点或一批派发」的任务清单，再据此决定派发。`subagent_readonly` 与 `subagent_spike` 的 preset 管工具面、路由与沙箱（结构钉死，不靠 label）；要跑命令实测外部环境的只读 spike 一律用 `subagent_spike` 派发。'
+export const DEFAULT_FOOTER = '白名单与循环批：主控的权限按「产出物归属」判定，不按「是否判断密集」判定（分界见第 1 条）。交付通道按风险缩放，不搞全有或全无：控制面主控直写；轻批（判据见第 6 条）子代理直做、免独立评审；其余为全批（spec 冻结 + 独立评审 + 集成）。循环型工作（结果未知、需 ≥3 轮「跑→看→改」）派成循环批：目标判定 + 环境（凭据/端口/库/账号）+ 每轮证据（命令/退出码/错误原文）+ 预算（轮数与墙钟）+ 停止条件 + 契约分叉上报；分叉用 NEEDS_DECISION 三行（现象/选项/建议）回主控，主控只回决策、不接管循环。真实环境的外部未知先派只读 spike 实测出「实测契约表」，再冻结、再实现，不得先实现后验证。预算对称：子代理单批 15 分钟/30 次编辑；主控单回合 15 分钟/20 步，触顶即停、不产生第二个未派发的写批次，剩余工作转成循环批或下一批。多文件机械活（同模式批量改写、大范围检索、跑长命令）默认派给子代理；同需求的多个轻批合并为一个子代理，修改清单取并集、内部串行。拆批时先勘察后实现、按互斥文件切分、可多批陆续派发，不许整包留给自己。缺计划类 skill 时，先写「每条 = 一个决策点或一批派发」的任务清单，再据此决定派发。`subagent_readonly` 与 `subagent_spike` 的 preset 管工具面、readonlySandbox 管沙箱（结构固定，不靠 label），模型随官方子智能体设置；要跑命令实测外部环境的只读 spike 一律用 `subagent_spike` 派发。'
 
 // 0.15.0 `business` 预设（spec `2026-11-17-project-policy-design.md` §2.4，逐字
 // 冻结）：给「不跑 dispatch 纪律仓库」的普通业务项目用的六条骨架，删掉本仓库专属

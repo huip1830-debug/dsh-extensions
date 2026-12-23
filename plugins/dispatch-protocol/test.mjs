@@ -36,7 +36,7 @@ import {
   DEFAULT_ALLOWLIST, DEFAULT_OVERRIDE_PATH, DEFAULT_WRITE_POLICY_MODE, resolveWritePolicy,
 } from './lib/write-policy.mjs'
 import {
-  assessPresetsOverride, assessRolesMigration, assessRouteCoverage, assessSpikeTool,
+  assessPresetsOverride, assessReadonlyTool, assessRolesMigration, assessRouteCoverage, assessSpikeTool,
 } from './scripts/verify-install.mjs'
 import * as verifyInstall from './scripts/verify-install.mjs'
 import './test-stock-ablation.mjs'
@@ -333,8 +333,10 @@ test('the footer retires the label convention in favour of the structural spike 
     '0.25.0: the spike sandbox is narrowed by preset, not by a label prefix')
   assert.doesNotMatch(text, /spike 要跑命令实测，仍走普通 subagent/,
     '0.25.0: the spike has its own tool instance instead of the plain subagent')
-  assert.match(text, /`subagent_readonly` 与 `subagent_spike` 的 preset 管工具面、路由与沙箱（结构钉死，不靠 label）/,
-    '0.25.0: both read-only tools own their surface structurally')
+  assert.match(text, /`subagent_readonly` 与 `subagent_spike` 的 preset 管工具面、readonlySandbox 管沙箱（结构固定，不靠 label），模型随官方子智能体设置/,
+    '0.32.0: both read-only tools own surface and sandbox structurally, while the model follows official settings')
+  assert.doesNotMatch(text, /preset 管工具面、路由与沙箱/,
+    '0.32.0: routes are no longer pinned by the preset or tool agentOptions')
   assert.match(text, /要跑命令实测外部环境的只读 spike 一律用 `subagent_spike` 派发/,
     '0.25.0: a spike that must run commands is dispatched through its own tool')
 })
@@ -3596,7 +3598,10 @@ test('0.28.0: a legacy top-level session.createdAt never anchors override freshn
 
 test('0.30.0/waveWait: the package declares the 0.3 host contract and ships a lockfile', () => {
   const manifest = JSON.parse(readFileSync(new URL('./package.json', import.meta.url), 'utf8'))
-  assert.equal(manifest.version, '0.31.0')
+  assert.equal(manifest.version, '0.32.0')
+  const lock = JSON.parse(readFileSync(new URL('./package-lock.json', import.meta.url), 'utf8'))
+  assert.equal(lock.version, '0.32.0')
+  assert.equal(lock.packages[''].version, '0.32.0')
   assert.equal(manifest.engines?.dsh, '>=0.3.0-rc.1', 'the host gates old DSH versions before load')
   assert.equal(manifest.peerDependencies?.['@deepseek-ai/dsh-tools'], '>=0.3.0-rc.1',
     'the peer declaration shares the host instance')
@@ -3685,7 +3690,7 @@ test('0.20.0: AUTO_TEXT gates asking on evidence instead of mandating a survey f
 // 规则 4）同版冻结。`AUTO_TEXT` 保持原样——auto 档不引用只有 full 档才会注入的
 // 工具名，否则 auto 项目会看到一个不存在的工具。
 
-test('0.21.0/0.22.0/0.25.0/executor: cordis.patch.yml declares the readonly and spike presets and their delegation tools', () => {
+test('0.21.0/0.25.0/0.32.0: cordis.patch.yml declares readonly and spike presets with unified model-selectable tools', () => {
   // 结构断言全部走行级文本：仓库不引 YAML 依赖（与 verify-install.mjs 同口径）。
   const yml = readFileSync(new URL('./cordis.patch.yml', import.meta.url), 'utf8')
   assert.match(yml, /^\s*- id: preset-dispatch-readonly\s*$/m, 'the readonly preset is inserted')
@@ -3696,7 +3701,8 @@ test('0.21.0/0.22.0/0.25.0/executor: cordis.patch.yml declares the readonly and 
     /^\s*provider: spawn\s*$/m,
     /^\s*toolName: subagent_readonly\s*$/m,
     /^\s*agentPreset: dispatch-readonly\s*$/m,
-    /^\s*modelSelection: false\s*$/m,
+    /^\s*modelSelection: true\s*$/m,
+    /^\s*modelDiscovery: false\s*$/m,
     /^\s*write: false\s*$/m,
     /^\s*edit: false\s*$/m,
   ]) assert.match(yml, line)
@@ -3719,22 +3725,22 @@ test('0.21.0/0.22.0/0.25.0/executor: cordis.patch.yml declares the readonly and 
   assert.doesNotMatch(presetBlock, /tool-fs[\s\S]*?read: false/,
     'read stays available: only write/edit are switched off')
 
-  // 0.22.0 路由面：agentOptions 在工具实例上钉死（创建时一致、adapter 预检、
-  // 不经会话白名单），评审角色的路由不再依赖 label 前缀命中。0.23.0：默认值
-  // 必须是 stock 可用的 deepseek-official/deepseek-flash，且不 pin effort
-  // （stock 模型无 effort 档位）；机器专属路由走 profile 覆盖。
+  // 0.32.0 路由面：与 tool-subagent-exec 同款五字段，官方 defaultModel 为默认
+  // 真相源、显式路由走官方授权；不写 agentOptions，不钉仓库级 provider/model/effort。
   const spikeStart = lines.findIndex(line => /- id: preset-dispatch-spike/.test(line))
   const spikeToolStart = lines.findIndex(line => /- id: tool-subagent-spike/.test(line))
   assert.ok(spikeStart > end && spikeToolStart > spikeStart,
     '0.25.0: the spike preset and its tool instance are appended after the readonly pair')
   const toolBlock = lines.slice(end, spikeStart).join('\n')
-  assert.match(toolBlock, /^\s*agentOptions:\s*$/m, 'the tool instance pins the child route at creation')
   for (const line of [
-    /^\s*provider: deepseek-official\s*$/m,
-    /^\s*model: deepseek-flash\s*$/m,
+    /^\s*provider: spawn\s*$/m,
+    /^\s*toolName: subagent_readonly\s*$/m,
+    /^\s*agentPreset: dispatch-readonly\s*$/m,
+    /^\s*modelSelection: true\s*$/m,
+    /^\s*modelDiscovery: false\s*$/m,
   ]) assert.match(toolBlock, line)
-  assert.doesNotMatch(toolBlock, /reasoningEffort/,
-    '0.23.0: the stock default pins no effort — deepseek-flash declares no effort tiers')
+  assert.doesNotMatch(toolBlock, /agentOptions|allowedAgentPresets|reasoningEffort|deepseek-official|^\s*model:/m,
+    '0.32.0: readonly tool pins no route, effort or extra preset allowlist')
 
   // 0.25.0 spike 结构锚点：带 shell 的只读组合 + 独立工具实例。shell 双挂就是
   // spike 的价值（只读探测命令）；写约束落在 readonlySandbox（read-only 默认），
@@ -3756,48 +3762,29 @@ test('0.21.0/0.22.0/0.25.0/executor: cordis.patch.yml declares the readonly and 
     'the persona names the spike composition and its reporting format')
   assert.doesNotMatch(spikePresetBlock, /reasoningEffort/)
 
+  const executorPresetStart = lines.findIndex(line => /- id: preset-dispatch-executor/.test(line))
   const executorToolStart = lines.findIndex(line => /- id: tool-subagent-exec/.test(line))
-  assert.ok(executorToolStart > spikeToolStart, '0.30.0: the executor tool instance follows the spike pair')
-  const spikeToolBlock = lines.slice(spikeToolStart, executorToolStart).join('\n')
+  assert.ok(executorPresetStart > spikeToolStart && executorToolStart > executorPresetStart,
+    '0.30.0: the spike tool precedes the executor preset and tool instance')
+  const spikeToolBlock = lines.slice(spikeToolStart, executorPresetStart).join('\n')
   for (const line of [
     /^\s*provider: spawn\s*$/m,
     /^\s*toolName: subagent_spike\s*$/m,
     /^\s*agentPreset: dispatch-spike\s*$/m,
-    /^\s*modelSelection: false\s*$/m,
-    /^\s*provider: deepseek-official\s*$/m,
-    /^\s*model: deepseek-flash\s*$/m,
+    /^\s*modelSelection: true\s*$/m,
+    /^\s*modelDiscovery: false\s*$/m,
   ]) assert.match(spikeToolBlock, line)
-  assert.doesNotMatch(spikeToolBlock, /reasoningEffort/,
-    '0.25.0: the spike tool pins the stock route with no effort')
-  assert.match(spikeToolBlock, /^\s*agentOptions:\s*$/m,
-    'the spike route is pinned at creation, not selected after it')
+  assert.doesNotMatch(spikeToolBlock, /agentOptions|allowedAgentPresets|reasoningEffort|deepseek-official|^\s*model:/m,
+    '0.32.0: spike tool pins no route or effort')
 })
 
 // ---------------------------------------------------------------------------
-// 0.25.0 — verify-install 检查项（spec §6.3）：route-alignment 退役，改为
-// route-coverage（WARN 级两处工具钉路一致性，model-pin 顶层路由只作退役提示）、roles-migration（含 sandbox 的角色
-// FAIL）、spike-tool（结构锚点）与 presets-override（spike 不收窄提示）。
+// verify-install 检查项：route-coverage（0.32.0 起 WARN 级检查 profile 覆盖是否
+// 绕开官方 defaultModel）、roles-migration（含 sandbox 的角色 FAIL）、
+// readonly-tool / spike-tool（五字段无钉路）与 presets-override（spike 不收窄提示）。
 // 纯函数断言行级 yml，不读盘、不启动 DSH。
 
 const linesOf = (...rows) => rows.flat()
-
-const dispatchBundleFixture = linesOf(
-  '- insert:',
-  '    - id: tool-subagent-readonly',
-  '      name: "@deepseek-ai/dsh-tool-subagent"',
-  '      config:',
-  '        provider: spawn',
-  '        agentOptions:',
-  '          provider: deepseek-official',
-  '          model: deepseek-flash',
-  '    - id: tool-subagent-spike',
-  '      name: "@deepseek-ai/dsh-tool-subagent"',
-  '      config:',
-  '        provider: spawn',
-  '        agentOptions:',
-  '          provider: deepseek-official',
-  '          model: deepseek-flash',
-)
 
 const modelPinBundleFixture = linesOf(
   '- insert:',
@@ -3808,44 +3795,35 @@ const modelPinBundleFixture = linesOf(
   '        model: deepseek-flash',
 )
 
-test('0.27.0: route-coverage compares the two tool pins and retires the model-pin top-level route', () => {
-  const aligned = assessRouteCoverage([], dispatchBundleFixture, null)
-  assert.equal(aligned.status, 'aligned')
-  assert.equal(aligned.level, 'pass')
-  assert.equal(aligned.routes.readonly.source, 'bundle 默认')
-  assert.equal(aligned.routes.modelPin, null, 'no retired model-pin route to report')
+test('0.32.0: route-coverage passes on the official default and warns on profile pins that override it', () => {
+  const repoBundle = readFileSync(new URL('./cordis.patch.yml', import.meta.url), 'utf8').split(/\r?\n/)
 
-  // 两个工具实例的 agentOptions 不一致 → WARN。
-  const drifted = assessRouteCoverage(linesOf(
-    '- id: tool-subagent-spike',
+  const clean = assessRouteCoverage([], repoBundle, null)
+  assert.equal(clean.status, 'official-default')
+  assert.equal(clean.level, 'pass')
+  assert.deepEqual(clean.tools, [])
+  assert.equal(clean.routes.readonly.source, 'bundle 默认')
+  assert.equal(clean.routes.spike.source, 'bundle 默认')
+  assert.equal(clean.routes.exec.source, 'bundle 默认')
+  assert.equal(clean.routes.modelPin, null, 'no retired model-pin route to report')
+
+  // profile 里只写与 bundle 一致的五字段覆盖：不钉路，仍 PASS。
+  const fiveFieldOverride = assessRouteCoverage(linesOf(
+    '- id: tool-subagent-readonly',
+    '  name: "@deepseek-ai/dsh-tool-subagent"',
     '  config:',
-    '    agentOptions:',
-    '      provider: deepseek-official',
-    '      model: deepseek-pro',
-  ), dispatchBundleFixture, null)
-  assert.equal(drifted.status, 'drift')
-  assert.equal(drifted.level, 'warn')
+    '    provider: spawn',
+    '    toolName: subagent_readonly',
+    '    agentPreset: dispatch-readonly',
+    '    modelSelection: true',
+    '    modelDiscovery: false',
+  ), repoBundle, null)
+  assert.equal(fiveFieldOverride.status, 'official-default')
+  assert.equal(fiveFieldOverride.level, 'pass')
+  assert.equal(fiveFieldOverride.routes.readonly.override, true)
 
-  // 旧 model-pin 顶层 provider/model 仍在：只提示退役（真相源是官方
-  // defaultModel），不参与一致性判定，更不要求用户保留该字段。
-  const retired = assessRouteCoverage([], dispatchBundleFixture, modelPinBundleFixture)
-  assert.equal(retired.status, 'model-pin-retired')
-  assert.equal(retired.level, 'warn')
-  assert.equal(retired.routes.modelPin.source, 'bundle 默认')
-  assert.equal(retired.routes.readonly.source, 'bundle 默认', 'the tool pins still read normally')
-
-  const retiredOverride = assessRouteCoverage(linesOf(
-    '- id: subagent-model-pin',
-    '  config:',
-    '    provider: opencode-go',
-    '    model: deepseek-v4.1-flash',
-  ), dispatchBundleFixture, modelPinBundleFixture)
-  assert.equal(retiredOverride.status, 'model-pin-retired')
-  assert.equal(retiredOverride.routes.modelPin.source, 'profile 覆盖')
-
-  // profile 覆盖段存在但缺 agentOptions：config 整体替换下该工具没有钉路，子代理
-  // 继承父路由——bundle 默认不生效，不得把它当成有效钉路（只 WARN：成本问题）。
-  const withoutPin = assessRouteCoverage(linesOf(
+  // readonly 覆盖回 agentOptions 钉路 → override-pin WARN。
+  const readonlyPin = assessRouteCoverage(linesOf(
     '- id: tool-subagent-readonly',
     '  name: "@deepseek-ai/dsh-tool-subagent"',
     '  config:',
@@ -3853,26 +3831,52 @@ test('0.27.0: route-coverage compares the two tool pins and retires the model-pi
     '    toolName: subagent_readonly',
     '    agentPreset: dispatch-readonly',
     '    modelSelection: false',
-  ), dispatchBundleFixture, modelPinBundleFixture)
-  assert.equal(withoutPin.status, 'override-without-pin')
-  assert.equal(withoutPin.level, 'warn')
-  assert.equal(withoutPin.routes.readonly.route, null, 'a missing agentOptions leaves no pin, not the bundle default')
-  assert.equal(withoutPin.routes.readonly.source, 'profile 覆盖缺 agentOptions')
-  assert.equal(withoutPin.routes.spike.source, 'bundle 默认', 'the untouched tool still reads the bundle default')
+    '    agentOptions:',
+    '      provider: opencode-go',
+    '      model: deepseek-v4.1-flash',
+    '      reasoningEffort: high',
+  ), repoBundle, null)
+  assert.equal(readonlyPin.status, 'override-pin')
+  assert.equal(readonlyPin.level, 'warn')
+  assert.deepEqual(readonlyPin.tools, ['readonly'])
+  assert.equal(readonlyPin.routes.readonly.route.model, 'deepseek-v4.1-flash')
+  assert.ok(readonlyPin.routes.readonly.reasons.some(text => text.includes('agentOptions')))
+  assert.ok(readonlyPin.routes.readonly.reasons.some(text => text.includes('modelSelection: false')))
 
-  const spikeWithoutPin = assessRouteCoverage(linesOf(
+  // spike 仅 modelSelection: false（无 agentOptions）同样忽略官方 defaultModel → WARN。
+  const spikeNoSelection = assessRouteCoverage(linesOf(
     '- id: tool-subagent-spike',
     '  config:',
-    '    toolName: subagent_spike',
-  ), dispatchBundleFixture, modelPinBundleFixture)
-  assert.equal(spikeWithoutPin.status, 'override-without-pin')
-  assert.equal(spikeWithoutPin.routes.spike.route, null)
+    '    modelSelection: false',
+  ), repoBundle, null)
+  assert.equal(spikeNoSelection.status, 'override-pin')
+  assert.deepEqual(spikeNoSelection.tools, ['spike'])
 
-  // 任一处缺失 → incomplete：降级为单项提示，不 FAIL、不崩脚本。
-  const incomplete = assessRouteCoverage([], null, null)
-  assert.equal(incomplete.status, 'incomplete')
-  assert.equal(incomplete.level, 'pass')
-  assert.equal(incomplete.routes.readonly, null)
+  // exec 被 profile 钉路也一并检出（不只查 readonly / spike）。
+  const execPin = assessRouteCoverage(linesOf(
+    '- id: tool-subagent-exec',
+    '  config:',
+    '    agentOptions:',
+    '      provider: deepseek-official',
+    '      model: deepseek-flash',
+  ), repoBundle, null)
+  assert.equal(execPin.status, 'override-pin')
+  assert.deepEqual(execPin.tools, ['exec'])
+
+  // 旧 model-pin 顶层 provider/model 仍在：只提示退役，不要求保留。
+  const retired = assessRouteCoverage([], repoBundle, modelPinBundleFixture)
+  assert.equal(retired.status, 'model-pin-retired')
+  assert.equal(retired.level, 'warn')
+  assert.equal(retired.routes.modelPin.source, 'bundle 默认')
+
+  const retiredOverride = assessRouteCoverage(linesOf(
+    '- id: subagent-model-pin',
+    '  config:',
+    '    provider: opencode-go',
+    '    model: deepseek-v4.1-flash',
+  ), repoBundle, modelPinBundleFixture)
+  assert.equal(retiredOverride.status, 'model-pin-retired')
+  assert.equal(retiredOverride.routes.modelPin.source, 'profile 覆盖')
 })
 
 test('0.25.0: roles-migration fails on a sandboxed role and warns on routing-only roles', () => {
@@ -3918,7 +3922,7 @@ test('0.25.0: roles-migration fails on a sandboxed role and warns on routing-onl
   assert.equal(sandboxed.roles[0].line, 4, 'the line is the role block, not the roles: header')
 })
 
-test('0.25.0: spike-tool fails when a block or field is missing and passes on the repo bundle', () => {
+test('0.32.0: spike-tool and readonly-tool require the five unpinned fields and pass on the repo bundle', () => {
   const missing = assessSpikeTool(linesOf(
     '- insert:',
     '    - id: preset-dispatch-spike',
@@ -3939,13 +3943,33 @@ test('0.25.0: spike-tool fails when a block or field is missing and passes on th
     '        provider: spawn',
     '        toolName: subagent_spike',
     '        agentPreset: dispatch-spike',
+    '        modelSelection: false',
+  ))
+  assert.equal(partial.status, 'incomplete')
+  assert.equal(partial.level, 'fail')
+  assert.ok(partial.missing.some(detail => detail.includes('modelSelection: true')))
+  assert.ok(partial.missing.some(detail => detail.includes('modelDiscovery: false')))
+
+  const pinned = assessSpikeTool(linesOf(
+    '- insert:',
+    '    - id: preset-dispatch-spike',
+    '      config:',
+    '        id: dispatch-spike',
+    '    - id: tool-subagent-spike',
+    '      name: "@deepseek-ai/dsh-tool-subagent"',
+    '      config:',
+    '        provider: spawn',
+    '        toolName: subagent_spike',
+    '        agentPreset: dispatch-spike',
+    '        modelSelection: true',
+    '        modelDiscovery: false',
     '        agentOptions:',
     '          provider: deepseek-official',
     '          model: deepseek-flash',
   ))
-  assert.equal(partial.status, 'incomplete')
-  assert.equal(partial.level, 'fail')
-  assert.deepEqual(partial.missing, ['modelSelection: false'])
+  assert.equal(pinned.level, 'fail')
+  assert.equal(pinned.status, 'incomplete')
+  assert.ok(pinned.missing.some(detail => detail.includes('agentOptions')))
 
   const repoYml = readFileSync(new URL('./cordis.patch.yml', import.meta.url), 'utf8').split(/\r?\n/)
   const ok = assessSpikeTool(repoYml)
@@ -3953,6 +3977,19 @@ test('0.25.0: spike-tool fails when a block or field is missing and passes on th
   assert.equal(ok.level, 'pass')
   assert.ok(ok.preset.line > 0 && ok.tool.line > ok.preset.line,
     'the repo bundle carries both blocks in order')
+
+  const readonlyOk = assessReadonlyTool(repoYml)
+  assert.equal(readonlyOk.status, 'ok')
+  assert.equal(readonlyOk.level, 'pass')
+
+  // readonly 五字段少 modelDiscovery 时 fail（只删 readonly 工具块内的那一行）。
+  const readonlyToolIdx = repoYml.findIndex(line => /- id: tool-subagent-readonly\s*$/.test(line))
+  const readonlyEndIdx = repoYml.findIndex((line, idx) => idx > readonlyToolIdx && /- id: preset-dispatch-spike\s*$/.test(line))
+  assert.ok(readonlyToolIdx > 0 && readonlyEndIdx > readonlyToolIdx)
+  const readonlySlice = repoYml.slice(readonlyToolIdx, readonlyEndIdx)
+    .filter(line => line.trim() !== 'modelDiscovery: false')
+  const readonlyNoDiscovery = [...repoYml.slice(0, readonlyToolIdx), ...readonlySlice, ...repoYml.slice(readonlyEndIdx)]
+  assert.equal(assessReadonlyTool(readonlyNoDiscovery).status, 'incomplete')
 })
 
 test('0.25.0: presets-override warns when the profile drops dispatch-spike', () => {
@@ -3996,8 +4033,8 @@ test('0.21.0/0.22.0: review and recon are bound to subagent_readonly in the defa
     'rule 1 dispatches recon through the read-only tool')
   assert.match(text, /一律用 `subagent_readonly` 派发；其组合无写工具与 shell/,
     'rule 4 names the tool and why the dispatcher must land the diff first')
-  assert.match(text, /`subagent_readonly` 与 `subagent_spike` 的 preset 管工具面、路由与沙箱（结构钉死，不靠 label）/,
-    '0.25.0: both tools own all three surfaces, structurally pinned')
+  assert.match(text, /`subagent_readonly` 与 `subagent_spike` 的 preset 管工具面、readonlySandbox 管沙箱（结构固定，不靠 label），模型随官方子智能体设置/,
+    '0.32.0: tools own surface and sandbox structurally; model follows the official setting')
   assert.match(text, /要跑命令实测外部环境的只读 spike 一律用 `subagent_spike` 派发/,
     '0.25.0: the spike gets its own tool instead of the plain subagent')
   assert.doesNotMatch(text, /label 仍以「勘察\/只读」开头/,
@@ -4031,9 +4068,9 @@ test('0.21.0/0.22.0: review and recon are bound to subagent_readonly in the defa
 })
 
 // ---------------------------------------------------------------------------
-// 0.22.0 — 只读角色路由钉死 + 结构化沙箱（spec
-// `2026-11-23-dispatch-readonly-route-sandbox.md`）：路由由工具实例 agentOptions
-// 在创建时钉死；沙箱由 readonlySandbox 按子会话的 preset 记录
+// 0.22.0 / 0.32.0 — 只读角色沙箱结构化（spec
+// `2026-11-23-dispatch-readonly-route-sandbox.md`）：0.32.0 起路由改由官方
+// defaultModel 统一决定；沙箱仍由 readonlySandbox 按子会话的 preset 记录
 // （header.agentPreset / agent-preset/selected 事件）收窄，不再靠 label 字面前缀。
 
 test('0.22.0/0.25.0: readonlySandbox defaults to the readonly and spike presets and rejects silent breakage', () => {

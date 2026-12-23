@@ -5,9 +5,11 @@
  * 用途：核验 ~/.dsh/profiles/<profile>/node_modules/dispatch-protocol/ 的安装副本
  *       是否与仓库 plugins/dispatch-protocol/ 一致，以及三组 insert：
  *       0.21.0 `preset-dispatch-readonly` + `tool-subagent-readonly`、
- *       0.25.0 `preset-dispatch-spike` + `tool-subagent-spike`（均带 `agentOptions`
- *       路由钉），以及 0.30.0 `preset-dispatch-executor` + `tool-subagent-exec`
- *       （唯一 insert、stock 组合、条件 shell、persona/compaction 与无钉路五字段）；
+ *       0.25.0 `preset-dispatch-spike` + `tool-subagent-spike`（0.32.0 起均为
+ *       `modelSelection: true` / `modelDiscovery: false` / 无 `agentOptions`
+ *       的五字段形态），以及 0.30.0 `preset-dispatch-executor` +
+ *       `tool-subagent-exec`（同样五字段无钉路，另核 stock 组合、条件 shell、
+ *       persona/compaction）；
  *       三类 dispatch preset 的官方 native allow 根（direct 层唯一
  *       `tool-registry-native`、name 与精确 allow）也纳入核验。
  *       profile 侧另核 0.25.0 的 roles 退役迁移（roles 表运行时忽略：
@@ -30,11 +32,10 @@
  *       installed-dir / version / files / readonly-tool / spike-tool /
  *       readonly-spike-roots / executor-bundle / whitelist-mode /
  *       route-coverage / roles-migration / presets-override
- *       （whitelist-mode 恒 PASS，只把官方 defaultModel 真相源与 model-pin 0.6.0 的兜底边界说清；
- *       0.25.0 起 route-alignment
- *       退役——两份事实已由结构钉路消除，改为 route-coverage 的 WARN 级一致性
- *       提示；profile-roles 随 model-pin 0.5.0 的 roles 退役一并删除，roles 面
- *       由 roles-migration 承担）。
+ *       （whitelist-mode 恒 PASS，只把官方 defaultModel 真相源与 model-pin 的兜底边界说清；
+ *       0.32.0 起 route-coverage 改为 WARN 级检查 profile 覆盖是否用 `agentOptions`
+ *       或 `modelSelection: false` 绕开官方统一 defaultModel（0.25.0 的钉路一致性比对退役）；
+ *       roles-migration 继续承担 model-pin 退役 roles 表的迁移提示）。
  *       任一 FAIL → 进程退出码 1；无 FAIL → 退出码 0。
  *
  * 约束：纯只读脚本，只读文件与目录，不写任何文件（无临时文件、无日志）。
@@ -317,45 +318,27 @@ export function findInsertField(body, key, value) {
 
 function checkReadonlyTool(installedDir) {
   const ymlPath = path.join(installedDir, 'cordis.patch.yml');
-  let lines;
-  try {
-    lines = fs.readFileSync(ymlPath, 'utf8').split(/\r?\n/);
-  } catch {
+  const lines = readYmlLines(ymlPath);
+  if (lines === null) {
     fail('readonly-tool', `无法读取 ${ymlPath}`);
     return;
   }
-  const preset = findInsertBlock(lines, 'preset-dispatch-readonly');
-  if (!preset) {
-    fail('readonly-tool', `未找到 "- id: preset-dispatch-readonly"（${ymlPath}）`);
+  const { status, preset, tool, missing } = assessReadonlyTool(lines);
+  if (status === 'missing') {
+    const found = [
+      preset === null ? '"- id: preset-dispatch-readonly"' : null,
+      tool === null ? '"- id: tool-subagent-readonly"' : null,
+    ].filter(Boolean);
+    fail('readonly-tool', `未找到 ${found.join('、')}（${ymlPath}）`);
     return;
   }
-  const tool = findInsertBlock(lines, 'tool-subagent-readonly');
-  if (!tool) {
-    fail('readonly-tool', `未找到 "- id: tool-subagent-readonly"（${ymlPath}）`);
-    return;
-  }
-  const missing = [];
-  for (const [key, value] of [
-    ['provider', 'spawn'],
-    ['toolName', 'subagent_readonly'],
-    ['agentPreset', 'dispatch-readonly'],
-    // 0.22.0：路由在工具实例上钉死；缺了 agentOptions 字段，评审角色的路由就
-    // 退回继承 + model-pin 兜底（descriptor 不一致的老问题回归）。
-    // 0.23.0：默认路由是 stock 可用的 deepseek-official/deepseek-flash，不 pin
-    // effort；机器专属路由属于 profile 覆盖，不在安装副本的断言面内。
-    ['agentOptions', ''],
-    ['provider', 'deepseek-official'],
-    ['model', 'deepseek-flash'],
-  ]) {
-    if (!findInsertField(tool.body, key, value)) missing.push(value === '' ? key : `${key}: ${value}`);
-  }
-  if (missing.length > 0) {
-    fail('readonly-tool', `"- id: tool-subagent-readonly"（L${tool.line}）缺 ${missing.join('、')}`);
+  if (status === 'incomplete') {
+    fail('readonly-tool', `"- id: tool-subagent-readonly"（L${tool.line}）字段不符：${missing.join('、')}`);
     return;
   }
   pass(
     'readonly-tool',
-    `preset-dispatch-readonly（L${preset.line}）+ tool-subagent-readonly（L${tool.line}）含 provider: spawn / toolName: subagent_readonly / agentPreset: dispatch-readonly / agentOptions: deepseek-official+deepseek-flash`,
+    `preset-dispatch-readonly（L${preset.line}）+ tool-subagent-readonly（L${tool.line}）五字段：provider: spawn / toolName: subagent_readonly / agentPreset: dispatch-readonly / modelSelection: true / modelDiscovery: false（无 agentOptions 钉路）`,
   );
 }
 
@@ -383,11 +366,13 @@ function checkWhitelistMode(ymlPath) {
   );
 }
 
-// ---- 0.25.0 钉路覆盖（route-coverage，WARN 级）与 roles 退役迁移 --------------
-// 0.27.0 修正真相源：子代理默认路由归官方「子智能体」设置的 defaultModel。
-// subagent-model-pin 0.6.0 起顶层 provider/model 被运行时忽略，不再作为一致性
-// 基准；只比较两个工具实例自己的 agentOptions 钉路（readonly / spike）。旧字段
-// 仍存在时只给一条迁移提示，绝不要求用户保留它们。
+// ---- route-coverage（0.32.0：profile 覆盖是否绕开官方 defaultModel，WARN 级） ----
+// 三类 dispatch 委派工具（exec / readonly / spike）的默认路由真相源统一是官方
+// 「子智能体」设置的 defaultModel。bundle 已不带 agentOptions；若用户在 profile
+// 用同 id 覆盖（config 整体替换、不深合并）重新写入 agentOptions、modelSelection:false
+// 或顶层 model/effort/maxTokens 钉值，官方 defaultModel 就会被盖过——route-coverage
+// 对此只 WARN 并给出修法，不 FAIL（显式保留钉路是合法回滚手段）。
+// model-pin 顶层退役 provider/model 仍在时给退役迁移提示，不要求保留。
 
 // 取块体内某个嵌套段（如 agentOptions:）的路由字段。
 // 段从 `key:` 行之后开始，到第一个缩进 <= key 行缩进的非空非注释行为止。
@@ -434,30 +419,68 @@ const routeTextOf = (route) => route === null
   ? '缺失'
   : `${route.provider ?? '?'}/${route.model ?? '?'}${normEffort(route) === undefined ? '' : ` effort=${normEffort(route)}`}`
 
-// 两处工具钉路是否同一条路由：provider/model 必须相等，effort 按「未 pin = undefined」比较。
-function sameRoute(a, b) {
-  return a.provider === b.provider && a.model === b.model && normEffort(a) === normEffort(b)
+// 取 `- id:` 块体内 config: 下的直接键值（不含 name:/config: 包装层，也不含
+// agentOptions: 里的嵌套键）。块体来自 findInsertBlock，首行非注释缩进即包装层缩进。
+function directConfigEntries(body) {
+  let toolTopIndent
+  for (const line of body) {
+    const s = line.trim()
+    if (s === '' || s.startsWith('#')) continue
+    toolTopIndent = INDENT_OF(line)
+    break
+  }
+  if (toolTopIndent === undefined) return []
+  let configIndent = null
+  for (const line of body) {
+    const s = line.trim()
+    if (s === '' || s.startsWith('#')) continue
+    const indent = INDENT_OF(line)
+    if (indent <= toolTopIndent) continue
+    if (configIndent === null || indent < configIndent) configIndent = indent
+  }
+  if (configIndent === null) return []
+  const entries = []
+  for (const line of body) {
+    if (line.trim() === '' || line.trim().startsWith('#') || INDENT_OF(line) !== configIndent) continue
+    const m = line.match(/^([ \t]*)([A-Za-z_][A-Za-z0-9_]*):(?:[ \t]+([^#]*?))?[ \t]*(?:#.*)?$/)
+    if (!m) continue
+    const value = (m[3] ?? '').trim().replace(/^['"]|['"]$/g, '')
+    entries.push({ key: m[2], value })
+  }
+  return entries
 }
 
-// 工具实例的有效钉路：profile 覆盖优先，缺省取安装副本（bundle）默认值。
-// 重要（config 整体替换语义）：profile 覆盖段存在但缺 agentOptions 时该工具**没有
-// 钉路**，子代理继承父路由——bundle 默认根本不会生效，不能回退成 bundle 路由。
-// 返回 `{ route, source, line }`；无钉路时 route 为 null（覆盖缺字段或两侧都没有）。
-function effectiveToolRoute(profileLines, bundleLines, id) {
+// 单个工具行的 profile 覆盖检查：返回 { override, line, source, pinned, reasons, route }。
+function toolOverrideStatus(profileLines, id) {
   const override = findInsertBlock(profileLines, id)
-  if (override !== null) {
-    const route = extractRouteBlock(override.body, 'agentOptions')
-    if (route !== null) return { route, source: 'profile 覆盖', line: override.line }
-    return { route: null, source: 'profile 覆盖缺 agentOptions', line: override.line }
+  if (override === null) {
+    return { override: false, line: null, source: 'bundle 默认', pinned: false, reasons: [], route: null }
   }
-  if (bundleLines !== null) {
-    const bundle = findInsertBlock(bundleLines, id)
-    if (bundle !== null) {
-      const route = extractRouteBlock(bundle.body, 'agentOptions')
-      if (route !== null) return { route, source: 'bundle 默认', line: bundle.line }
+  const entries = directConfigEntries(override.body)
+  const has = (key) => entries.some((entry) => entry.key === key)
+  const reasons = []
+  if (has('agentOptions')) reasons.push('agentOptions 钉死创建路由（优先于官方 defaultModel）')
+  for (const entry of entries) {
+    if (entry.key === 'modelSelection' && entry.value === 'false') {
+      reasons.push('modelSelection: false（宿主忽略官方 defaultModel）')
     }
   }
-  return null
+  for (const key of ['model', 'reasoningEffort', 'effort', 'maxTokens']) {
+    if (has(key)) reasons.push(`config 顶层 ${key} 钉值`)
+  }
+  for (const entry of entries) {
+    if (entry.key === 'provider' && entry.value !== '' && entry.value !== 'spawn') {
+      reasons.push(`config 顶层 provider: ${entry.value}（应为 spawn）`)
+    }
+  }
+  return {
+    override: true,
+    line: override.line,
+    source: 'profile 覆盖',
+    pinned: reasons.length > 0,
+    reasons,
+    route: extractRouteBlock(override.body, 'agentOptions'),
+  }
 }
 
 // model-pin 顶层路由：profile 覆盖优先，缺省取 model-pin 安装副本（bundle）的
@@ -483,37 +506,33 @@ function effectiveModelPinRoute(profileLines, modelPinBundleLines) {
 }
 
 /**
- * 比对两个工具实例的钉路：readonly、spike。model-pin 顶层 provider/model 自
- * 0.6.0 起被运行时忽略，只作为迁移提示，不参与一致性判定。
+ * 检查 profile 覆盖是否让三类 dispatch 工具绕开官方「子智能体」defaultModel。
+ * model-pin 顶层 provider/model 自 0.6.0 起被运行时忽略，只作为迁移提示。
  * 纯函数：输入 yml 行数组，返回判定；不读盘、不打印。
  * @param profileLines - profile 的 cordis.patch.yml 行
- * @param bundleLines - dispatch-protocol 安装副本的行（可为 null）
+ * @param bundleLines - dispatch-protocol 安装副本的行（保留参数兼容调用签名；bundle 五字段由 readonly-tool / spike-tool / executor-bundle 各自核验）
  * @param modelPinBundleLines - subagent-model-pin 安装副本的行（可为 null）
- * @returns `{ level, status, routes }`：status ∈ aligned | drift | incomplete |
- *   override-without-pin | model-pin-retired；level ∈ pass | warn；routes 每项
- *   `{ route, source, line }`（无钉路的覆盖段 route 为 null）或 null。
+ * @returns `{ level, status, routes, tools }`：status ∈ official-default |
+ *   override-pin | model-pin-retired；level ∈ pass | warn；routes 含 readonly /
+ *   spike / exec（`{ override, line, source, pinned, reasons, route }`）与
+ *   modelPin（`{ route, source, line } | null`）；tools 为被 profile 钉路的工具键列表。
  */
 export function assessRouteCoverage(profileLines, bundleLines, modelPinBundleLines) {
+  void bundleLines
   const routes = {
-    readonly: effectiveToolRoute(profileLines, bundleLines, 'tool-subagent-readonly'),
-    spike: effectiveToolRoute(profileLines, bundleLines, 'tool-subagent-spike'),
+    readonly: toolOverrideStatus(profileLines, 'tool-subagent-readonly'),
+    spike: toolOverrideStatus(profileLines, 'tool-subagent-spike'),
+    exec: toolOverrideStatus(profileLines, 'tool-subagent-exec'),
     modelPin: effectiveModelPinRoute(profileLines, modelPinBundleLines),
   }
-  const pins = [routes.readonly, routes.spike]
-  const hasRoute = (entry) => entry !== null && entry.route !== null
-    && entry.route.provider !== undefined && entry.route.model !== undefined
-  // profile 覆盖段存在但缺 agentOptions：运行时该工具没有钉路，子代理继承父路由
-  // （config 整体替换，bundle 默认不生效）。0.5.0 起 R4' 不再覆盖它，只剩「子代理
-  // 跑父路由」的成本问题，所以只 WARN、不报一致性。
-  if (pins.some((entry) => entry !== null && entry.route === null)) {
-    return { level: 'warn', status: 'override-without-pin', routes }
+  const pinnedTools = ['readonly', 'spike', 'exec'].filter(key => routes[key].pinned)
+  if (pinnedTools.length > 0) {
+    return { level: 'warn', status: 'override-pin', routes, tools: pinnedTools }
   }
-  // 其余缺失：降级为单项提示（readonly-tool / spike-tool 已各自断言安装副本，这里不重复 FAIL）。
-  if (!pins.every(hasRoute)) return { level: 'pass', status: 'incomplete', routes }
-  // 退役字段仍在：只提示迁移，不参与比较、不要求保留（0.27.0）。
-  if (routes.modelPin !== null) return { level: 'warn', status: 'model-pin-retired', routes }
-  const aligned = sameRoute(pins[0].route, pins[1].route)
-  return { level: aligned ? 'pass' : 'warn', status: aligned ? 'aligned' : 'drift', routes }
+  if (routes.modelPin !== null) {
+    return { level: 'warn', status: 'model-pin-retired', routes, tools: [] }
+  }
+  return { level: 'pass', status: 'official-default', routes, tools: [] }
 }
 
 /**
@@ -610,31 +629,116 @@ export function assessPresetsOverride(profileLines) {
 }
 
 /**
- * 0.25.0 spike 结构锚点（spec §5.1/§5.2）。纯函数：只读 cordis.patch.yml 行数组。
- * @returns `{ level, status, preset, tool, missing }`：status ∈
- *   missing（块缺失） | incomplete（字段缺失） | ok。
+ * 三类 dispatch 委派工具共用的「官方模型可选五字段、无钉路」工具实例核验。
+ * 与 assessExecutorBundle 的工具段逐字同源（roleLabel 决定文案中的角色名）。
  */
-export function assessSpikeTool(lines) {
-  const preset = findInsertBlock(lines, 'preset-dispatch-spike')
-  const tool = findInsertBlock(lines, 'tool-subagent-spike')
-  if (preset === null || tool === null) return { level: 'fail', status: 'missing', preset, tool, missing: [] }
+function fiveFieldToolMissing(tool, { toolId, toolName, agentPreset, roleLabel }) {
   const missing = []
   for (const [key, value] of [
     ['provider', 'spawn'],
-    ['toolName', 'subagent_spike'],
-    ['agentPreset', 'dispatch-spike'],
-    ['modelSelection', 'false'],
-    // 0.25.0：与 readonly 同口径——spike 组合在创建时钉死 stock 路由；profile
-    // 覆盖不属于安装副本的断言面。
-    ['agentOptions', ''],
-    ['provider', 'deepseek-official'],
-    ['model', 'deepseek-flash'],
+    ['toolName', toolName],
+    ['agentPreset', agentPreset],
+    ['modelSelection', 'true'],
+    ['modelDiscovery', 'false'],
   ]) {
-    if (!findInsertField(tool.body, key, value)) missing.push(value === '' ? key : `${key}: ${value}`)
+    if (!findInsertField(tool.body, key, value)) missing.push(`tool 缺字段 ${key}: ${value}`)
+  }
+  if (!bodyNameIs(tool.body, '@deepseek-ai/dsh-tool-subagent')) {
+    missing.push(`${toolId} 缺 name: '@deepseek-ai/dsh-tool-subagent'`)
+  }
+  const toolWrapperKeys = new Set(['name', 'config'])
+  const toolAllowedKeys = new Set(['provider', 'toolName', 'agentPreset', 'modelSelection', 'modelDiscovery'])
+  const toolForbiddenKeys = new Set(['agentOptions', 'allowedAgentPresets', 'model', 'reasoningEffort', 'effort', 'maxTokens'])
+  let toolTopIndent
+  for (const line of tool.body) {
+    const trimmed = line.trim()
+    if (trimmed === '' || trimmed.startsWith('#')) continue
+    const indentMatch = line.match(/^([ \t]*)/)
+    toolTopIndent = indentMatch[1].length
+    break
+  }
+  const toolWrapperCounts = new Map([['name', 0], ['config', 0]])
+  for (const line of tool.body) {
+    const wrapper = line.match(/^([ \t]*)(name|config):(?=[ \t]|$)/)
+    if (wrapper === null || wrapper[1].length !== toolTopIndent) continue
+    toolWrapperCounts.set(wrapper[2], toolWrapperCounts.get(wrapper[2]) + 1)
+  }
+  for (const key of ['name', 'config']) {
+    const count = toolWrapperCounts.get(key)
+    if (count > 1) missing.push(`工具顶层 ${key} 重复（只允许一次）`)
+  }
+  if (toolWrapperCounts.get('config') === 0) {
+    missing.push(`${toolId} 缺顶层 config 块`)
+  }
+  const toolKeyCounts = new Map()
+  const reportedKeys = new Set()
+  for (const line of tool.body) {
+    const match = line.match(/^[ \t]*([A-Za-z_][A-Za-z0-9_]*):(?=[ \t]|$)/)
+    if (!match) continue
+    const key = match[1]
+    if (toolWrapperKeys.has(key)) continue
+    toolKeyCounts.set(key, (toolKeyCounts.get(key) ?? 0) + 1)
+    if (toolForbiddenKeys.has(key)) {
+      if (!reportedKeys.has(key)) {
+        reportedKeys.add(key)
+        missing.push(`禁止字段 ${key}（${roleLabel} 工具不得钉路由/preset/effort/token）`)
+      }
+    } else if (!toolAllowedKeys.has(key) && !reportedKeys.has(key)) {
+      reportedKeys.add(key)
+      missing.push(`禁止字段 ${key}（${roleLabel} 工具 config 只允许五字段）`)
+    }
+  }
+  for (const key of toolAllowedKeys) {
+    if ((toolKeyCounts.get(key) ?? 0) > 1 && !reportedKeys.has(key)) {
+      reportedKeys.add(key)
+      missing.push(`字段 ${key} 重复（不得额外钉路）`)
+    }
+  }
+  return missing
+}
+
+function assessModelSelectiveTool(lines, { presetId, toolId, toolName, agentPreset, roleLabel }) {
+  const preset = findInsertBlock(lines, presetId)
+  const tool = findInsertBlock(lines, toolId)
+  if (preset === null || tool === null) return { level: 'fail', status: 'missing', preset, tool, missing: [] }
+  const missing = fiveFieldToolMissing(tool, { toolId, toolName, agentPreset, roleLabel })
+  for (const id of [presetId, toolId]) {
+    if (countInsertRows(lines, id) > 1) missing.push(`重复 insert 行 ${id}`)
   }
   return missing.length === 0
     ? { level: 'pass', status: 'ok', preset, tool, missing }
     : { level: 'fail', status: 'incomplete', preset, tool, missing }
+}
+
+/**
+ * 0.25.0 引入、0.32.0 改为官方 defaultModel 五字段形态的 spike 结构锚点。
+ * 纯函数：只读 cordis.patch.yml 行数组。
+ * @returns `{ level, status, preset, tool, missing }`：status ∈
+ *   missing（块缺失） | incomplete（字段缺失或含钉路字段） | ok。
+ */
+export function assessSpikeTool(lines) {
+  return assessModelSelectiveTool(lines, {
+    presetId: 'preset-dispatch-spike',
+    toolId: 'tool-subagent-spike',
+    toolName: 'subagent_spike',
+    agentPreset: 'dispatch-spike',
+    roleLabel: 'spike',
+  })
+}
+
+/**
+ * 0.32.0 readonly 五字段核验（与 spike / executor 同一官方模型选择形态）。
+ * 纯函数：只读 cordis.patch.yml 行数组。
+ * @returns `{ level, status, preset, tool, missing }`：status 口径同 assessSpikeTool。
+ */
+export function assessReadonlyTool(lines) {
+  return assessModelSelectiveTool(lines, {
+    presetId: 'preset-dispatch-readonly',
+    toolId: 'tool-subagent-readonly',
+    toolName: 'subagent_readonly',
+    agentPreset: 'dispatch-readonly',
+    roleLabel: 'readonly',
+  })
 }
 
 // ---- 0.30.0 executor preset / tool（阶段 B2 冻结核验接口） -------------------
@@ -764,69 +868,13 @@ export function assessExecutorBundle(lines) {
   if (preset === null || tool === null) {
     return { level: 'fail', status: 'missing', preset, tool, missing: [], duplicates }
   }
-  const missing = []
-
   // Tool instance: exactly the five frozen fields, no route/preset/effort/token pin.
-  for (const [key, value] of [
-    ['provider', 'spawn'],
-    ['toolName', 'subagent_exec'],
-    ['agentPreset', 'dispatch-executor'],
-    ['modelSelection', 'true'],
-    ['modelDiscovery', 'false'],
-  ]) {
-    if (!findInsertField(tool.body, key, value)) missing.push(`tool 缺字段 ${key}: ${value}`)
-  }
-  if (!bodyNameIs(tool.body, '@deepseek-ai/dsh-tool-subagent')) {
-    missing.push("tool-subagent-exec 缺 name: '@deepseek-ai/dsh-tool-subagent'")
-  }
-  const toolWrapperKeys = new Set(['name', 'config'])
-  const toolAllowedKeys = new Set(['provider', 'toolName', 'agentPreset', 'modelSelection', 'modelDiscovery'])
-  const toolForbiddenKeys = new Set(['agentOptions', 'allowedAgentPresets', 'model', 'reasoningEffort', 'effort', 'maxTokens'])
-  let toolTopIndent
-  for (const line of tool.body) {
-    const trimmed = line.trim()
-    if (trimmed === '' || trimmed.startsWith('#')) continue
-    const indentMatch = line.match(/^([ \t]*)/)
-    toolTopIndent = indentMatch[1].length
-    break
-  }
-  const toolWrapperCounts = new Map([['name', 0], ['config', 0]])
-  for (const line of tool.body) {
-    const wrapper = line.match(/^([ \t]*)(name|config):(?=[ \t]|$)/)
-    if (wrapper === null || wrapper[1].length !== toolTopIndent) continue
-    toolWrapperCounts.set(wrapper[2], toolWrapperCounts.get(wrapper[2]) + 1)
-  }
-  for (const key of ['name', 'config']) {
-    const count = toolWrapperCounts.get(key)
-    if (count > 1) missing.push(`工具顶层 ${key} 重复（只允许一次）`)
-  }
-  if (toolWrapperCounts.get('config') === 0) {
-    missing.push('tool-subagent-exec 缺顶层 config 块')
-  }
-  const toolKeyCounts = new Map()
-  const reportedKeys = new Set()
-  for (const line of tool.body) {
-    const match = line.match(/^[ \t]*([A-Za-z_][A-Za-z0-9_]*):(?=[ \t]|$)/)
-    if (!match) continue
-    const key = match[1]
-    if (toolWrapperKeys.has(key)) continue
-    toolKeyCounts.set(key, (toolKeyCounts.get(key) ?? 0) + 1)
-    if (toolForbiddenKeys.has(key)) {
-      if (!reportedKeys.has(key)) {
-        reportedKeys.add(key)
-        missing.push(`禁止字段 ${key}（executor 工具不得钉路由/preset/effort/token）`)
-      }
-    } else if (!toolAllowedKeys.has(key) && !reportedKeys.has(key)) {
-      reportedKeys.add(key)
-      missing.push(`禁止字段 ${key}（executor 工具 config 只允许五字段）`)
-    }
-  }
-  for (const key of toolAllowedKeys) {
-    if ((toolKeyCounts.get(key) ?? 0) > 1 && !reportedKeys.has(key)) {
-      reportedKeys.add(key)
-      missing.push(`字段 ${key} 重复（不得额外钉路）`)
-    }
-  }
+  const missing = fiveFieldToolMissing(tool, {
+    toolId: 'tool-subagent-exec',
+    toolName: 'subagent_exec',
+    agentPreset: 'dispatch-executor',
+    roleLabel: 'executor',
+  })
 
   // Preset declaration and stock plugin composition.
   if (!bodyNameIs(preset.body, '@deepseek-ai/dsh-agent-preset')) {
@@ -1025,7 +1073,7 @@ function readYmlLines(ymlPath) {
   }
 }
 
-/** route-coverage：两处工具钉路一致性，只 WARN（不一致不 FAIL、不崩脚本）。 */
+/** route-coverage：profile 覆盖是否用 agentOptions / modelSelection:false 绕开官方 defaultModel（只 WARN）。 */
 function checkRouteCoverage(installedDir, ymlPath) {
   const profileLines = readYmlLines(ymlPath)
   if (profileLines === null) {
@@ -1038,28 +1086,30 @@ function checkRouteCoverage(installedDir, ymlPath) {
   const modelPinBundleLines = readYmlLines(path.join(installedDir, '..', 'subagent-model-pin', 'cordis.patch.yml'));
   const { status, routes } = assessRouteCoverage(profileLines, bundleLines, modelPinBundleLines);
   const detailOf = (name, entry) => {
-    if (entry === null) return `${name}=缺失`;
-    if (entry.route === null) return `${name}=无钉路（${entry.source}，L${entry.line}）`;
-    return `${name}=${routeTextOf(entry.route)}（${entry.source}，L${entry.line}）`;
+    if (!entry.override) return `${name}=bundle 默认五字段`;
+    const suffix = entry.pinned
+      ? `绕开统一默认：${entry.reasons.join('、')}${entry.route !== null ? `（${routeTextOf(entry.route)}）` : ''}`
+      : '未钉路';
+    return `${name}=profile 覆盖 L${entry.line}（${suffix}）`;
   };
-  const detail = [detailOf('readonly', routes.readonly), detailOf('spike', routes.spike), detailOf('model-pin', routes.modelPin)].join('；');
-  if (status === 'override-without-pin') {
-    warn('route-coverage', `profile 覆盖段缺 agentOptions：config 整体替换语义下该工具没有钉路，子代理继承父路由（bundle 默认不生效；model-pin 0.5.0 起 R4' 不再覆盖它，只是成本问题）：${detail}`);
-    return;
-  }
-  if (status === 'incomplete') {
-    pass('route-coverage', `钉路未取齐，降级为单项提示（readonly-tool / spike-tool 已各自断言安装副本）：${detail}`);
+  const modelPinText = routes.modelPin === null
+    ? 'model-pin=无退役顶层路由'
+    : `model-pin 退役顶层 ${routes.modelPin.route.provider}/${routes.modelPin.route.model}（${routes.modelPin.source}，L${routes.modelPin.line}）`;
+  const detail = [
+    detailOf('readonly', routes.readonly),
+    detailOf('spike', routes.spike),
+    detailOf('exec', routes.exec),
+    modelPinText,
+  ].join('；');
+  if (status === 'override-pin') {
+    warn('route-coverage', `profile 覆盖用 agentOptions 或 modelSelection:false 盖过了官方 defaultModel（config 整体替换，bundle 五字段默认不生效）。要统一跟随官方设置：删除对应工具在 profile 的整段覆盖，或删掉 agentOptions 并设 modelSelection: true；若这是刻意保留的回滚钉路，可忽略本 WARN：${detail}`);
     return;
   }
   if (status === 'model-pin-retired') {
-    warn('route-coverage', `model-pin 顶层 provider/model 自 0.6.0 起被运行时忽略，不再作为一致性基准；子代理默认路由的真相源是官方「子智能体」设置的 defaultModel（旧字段可删，不删也不生效）：${detail}`);
+    warn('route-coverage', `model-pin 顶层 provider/model 自 0.6.0 起被运行时忽略；子代理默认路由的真相源是官方「子智能体」设置的 defaultModel（旧字段可删，不删也不生效）：${detail}`);
     return;
   }
-  if (status === 'aligned') {
-    pass('route-coverage', `两处工具钉路一致：${detail}`);
-    return;
-  }
-  warn('route-coverage', `两个工具实例的钉路不一致（不再互相踩踏，只是运维不统一；要统一就按 id 整段覆盖对应工具的 agentOptions）：${detail}`);
+  pass('route-coverage', `三类 dispatch 工具（exec/readonly/spike）默认模型统一由官方「子智能体」defaultModel 决定，无 profile 钉路覆盖：${detail}`);
 }
 
 /** roles-migration：roles 表已退役；带 sandbox 的角色必须 FAIL（失效方向是放宽约束）。 */
@@ -1081,11 +1131,11 @@ function checkRolesMigration(ymlPath) {
   const locate = (list) => list.map((role) => `"- match: ${role.match}"（L${role.line}）`).join('、');
   const sandboxed = roles.filter((role) => role.sandbox);
   if (sandboxed.length > 0) {
-    fail('roles-migration', `model-pin 0.5.0 起 roles 表运行时忽略，角色沙箱的失效方向是放宽约束（spike 不再收窄）：${locate(sandboxed)} 含 sandbox 字段。修法：删除 roles 表；spike 沙箱由 dispatch-protocol readonlySandbox 按 preset 收窄，只读路由由工具的 agentOptions 钉死`);
+    fail('roles-migration', `model-pin 0.5.0 起 roles 表运行时忽略，角色沙箱的失效方向是放宽约束（spike 不再收窄）：${locate(sandboxed)} 含 sandbox 字段。修法：删除 roles 表；spike 沙箱由 dispatch-protocol readonlySandbox 按 preset 收窄，子代理默认路由由官方「子智能体」defaultModel 统一决定`);
   }
   const routingOnly = roles.filter((role) => !role.sandbox);
   if (routingOnly.length > 0) {
-    warn('roles-migration', `model-pin 0.5.0 起 roles 表运行时忽略，以下角色的 provider/model 不再生效（只读子代理恒为工具钉路）：${locate(routingOnly)}。修法：删除 roles 表，默认路由改用顶层 provider/model`);
+    warn('roles-migration', `model-pin 0.5.0 起 roles 表运行时忽略，以下角色的 provider/model 不再生效（子代理默认路由统一看官方「子智能体」defaultModel）：${locate(routingOnly)}。修法：删除 roles 表，默认模型改到官方设置页「子智能体」里配置`);
   }
 }
 
@@ -1107,12 +1157,12 @@ function checkSpikeTool(installedDir) {
     return;
   }
   if (status === 'incomplete') {
-    fail('spike-tool', `"- id: tool-subagent-spike"（L${tool.line}）缺 ${missing.join('、')}`);
+    fail('spike-tool', `"- id: tool-subagent-spike"（L${tool.line}）字段不符：${missing.join('、')}`);
     return;
   }
   pass(
     'spike-tool',
-    `preset-dispatch-spike（L${preset.line}）+ tool-subagent-spike（L${tool.line}）含 provider: spawn / toolName: subagent_spike / agentPreset: dispatch-spike / modelSelection: false / agentOptions: deepseek-official+deepseek-flash`,
+    `preset-dispatch-spike（L${preset.line}）+ tool-subagent-spike（L${tool.line}）五字段：provider: spawn / toolName: subagent_spike / agentPreset: dispatch-spike / modelSelection: true / modelDiscovery: false（无 agentOptions 钉路）`,
   );
 }
 

@@ -39,12 +39,13 @@
         #   # writes mode:"full" atomically and preserves the other policy fields. Downgrades stay user-only.
     # 0.21.0 只读评审/勘察：Host 全局委派工具 subagent_readonly = spawn + dispatch-readonly preset。
     # 该 preset 没有写工具、也没有 shell（只有 read / readImage / grep / glob）。
-    # 0.22.0：agentOptions 在创建时钉死路由（descriptor / 首请求 / 冷恢复三者一致，
-    # adapter 预检、不经会话白名单）；沙箱收窄改由本插件 readonlySandbox 按
-    # agent-preset/selected 结构判定。spike 曾走普通 subagent；0.25.0 起由 dispatch-spike preset + subagent_spike 结构接管（见下）。
-    # 0.25.0：spike 获得结构锚点——带 shell 的只读组合（本文件末尾的
-    # preset-dispatch-spike）由 subagent_spike 工具实例钉死工具面与路由，沙箱收窄
-    # 由 readonlySandbox 按 preset 判定；label 前缀契约退役（不再有机制读 label）。
+    # 0.22.0 / 0.25.0：沙箱收窄由本插件 readonlySandbox 按 agent-preset/selected
+    # 结构判定；spike 由 dispatch-spike preset + subagent_spike 结构接管；label
+    # 前缀契约退役（不再有机制读 label）。
+    # 0.32.0：readonly / spike 退役 agentOptions 钉路与 modelSelection:false，
+    # 与 subagent_exec 统一为官方模型可选五字段——默认路由由官方「子智能体」设置
+    # defaultModel 决定（未配则继承父路由），显式路由走官方 allowedModels 授权，
+    # 不 pin effort；工具面与沙箱仍由 preset native allow 与 readonlySandbox 保证。
     - id: preset-dispatch-readonly
       name: '@deepseek-ai/dsh-agent-preset'
       config:
@@ -91,15 +92,8 @@
         provider: spawn
         toolName: subagent_readonly
         agentPreset: dispatch-readonly
-        modelSelection: false
-        # 0.22.0：创建时钉死评审角色的低成本路由；要换路由在 profile 层按 id
-        # 整段覆盖本行（config 整体替换，不深合并）。
-        # 0.23.0：默认值必须是 stock 安装可用的路由（本插件是开源分发）——
-        # deepseek-official 是官方 bundle 自带 provider；deepseek-flash 不声明
-        # reasoning effort 档位，所以默认不 pin effort。
-        agentOptions:
-          provider: deepseek-official
-          model: deepseek-flash
+        modelSelection: true
+        modelDiscovery: false
     - id: preset-dispatch-spike
       name: '@deepseek-ai/dsh-agent-preset'
       config:
@@ -154,15 +148,8 @@
         provider: spawn
         toolName: subagent_spike
         agentPreset: dispatch-spike
-        modelSelection: false
-        # 0.25.0：与 tool-subagent-readonly 同口径——spike 组合在创建时钉死路由；
-        # 要换路由在 profile 层按 id 整段覆盖本行（config 整体替换，不深合并）。
-        # 默认值必须是 stock 安装可用的路由（本插件是开源分发）——
-        # deepseek-official 是官方 bundle 自带 provider；deepseek-flash 不声明
-        # reasoning effort 档位，所以默认不 pin effort。
-        agentOptions:
-          provider: deepseek-official
-          model: deepseek-flash
+        modelSelection: true
+        modelDiscovery: false
     # 0.30.0 阶段 B：精简执行角色（普通编码/文档/窄验证/失败修复批默认走它）。
     # 组合全部来自 stock 插件：文件、检索、apply_patch、当前平台唯一 shell、后台
     # 命令、skill、send_message 与 compaction + tool-result-pruner；不含 CUA、目标/
