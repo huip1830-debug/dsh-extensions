@@ -404,7 +404,8 @@ node plugins/dispatch-protocol/scripts/verify-stock-ablation.mjs <evidence.json>
 - `node plugins/dispatch-protocol/test.mjs`：`tests 242 / pass 242 / fail 0`（含 stock 消融离线回归；`test-stock-ablation.mjs` 中 `dynamic-only` 行号期望随 `cordis.patch.yml` 五字段化同步更新为 `[56,59] / [104,107] / [166,169]`）。
 - `node plugins/subagent-model-pin/test.mjs`：`tests 47 / pass 47 / fail 0`（覆盖三类 dispatch 工具在 `defaultModel` 命中、显式路由 == 父路由、`defaultModel` 未配、profile 回滚钉路四种场景下 model-pin 均不覆盖、不读 `defaultRoute`、不误告警）。
 - `docs-check.mjs`：`files=49 fail=0`；`docs-check.mjs --self-test`：`pass=21 fail=0`；`check-anchors.mjs`：`files=5 fail=0`。
-- 边界：以上为离线 harness 与静态 YAML 核验；本机 desktop profile 覆盖清理与安装副本核验（`verify-install.mjs --profile desktop`）在交付时执行，重启后真机新会话冒烟由用户重启 DSH 后进行。
+- 本机 desktop 安装核验（2026-12-23）：清理 profile 里旧的 `tool-subagent-readonly` / `tool-subagent-spike` 两段 `agentOptions` 覆盖后，用本地目录链接安装 `subagent-model-pin@0.8.0` 与 `dispatch-protocol@0.32.0`（`link:` 指向仓库目录，HMR 即时生效）；`verify-install.mjs --profile desktop` **11/11 全 PASS**（0 WARN / 0 FAIL）。
+- 真机冒烟（同一运行中的 Host，`cordis_inspect` + 会话持久化日志核验）：`Tool.listTools` 中 `subagent_readonly` / `subagent_spike` 已带 `provider` / `model` / `reasoning_effort` 可选参数，`list_subagent_models` 仍只有一份。从父路由为 `kimi-coding/k3.2-flash` 的根代理分别无参派出 `subagent_readonly` 与 `subagent_spike`：两者 `model/selection` 与首个 `request/header` 均为官方 `defaultModel`（`opencode-go/deepseek-v4.1-flash`、无钉 effort），各只有一条 `model/selection`（model-pin 未追加覆盖），`sandbox/mode` 末态均为 `read-only`，工具数分别为 4 / 5，`turn/end` 均 `completed`，正确回传探针串。边界：尚未做一次完全退出 DSH 后的冷启动复核（留待用户下次手动重启后进行；本机 profile 依赖现为 `link:` 本地链接，切回 Git URL 安装见升级节）。
 
 ## 已知坑
 
