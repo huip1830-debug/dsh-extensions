@@ -1,11 +1,15 @@
-// subagent-model-pin — 0.6.0 (DSH 0.3.x).
+// subagent-model-pin — 0.8.0 (DSH 0.3.x).
 //
 // The official "子智能体 / subagents" setting now owns the default route for
 // plain delegated children (`defaultModel`), and the stock `subagent` tool
-// already consumes it. This plugin therefore no longer intercepts or re-selects
-// ordinary subagents: it keeps only the fallbacks the official capability does
-// not cover — `subagent_fork`, workflow children (no descriptor label) and
-// continuations that recorded no route — plus the top-level `sandbox` narrowing.
+// already consumes it. The same holds for dispatch-protocol's model-selectable
+// tools (`subagent_exec`, `subagent_readonly`, `subagent_spike` from
+// dispatch-protocol 0.32.0: `modelSelection: true`, no `agentOptions` pin).
+// This plugin therefore no longer intercepts or re-selects those official
+// model-selectable delegations: it keeps only the fallbacks the official
+// capability does not cover — `subagent_fork`, workflow children (no descriptor
+// label) and continuations that recorded no route — plus the top-level `sandbox`
+// narrowing.
 //
 // Host facts this file depends on (0.3.0-rc.1):
 //   - `subagentModelSelection.defaultRoute()` returns `{ provider, model }` or
@@ -24,12 +28,13 @@
 // child route was chosen, and `resolveChildAgentOptions()` merges the parent
 // route into the child unconditionally. The delegating call's arguments are the
 // only durable evidence of an explicit choice; its `description` equals the
-// child's descriptor label, so concurrent siblings cannot swap routes.
+// child's descriptor label (scanned newest-first: siblings with identical
+// descriptions can collide, so distinct short descriptions are expected).
 //
-// `DELEGATION_TOOLS` below only answers "which tool/call names are delegation
-// calls". It does not mean these tools accept route arguments: `subagent_fork`
-// carries no `provider` / `model` / `reasoning_effort` fields, so it is always
-// explicit=false and lands in the fork fallback branch.
+// `DELEGATION_TOOLS` below answers "which tool/call names are delegation calls".
+// `subagent_fork` is the only member without route arguments (always explicit=false,
+// lands in the fork fallback branch); every other member is a model-selectable
+// `@deepseek-ai/dsh-tool-subagent` spawn instance and short-circuits to keep.
 
 import { appendFileSync } from 'node:fs'
 import { join } from 'node:path'
@@ -39,10 +44,20 @@ import { SANDBOX_MODES, readOptionalString, readVolatile } from './lib/routes.mj
 /**
  * Delegation tool names recognised in the parent's `tool/call` events.
  *
- * Membership only identifies a delegation call; the branch decision is made on
- * `data.name` (see the created handler below).
+ * Membership identifies a delegation call; the branch decision is made on
+ * `data.name` (see the created handler below). `subagent_fork` is the only
+ * non-model-selectable member; the other four are official model-selectable
+ * spawn tools that already resolve `defaultModel` or an explicit route before
+ * child creation, so `agent/created` must never re-select over them (not even
+ * when their chosen route equals the parent route).
  */
-export const DELEGATION_TOOLS = new Set(['subagent', 'subagent_fork'])
+export const DELEGATION_TOOLS = new Set([
+  'subagent',
+  'subagent_fork',
+  'subagent_exec',
+  'subagent_readonly',
+  'subagent_spike',
+])
 
 /**
  * Log path, resolved per write so tests can redirect it and the file only
@@ -134,6 +149,7 @@ function readChildDescriptor(agent) {
  *
  * Only fields actually present in the model-facing arguments count as an
  * explicit route: `subagent_fork` exposes none, so its calls are explicit=false.
+ * Non-fork matches ignore `explicit` because they keep unconditionally.
  * @param parent - the delegating Session.
  * @param label - the child's descriptor label.
  * @returns `{ explicit, name }` for the matching call, or undefined when no
@@ -338,7 +354,7 @@ export function apply(ctx, config) {
   // 0.5.0: the role table is retired. Every entry is ignored at runtime.
   const roles = readVolatile(config?.roles)
   if (Array.isArray(roles) && roles.length > 0) {
-    warn('subagent-model-pin: roles 已退役——只读评审/勘察/spike 的路由与沙箱由 dispatch-protocol 的组合结构钉死；普通 subagent 角色分档删除，默认路由见官方「子智能体」设置；详见 README 版本历史 0.5.0')
+    warn('subagent-model-pin: roles 已退役——普通子代理与 dispatch 三类工具（exec/readonly/spike）的默认路由都由官方「子智能体」设置的 defaultModel 决定，preset 与 readonlySandbox 只管工具面与沙箱；详见 README 版本历史')
   }
 
   log(`apply() called with depth=${String(depth)} sandbox=${String(sandbox)} roles=${Array.isArray(roles) ? roles.length : 0} (retired, ignored) retiredRoute=${retiredRouteValues.length > 0}`)
@@ -395,22 +411,29 @@ export function apply(ctx, config) {
 
     /**
      * Branch table (first hit wins):
-     *   R2  choice.name === 'subagent'        -> keep (official owns it)
+     *   R2  choice && choice.name !== 'subagent_fork'
+     *                                        -> keep (official model-selectable tool owns it)
      *   R3  choice.name === 'subagent_fork'   -> explicit ? keep : fork fallback
      *   R4  descriptor recorded a route       -> keep (continuation/resume)
      *   R5  labelled, no matching call        -> continuable ? fallback : keep
-     *       (one-shot labelled children are tool-pinned: readonly/spike)
+     *       (one-shot labelled children from non-continuable / external
+     *       backends land in the non-continuable keep branch)
      *       `mode` is a required v3 base field and must be one-shot|continuable
      *       (dsh-subagent/lib/index.js:635-641, :694-696), so a descriptor
      *       without it cannot prove a continuation: keep, do not fall back.
-     *   R6  workflow child (no label)         -> fallback
+     *   R6  workflow child (no label)         -> fallback when inherited
      * fallback = current route equals the parent route -> select defaultRoute().
      */
     let select = false
     let reason
-    if (choice !== undefined && choice.name === 'subagent') {
-      // Official `subagent` consumes defaultModel itself; with an explicit
-      // route the official tool already applied it. Never re-select.
+    if (choice !== undefined && choice.name !== 'subagent_fork') {
+      // Official model-selectable tools (`subagent`, `subagent_exec`,
+      // `subagent_readonly`, `subagent_spike`) consume `defaultModel` (or an
+      // authorized explicit route) inside the tool call before child creation.
+      // Never re-select here: when the chosen route equals the parent route
+      // (either explicit or because `defaultModel` is unset), falling through
+      // to R5 would wrongly overwrite an explicit choice with `defaultRoute()`
+      // or warn about an unset `defaultModel` that the official tool accepts.
       reason = 'official-subagent'
     } else if (choice !== undefined && choice.name === 'subagent_fork') {
       if (choice.explicit) {
@@ -421,9 +444,6 @@ export function apply(ctx, config) {
       } else {
         reason = 'fork-route-differs'
       }
-    } else if (choice !== undefined) {
-      // Unreachable while DELEGATION_TOOLS stays the only match source.
-      reason = 'unknown-delegation'
     } else if (descriptor?.agentProvider !== undefined && descriptor?.agentModel !== undefined) {
       // Continuation/resume: the descriptor already records the route to restore.
       reason = 'recorded-route'
@@ -436,9 +456,11 @@ export function apply(ctx, config) {
       } else if (descriptor?.mode === 'continuable') {
         reason = 'continuation-route-differs'
       } else {
-        // Tool-pinned child (readonly/spike), or a descriptor whose `mode` is
-        // missing/unknown and therefore not a legal 0.3.x v3 descriptor: its
-        // creation route is final.
+        // One-shot child from a non-continuable / external backend, or a
+        // descriptor whose `mode` is missing/unknown and therefore not a legal
+        // 0.3.x v3 descriptor: its creation route is final. (Local spawn
+        // children always carry `mode: 'continuable'` — dsh-subagent
+        // lib/index.js:1614-1618 — and are matched via DELEGATION_TOOLS above.)
         reason = 'tool-pinned'
       }
     } else if (inheritedFromParent) {

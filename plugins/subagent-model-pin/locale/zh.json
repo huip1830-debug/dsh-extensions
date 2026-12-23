@@ -1,11 +1,11 @@
 {
   "meta": {
     "title": "子代理路由兜底",
-    "description": "只保留官方默认模型设置覆盖不到的兜底（subagent_fork、workflow、未记录路由的 continuation）与可选沙箱收窄；普通 subagent 跟随官方设置。"
+    "description": "只保留官方默认模型设置覆盖不到的兜底（subagent_fork、workflow、未记录路由的 continuation）与可选沙箱收窄；普通 subagent 与可选模型的 exec/readonly/spike 跟随官方设置。"
   },
   "card": {
     "summaryDefault": "默认路由由官方「子智能体」设置决定",
-    "notice": "0.6.0 起，普通 subagent 的默认模型改由 DSH 官方「子智能体」设置提供；本插件只保留 subagent_fork、workflow 与未记录路由的 continuation 兜底，并负责可选的 sandbox 收窄。旧的 provider / model / reasoningEffort / force / injectDelegationDefaults 配置已被忽略。",
+    "notice": "0.6.0 起，普通 subagent 的默认模型改由 DSH 官方「子智能体」设置提供（0.8.0 起 dispatch 的 subagent_exec / subagent_readonly / subagent_spike 也一并由官方设置管、本插件不重选）；本插件只保留 subagent_fork、workflow 与未记录路由的 continuation 兜底，并负责可选的 sandbox 收窄。旧的 provider / model / reasoningEffort / force / injectDelegationDefaults 配置已被忽略。",
     "migrationHint": "要改默认模型，请到设置页的「子智能体」里配置 defaultModel；本页只保留调试日志开关。",
     "debugLabel": "调试日志",
     "debugHelp": "写入 %TEMP%\\subagent-model-pin.log（可用环境变量 SUBAGENT_MODEL_PIN_LOG 改路径）",

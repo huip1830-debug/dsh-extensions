@@ -7,6 +7,10 @@
 //     source; plain `subagent` children are never intercepted or re-selected;
 //   - the plugin keeps only the subagent_fork / workflow / unrecorded
 //     continuation fallbacks plus the top-level `sandbox` narrowing;
+//   - 0.8.0: dispatch-protocol's model-selectable tools (`subagent_exec`,
+//     `subagent_readonly`, `subagent_spike`) are official-owned like `subagent`:
+//     matching parent `tool/call` keeps the creation route without reading
+//     `defaultRoute()` or warning when no official default is set;
 //   - the retired route config fields still load, warn once, and never drive a
 //     route; `select()` carries provider+model only.
 //
@@ -195,10 +199,11 @@ test('0.6.0: no tools/execute listener is registered', () => {
   assert.deepEqual(h.onNames, ['agent/created'])
 })
 
-test('0.6.0: DELEGATION_TOOLS only names subagent and subagent_fork', () => {
-  assert.deepEqual([...plugin.DELEGATION_TOOLS].sort(), ['subagent', 'subagent_fork'])
-  assert.equal(plugin.DELEGATION_TOOLS.has('subagent_readonly'), false)
-  assert.equal(plugin.DELEGATION_TOOLS.has('subagent_spike'), false)
+test('0.8.0: DELEGATION_TOOLS names subagent, subagent_fork and the three model-selectable dispatch tools', () => {
+  assert.deepEqual(
+    [...plugin.DELEGATION_TOOLS].sort(),
+    ['subagent', 'subagent_exec', 'subagent_fork', 'subagent_readonly', 'subagent_spike'],
+  )
   assert.equal(plugin.DELEGATION_TOOLS.has('workflow'), false)
 })
 
@@ -424,7 +429,7 @@ test('continuation: a resumed child already on the default route selects nothing
 
 // --- tool-pinned children ---------------------------------------------------
 
-test('tool-pinned: a one-shot labelled child (readonly/spike) keeps its creation route', async () => {
+test('one-shot: a one-shot labelled child from a non-continuable backend keeps its creation route', async () => {
   const h = createHarness({}, { route: DEFAULT_ROUTE })
   h.sessions.set('parent', h.session({ parentRoute: PARENT_ROUTE }))
   const child = await h.createChild({
@@ -456,21 +461,86 @@ test('tool-pinned: a descriptor without mode is kept and never reads the default
   assert.deepEqual(h.warnings, [])
 })
 
-test('tool-pinned calls (readonly/spike) are not delegation calls for the explicit-route check', async () => {
-  // Even a `subagent_spike` call carrying route-looking arguments must not count:
-  // it is not in DELEGATION_TOOLS, so the child falls through to the continuation
-  // fallback instead of being treated as an explicit route choice.
-  const h = createHarness({}, { route: DEFAULT_ROUTE })
+const DISPATCH_MODEL_TOOLS = ['subagent_exec', 'subagent_readonly', 'subagent_spike']
+
+test('0.8.0: model-selectable dispatch tools with an official default route are kept without re-selecting', async () => {
+  for (const toolName of DISPATCH_MODEL_TOOLS) {
+    const h = createHarness({}, { route: OTHER_ROUTE })
+    h.sessions.set('parent', h.session({
+      events: delegationCall(toolName, 'Dispatch task'),
+      parentRoute: PARENT_ROUTE,
+    }))
+    // The official tool already selected OTHER_ROUTE before child creation.
+    const child = await h.createChild({
+      events: descriptor({ label: 'Dispatch task' }),
+      options: { ...OTHER_ROUTE },
+    })
+
+    assert.deepEqual(child.selections, [], toolName)
+    assert.equal(child.selectCalls(), 0, toolName)
+    assert.deepEqual(child.current(), OTHER_ROUTE, toolName)
+    assert.equal(h.defaultRouteCalls(), 0, toolName)
+    assert.deepEqual(h.warnings, [], toolName)
+  }
+})
+
+test('0.8.0: an explicit route equal to the parent route is never overwritten by defaultModel', async () => {
+  for (const toolName of DISPATCH_MODEL_TOOLS) {
+    const h = createHarness({}, { route: OTHER_ROUTE })
+    h.sessions.set('parent', h.session({
+      events: delegationCall(toolName, 'Explicit parent route', {
+        provider: PARENT_ROUTE.provider,
+        model: PARENT_ROUTE.model,
+      }),
+      parentRoute: PARENT_ROUTE,
+    }))
+    const child = await h.createChild({
+      events: descriptor({ label: 'Explicit parent route', mode: 'continuable' }),
+      options: { ...PARENT_ROUTE },
+    })
+
+    assert.deepEqual(child.selections, [], toolName)
+    assert.equal(child.selectCalls(), 0, `${toolName}: cur == parentRoute must not trigger the continuation fallback`)
+    assert.deepEqual(child.current(), PARENT_ROUTE, toolName)
+    assert.equal(h.defaultRouteCalls(), 0, toolName)
+    assert.deepEqual(h.warnings, [], toolName)
+  }
+})
+
+test('0.8.0: missing official defaultModel with parent inheritance neither selects nor warns on dispatch tools', async () => {
+  for (const toolName of DISPATCH_MODEL_TOOLS) {
+    const h = createHarness({}, { route: undefined })
+    h.sessions.set('parent', h.session({
+      events: delegationCall(toolName, 'Inherited task'),
+      parentRoute: PARENT_ROUTE,
+    }))
+    const child = await h.createChild({
+      events: descriptor({ label: 'Inherited task', mode: 'continuable' }),
+      options: { ...PARENT_ROUTE },
+    })
+
+    assert.deepEqual(child.selections, [], toolName)
+    assert.deepEqual(child.current(), PARENT_ROUTE, toolName)
+    assert.equal(h.defaultRouteCalls(), 0, `${toolName}: official tool already handled the unset default`)
+    assert.deepEqual(h.warnings, [], `${toolName}: no spurious missing-default warning`)
+  }
+})
+
+test('0.8.0: profile-pinned agentOptions on a dispatch tool (rollback shape) is still respected when the call matches', async () => {
+  const pinned = { provider: 'deepseek-official', model: 'deepseek-flash' }
+  const h = createHarness({}, { route: OTHER_ROUTE })
   h.sessions.set('parent', h.session({
-    events: delegationCall('subagent_spike', 'Spike task', { provider: 'ignored', model: 'ignored' }),
+    events: delegationCall('subagent_readonly', 'Pinned review'),
     parentRoute: PARENT_ROUTE,
   }))
   const child = await h.createChild({
-    events: descriptor({ label: 'Spike task' }),
-    options: { ...PARENT_ROUTE },
+    events: descriptor({ label: 'Pinned review', mode: 'continuable' }),
+    options: { ...pinned },
   })
 
-  assert.deepEqual(child.selections, routeSelection(DEFAULT_ROUTE))
+  assert.deepEqual(child.selections, [])
+  assert.deepEqual(child.current(), pinned)
+  assert.equal(h.defaultRouteCalls(), 0)
 })
 
 // --- select payload and routing validity ------------------------------------
@@ -649,9 +719,9 @@ test('debug toggles live: the log stays silent until the volatile flag is on', a
 
 // --- package manifest -------------------------------------------------------
 
-test('package.json: 0.7.0, engines.dsh >=0.3.0-rc.1, no api-remotes client inject', () => {
+test('package.json: 0.8.0, engines.dsh >=0.3.0-rc.1, no api-remotes client inject', () => {
   const manifest = JSON.parse(readFileSync(new URL('package.json', PLUGIN_ROOT), 'utf8'))
-  assert.equal(manifest.version, '0.7.0')
+  assert.equal(manifest.version, '0.8.0')
   assert.deepEqual(manifest.engines, { dsh: '>=0.3.0-rc.1' })
   assert.equal(manifest.dsh.client.inject.includes('@deepseek-ai/dsh-api-remotes'), false)
   assert.ok(manifest.dsh.client.inject.includes('@deepseek-ai/dsh-client-locale'))
@@ -660,8 +730,8 @@ test('package.json: 0.7.0, engines.dsh >=0.3.0-rc.1, no api-remotes client injec
 
 test('package-lock.json is in sync with the package version', () => {
   const lock = JSON.parse(readFileSync(new URL('package-lock.json', PLUGIN_ROOT), 'utf8'))
-  assert.equal(lock.version, '0.7.0')
-  assert.equal(lock.packages[''].version, '0.7.0')
+  assert.equal(lock.version, '0.8.0')
+  assert.equal(lock.packages[''].version, '0.8.0')
 })
 
 // --- browser half -----------------------------------------------------------
