@@ -1,6 +1,6 @@
 # dispatch-protocol
 
-把「派发纪律」注入 DSH 系统提示词：`full` 档下主控只做控制面、执行面一律派发、契约先冻结，并在工具边界拦住越界写入；默认 `auto` 只注入一段提级提示，由用户确认后再升档。0.29.0 起 `full` 根代理用 `dispatch_collect` 一次收齐同一波子代理，正常生效时不再逐个调用 `wait_agent` 等待；0.30.0 起 `full` 根代理还默认可见精简执行角色 `subagent_exec`（`dispatch-executor` preset），普通编码 / 文档 / 窄验证 / 失败修复批默认走它，需要特殊能力时显式回退原 `subagent` + `standard`；三类 dispatch preset 同时用官方 `tool-registry-native.allow` 静态冻结工具面（2026-12-19 按用户指示「按照 dsh 最佳实践」修订）。0.30.1 为补丁版：内部删除经公开 SDK rc.4 隔离 lab 消融证明与静态 native allow 重复的三类动态角色层，无默认配置 / schema 变化；角色工具面只由官方 native allow 决定，`executor.enabled` 仍只控制 `subagent_exec` 的根可见性，`waveWait` 独立。0.30.2 修复观测行在两个 provider 错误结束的回合缺失（`session/event` 的 `turn/end` 补写，并覆盖 abort/blocked），并把 `dispatch_collect` 的 `message` 提示改为先停止调用工具、待宿主投递消息后再处理，避免立即重复 collect。0.31.0 起 full 根代理的 `cua_run_code` 也由工具边界守卫拦住（`executionGuard`，默认仅此工具；子代理、auto/off 不受影响，shadow 只记日志，可配置关闭），不再只靠提示词“主控只做控制面”。0.32.0 起三类委派工具（`subagent_exec`、`subagent_readonly`、`subagent_spike`）的模型选择统一交给官方「子智能体」设置：默认路由取 `defaultModel`（未配继承父路由），显式路由走官方 `allowedModels` 授权，readonly / spike 不再用 `agentOptions` 钉死路由。
+把「派发纪律」注入 DSH 系统提示词：`full` 档下主控只做控制面、执行面一律派发、契约先冻结，并在工具边界拦住越界写入；默认 `auto` 只注入一段提级提示，由用户确认后再升档。0.29.0 起 `full` 根代理用 `dispatch_collect` 一次收齐同一波子代理，正常生效时不再逐个调用 `wait_agent` 等待；0.30.0 起 `full` 根代理还默认可见精简执行角色 `subagent_exec`（`dispatch-executor` preset），普通编码 / 文档 / 窄验证 / 失败修复批默认走它，需要特殊能力时显式回退原 `subagent` + `standard`；三类 dispatch preset 同时用官方 `tool-registry-native.allow` 静态冻结工具面（2026-12-19 按用户指示「按照 dsh 最佳实践」修订）。0.30.1 为补丁版：内部删除经公开 SDK rc.4 隔离 lab 消融证明与静态 native allow 重复的三类动态角色层，无默认配置 / schema 变化；角色工具面只由官方 native allow 决定，`executor.enabled` 仍只控制 `subagent_exec` 的根可见性，`waveWait` 独立。0.30.2 修复观测行在两个 provider 错误结束的回合缺失（`session/event` 的 `turn/end` 补写，并覆盖 abort/blocked），并把 `dispatch_collect` 的 `message` 提示改为先停止调用工具、待宿主投递消息后再处理，避免立即重复 collect。0.31.0 起 full 根代理的 `cua_run_code` 也由工具边界守卫拦住（`executionGuard`，默认仅此工具；子代理、auto/off 不受影响，shadow 只记日志，可配置关闭），不再只靠提示词“主控只做控制面”。0.32.0 起三类委派工具（`subagent_exec`、`subagent_readonly`、`subagent_spike`）的模型选择统一交给官方「子智能体」设置：默认路由取 `defaultModel`（未配继承父路由），显式路由走官方 `allowedModels` 授权，readonly / spike 不再用 `agentOptions` 钉死路由。0.33.0 起 full 规则与三类 dispatch preset 带**回执预算**（执行/验证 ≤2KB，只读评审/实测 ≤8KB；长证据落盘 `dispatch/reports/`）；主控不再把长篇契约/规划/派发词写进自己的历史（长文由规划子代理落盘 `dispatch/contracts/` 或 `dispatch/briefs/`，主控只审索引与差异），需求全文只通读一次；auto 升档补 3–10 倍 token 成本锚点与强受益门槛（仅触及契约面不算）。
 
 ## 适用场景
 
@@ -16,7 +16,7 @@
 
 **不值得开**：单文件 ≤20 行的小改、机械重命名、改文档 / 配置、陌生代码库探查、紧急热修、一次性数据修复、原型。这些拿不到纪律的收益，只付流程成本。
 
-**成本**：`auto` 的提示段每请求约 0.5K token（可随 KV 缓存复用）；`full` 正文约 3K token，真正的成本大头是 `full` 引起的派发 / 评审 / 提醒轮次（经验值 3–10 倍），小改动尤其明显，大任务可能反而省（少返工）。
+**成本**：`auto` 的提示段每请求约 0.6K token（可随 KV 缓存复用）；`full` 正文约 3K token，真正的成本大头是 `full` 引起的派发 / 评审 / 提醒轮次（经验值 3–10 倍），小改动尤其明显，大任务可能反而省（少返工）。0.33.0 的回执预算与主控上下文减负不改变评审义务，只压主控每一步重复回放的长文本；`totalTokens` 中缓存读取占大头，实际金额降幅小于 token 降幅。
 
 **质量边界**：纪律保**过程**（上下文隔离、契约冻结、白名单、评审范围、一次性验证）；**结果**靠项目自己的 CI（typecheck / test / lint）。评审只做语义核对，抓不到运行时装配错误与视觉问题——必须有 E2E 或真机验收。
 
@@ -71,6 +71,14 @@ dsh plugin --profile desktop add "https://github.com/huip1830-debug/dsh-extensio
 - 配套 `subagent-model-pin` 0.8.0 把这三类工具视同普通 `subagent`（官方工具直管，一律保留创建 / 恢复路由、不重选）。若只升级 `dispatch-protocol` 而保留 model-pin 0.7.0：日常无参委派仍正常用 `defaultModel`，但当某次显式传的 `provider`/`model` 恰好等于父路由且 `defaultModel` 不同时，model-pin 0.7.0 的 continuation 兜底可能把它改回 `defaultModel`；建议两插件一起升级。
 - 工具面（三类 preset 的 `tool-registry-native.allow`）与沙箱（`readonlySandbox` 对 `dispatch-readonly` / `dispatch-spike` 默认 `read-only`）不变。提示词仅 `DEFAULT_FOOTER` 末尾归属句改为「preset 管工具面、readonlySandbox 管沙箱，模型随官方子智能体设置」，`DEFAULT_RULES` / `AUTO_TEXT` / `BUSINESS_*` 不动；旧会话纪律文本按会话冻结，新会话生效。无新依赖，无需改 `dispatch-protocol` 行的 `config`。
 
+**从 0.32.0 升级到 0.33.0**：默认提示词与三类 dispatch preset 的 persona 变更，**没有新配置字段、工具、依赖或 profile 迁移**；完全退出并重启 DSH，新会话生效，旧会话按会话冻结的文本不变。
+
+- 回执预算：执行/验证批 final message ≤2KB（完整报告/长日志/证据写 `dispatch/reports/<批次>.md`）；只读评审/实测 ≤8KB（PASS 一行一条、注明验证方式；FAIL 逐条 `文件:行号` + 证据 + 修改方向；不贴长篇通过推理）。主控按需定点读报告，不全文回读。预算写在 `DEFAULT_RULES` / `BUSINESS_RULES` 与 `dispatch-executor` / `dispatch-readonly` / `dispatch-spike` 的 persona，**不是**宿主级截断。
+- 契约与需求文档：冻结契约只写跨批接口增量，细节用 `文件:行号` 引用需求原文；需求全文只通读一次。契约/规划正文超过约 20KB 时，先派规划子代理把正文落盘 `dispatch/contracts/` 或 `dispatch/briefs/`，主控只审索引与差异；派发词超过约 4KB 时只发路径 + 差异，让子代理先读文件。
+- `AUTO_TEXT`：加「3–10 倍 token」成本锚点与强受益门槛——至少一个强受益点（多个互不碰文件的并行写批；写生产数据/迁移/权限/资金且需要独立评审兜底；用户明确要求过程纪律/可追溯），仅触及契约面且有多个调用方随动不再单独成立；保留每需求最多一次、用户确认后 `dispatch_upgrade_full`、说不出就不问；明确评审不能替代真机/E2E。
+- 规则条数仍为六条；`writePolicy`、`readonlySandbox`、`executionGuard`、`waveWait`、`executor`、native allow 名单与模型路由均不变。`DEFAULT_RULES` 增加约 394 字符，`BUSINESS_RULES` 约 1568 → 1962 字符，`AUTO_TEXT` 约 508 → 631 字符；默认提示词变长是一次性固定成本，换来的是根历史回放减少。
+- 回滚：退回 0.32.0 安装副本并重启 DSH 即可；无字段需要清理。自定义 `rules` / `footer` 的项目保持原文（不会被 0.33.0 覆写）。
+
 ## 四档与项目策略
 
 | 档位 | 提示词段 | 写入守卫 | 完成检查点 | 观测行 |
@@ -104,20 +112,22 @@ dsh plugin --profile desktop add "https://github.com/huip1830-debug/dsh-extensio
 
 ## 注入内容
 
-默认 `auto` 只注入 `AUTO_TEXT`（约 510 字）：中性陈述当前档位、说明 `full` 的四件事（契约冻结 / 执行面派发 / 独立评审 / 一次性集成）与代价，让模型判断需求会不会显著受益，并设证据门槛——**请示只在能说出具体受益点时提出，说不出就直接做**。用户确认后调用 `dispatch_upgrade_full`。
+默认 `auto` 只注入 `AUTO_TEXT`（约 630 字）：中性陈述当前档位、说明 `full` 的四件事（契约冻结 / 执行面派发 / 独立评审 / 一次性集成）与代价（实测通常 3–10 倍 token），让模型判断需求会不会显著受益，并设证据门槛——**请示只在能说出具体受益点时提出，说不出就直接做**。0.33.0 起要求至少命中一个强受益点：多批文件互斥、可并行的写批；或写生产数据 / 迁移 / 权限 / 资金等高风险变更需要独立评审兜底；或用户明确要求过程纪律 / 可追溯。仅触及契约面且有多个调用方随动不再单独成立；并明确独立评审不能替代真机 / E2E 验收。用户确认后调用 `dispatch_upgrade_full`。
 
 以下六条只在 `full` / `shadow` 注入，渲染进系统提示词 section `## 派发纪律（DSH）`（`order: 500`、`interpolate: false`）：
 
 1. **主控只做控制面，不做执行面**——七类动作之外一律派发；用户显式要求主控亲做时，先写 `dispatch/override.json`。0.30.0 起本条补一句：普通编码 / 文档 / 窄验证 / 失败修复批默认用 `subagent_exec`，需要 CUA、Office 工作区依赖、Web、插件管理或其它特殊能力时显式用原 `subagent` + `standard`，回退不违规且不减少评审。
-2. **执行类派发必须自包含**——现状、白名单、唯一一条窄验证、预算、输出格式缺一不可，派发即冻结。
+2. **执行类派发必须自包含**——现状、白名单、唯一一条窄验证、预算、输出格式缺一不可，派发即冻结；0.33.0 起输出格式含回执预算（执行/验证 ≤2KB、只读评审/实测 ≤8KB，详细证据落盘 `dispatch/reports/`；主控按需定点读报告，不全文回读）。
 3. **验收与等待**——执行性验证只付一次：窄验证归子代理、集成命令归派发方；同一波独立委派一起发出，只剩等待时调用一次 `dispatch_collect`，工具不可用时直接结束回合等完成事件，即使降级恢复 `wait_agent` 也不用它或 shell sleep 连续轮询。
-4. **评审只审变更集，不审仓库**——输入是本批白名单并集的 diff，不是工作区快照。
+4. **评审只审变更集，不审仓库**——输入是本批白名单并集的 diff，不是工作区快照；0.33.0 起回执 ≤8KB，PASS 项一行一条，FAIL 项逐条给 `文件:行号`、证据与修改方向，不贴长篇通过推理。
 5. **提交权归派发方**——子代理不得 commit / push / reset / clean，除非派发中显式授权；提交前不得整目录清理 `dispatch/`（`protocol.json` 是项目激活文件，删了即回 auto）。
 6. **并行只读，互斥并行写**——白名单按文件 / 模块互斥，契约在派发前定死，不得并发跑共享产物的全量构建。
 
 收口段（`DEFAULT_FOOTER`）回答「谁来做、什么可以直接做、怎么判级」：产出物归属、交付通道按风险缩放、循环批与 `NEEDS_DECISION`、外部未知先派只读 spike、对称预算。规则细则以 `lib/config.mjs` 为准。
 
-`AUTO_TEXT` 逐字节不变，自定义 `rules` 不被覆写；默认规则第 3 条与 `business` 预设第 3 条写入同一等待纪律，`dispatch_collect` 的工具 description 自身说明使用时机，不依赖默认规则才可用。0.30.0 只在 `DEFAULT_RULES` / `BUSINESS_RULES` 的既有派发条款（规则 1）补普通批默认 `subagent_exec` 与特殊能力显式回退原 `subagent` + `standard` 的一句；`AUTO_TEXT` 仍逐字节不变，自定义 `rules` 仍不被覆写。
+自定义 `rules` / `footer` 不被覆写；默认规则第 3 条与 `business` 预设第 3 条写入同一等待纪律，`dispatch_collect` 的工具 description 自身说明使用时机，不依赖默认规则才可用。0.30.0 只在 `DEFAULT_RULES` / `BUSINESS_RULES` 的既有派发条款（规则 1）补普通批默认 `subagent_exec` 与特殊能力显式回退原 `subagent` + `standard` 的一句；0.33.0 在规则 1/2/4 的既有条款追加根上下文卫生、回执预算与评审回执格式（`ROOT_CONTEXT_HYGIENE` / `RECEIPT_BUDGET` / `REVIEW_RECEIPT`，仍是六条规则），并把同样要求写进三类 dispatch preset 的 persona。
+
+**根上下文卫生（0.33.0）**：冻结契约只写跨批接口增量（类型、签名、字段、错误码、不变量），需求细节用 `文件:行号` 引用原文；需求全文只通读一次，之后按需定点读。契约/规划正文超过约 20KB 时，先派一次规划子代理把正文落盘 `dispatch/contracts/` 或 `dispatch/briefs/`，主控只审索引与差异；派发词超过约 4KB 时只发路径与差异，让子代理先读文件。执行/验证批的完整报告、长日志与证据写 `dispatch/reports/<批次>.md`，final message ≤2KB；只读评审/实测 final message ≤8KB（它们没有写工具，不要求落盘）。主控按需定点读报告，不全文回读；这些是提示词约定，不是宿主级截断。
 
 ## 机制
 
@@ -330,7 +340,7 @@ dsh plugin --profile desktop add "https://github.com/huip1830-debug/dsh-extensio
 
 - **DOC001** 括号平衡；**DOC002** 三反引号围栏成对闭合；**DOC003** 同一表格块列数一致；**DOC004** 行内相对链接目标存在；**DOC005** 配置表行首的 `writePolicy.*` / `executionGuard.*` 必须逐字命中输入键集合。
 
-`verify-install.mjs` 的 `executor-bundle` 单项只看 bundle 的 `cordis.patch.yml`：重复目标 insert id → `duplicate`；缺 preset/tool 块 → `missing`；工具字段错、额外 `agentOptions` / `allowedAgentPresets` / provider-model-effort-maxTokens 钉路、缺必需 stock 插件、条件 shell 偏差、persona 缺 `NEEDS_CONTEXT` / `send_message`、compaction / pruner 配置漂移、executor native root 缺失 / name 错 / 重复 / `config.allow` 不精确 → `incomplete` 且 FAIL detail 逐项点名。`readonly-spike-roots` 单项核 `preset-dispatch-readonly` / `preset-dispatch-spike` 直接层唯一 `tool-registry-native`、name 与精确 allow；偏离返回 `missing` / `incomplete` 且 FAIL detail 点名角色与原因。0.32.0 起 `readonly-tool` 与 `spike-tool` 改为核验与 executor 同款的五字段（`provider: spawn` / `toolName` / `agentPreset` / `modelSelection: true` / `modelDiscovery: false`）且无 `agentOptions` 等钉路字段，缺失或含钉路字段即 FAIL；`route-coverage` 不再比对两处钉路是否一致，而是检查 profile 的 `cordis.patch.yml` 里 `tool-subagent-readonly` / `tool-subagent-spike` / `tool-subagent-exec` 覆盖块是否含 `agentOptions`、`modelSelection: false` 或顶层 `model` / `reasoningEffort` / `maxTokens` 钉值：有才 WARN（`override-pin`），不 FAIL；仅 model-pin 退役顶层 `provider` / `model` 仍在时给 `model-pin-retired` WARN；干净时 PASS（`official-default`）。
+`verify-install.mjs` 的 `executor-bundle` 单项只看 bundle 的 `cordis.patch.yml`：重复目标 insert id → `duplicate`；缺 preset/tool 块 → `missing`；工具字段错、额外 `agentOptions` / `allowedAgentPresets` / provider-model-effort-maxTokens 钉路、缺必需 stock 插件、条件 shell 偏差、persona 缺 `NEEDS_CONTEXT` / `send_message` / 回执预算 ≤2KB / `dispatch/reports/`、compaction / pruner 配置漂移、executor native root 缺失 / name 错 / 重复 / `config.allow` 不精确 → `incomplete` 且 FAIL detail 逐项点名。`readonly-spike-roots` 单项核 `preset-dispatch-readonly` / `preset-dispatch-spike` 直接层唯一 `tool-registry-native`、name 与精确 allow；偏离返回 `missing` / `incomplete` 且 FAIL detail 点名角色与原因。0.32.0 起 `readonly-tool` 与 `spike-tool` 改为核验与 executor 同款的五字段（`provider: spawn` / `toolName` / `agentPreset` / `modelSelection: true` / `modelDiscovery: false`）且无 `agentOptions` 等钉路字段，缺失或含钉路字段即 FAIL；`route-coverage` 不再比对两处钉路是否一致，而是检查 profile 的 `cordis.patch.yml` 里 `tool-subagent-readonly` / `tool-subagent-spike` / `tool-subagent-exec` 覆盖块是否含 `agentOptions`、`modelSelection: false` 或顶层 `model` / `reasoningEffort` / `maxTokens` 钉值：有才 WARN（`override-pin`），不 FAIL；仅 model-pin 退役顶层 `provider` / `model` 仍在时给 `model-pin-retired` WARN；干净时 PASS（`official-default`）。
 
 机器判不了「这句话与它引用的代码是否一致」，所以文档批要交「断言 → 代码位置」表：表空（纯措辞 / 格式 / 排版）→ docs-check 绿即收口；表非空 → 派 1 次有界只读评审。`AGENTS.md` 与 `docs/agent/*` 属注入面，断言表强制非空。
 
@@ -407,6 +417,14 @@ node plugins/dispatch-protocol/scripts/verify-stock-ablation.mjs <evidence.json>
 - 本机 desktop 安装核验（2026-12-23）：清理 profile 里旧的 `tool-subagent-readonly` / `tool-subagent-spike` 两段 `agentOptions` 覆盖后，用本地目录链接安装 `subagent-model-pin@0.8.0` 与 `dispatch-protocol@0.32.0`（`link:` 指向仓库目录，HMR 即时生效）；`verify-install.mjs --profile desktop` **11/11 全 PASS**（0 WARN / 0 FAIL）。
 - 真机冒烟（同一运行中的 Host，`cordis_inspect` + 会话持久化日志核验）：`Tool.listTools` 中 `subagent_readonly` / `subagent_spike` 已带 `provider` / `model` / `reasoning_effort` 可选参数，`list_subagent_models` 仍只有一份。从父路由为 `kimi-coding/k3.2-flash` 的根代理分别无参派出 `subagent_readonly` 与 `subagent_spike`：两者 `model/selection` 与首个 `request/header` 均为官方 `defaultModel`（`opencode-go/deepseek-v4.1-flash`、无钉 effort），各只有一条 `model/selection`（model-pin 未追加覆盖），`sandbox/mode` 末态均为 `read-only`，工具数分别为 4 / 5，`turn/end` 均 `completed`，正确回传探针串。边界：尚未做一次完全退出 DSH 后的冷启动复核（留待用户下次手动重启后进行；本机 profile 依赖现为 `link:` 本地链接，切回 Git URL 安装见升级节）。
 
+### 0.33.0 离线验收记录（2026-12-25）
+
+- `node plugins/dispatch-protocol/test.mjs`：**tests 244 / pass 244 / fail 0**（含 stock 消融回归；更新 `AUTO_TEXT` hash、business 长度区间、default 规则 delta、native root 行号 `[106, 109]` / `[169, 172]`；新增回执预算、长文落盘、强受益门槛、成本锚点、persona 文本与 `verify-install` 回执检查回归）。
+- `node plugins/subagent-model-pin/test.mjs`：**tests 47 / pass 47 / fail 0**（本版未改模型路由，仅作配套回归）。
+- `node plugins/dispatch-protocol/scripts/docs-check.mjs`：`files=50 fail=0`；`docs-check.mjs --self-test`：`pass=21 fail=0`；`check-anchors.mjs`：`files=5 fail=0`。
+- 本机 desktop 安装核验：profile 用 `link:` 指向仓库，包版本已随 `package.json` 为 **0.33.0**；`verify-install.mjs --profile desktop` **11/11 全 PASS**（`installed 0.33.0 = 仓库 0.33.0`、22 个文件与 installed 一致、五字段路由 / native allow / executor persona 回执与报告路径检查通过）。
+- 证据边界：**尚未做一次完全退出 DSH 后新会话的真机冒烟**；当前运行中的会话按会话冻结的旧提示词，新文本要在新会话（或重启后新会话）才注入。回执预算与长文落盘是提示词约定，不能用离线测试证明模型实际遵守率。
+
 ## 已知坑
 
 - **系统提示词改动会影响 KV 缓存前缀**：`order` 与正文变化会让后续请求失去前缀复用；规则固定后不要频繁改。
@@ -416,6 +434,7 @@ node plugins/dispatch-protocol/scripts/verify-stock-ablation.mjs <evidence.json>
 - **整目录清理 `dispatch/` 会删掉项目激活文件**：`dispatch/protocol.json` 是档位/策略的唯一真相；`Remove-Item -Recurse dispatch`、`rm -rf dispatch`、`git clean -fdx` 会把项目降回 `auto`，控件随即显示「未激活」。清理工件时逐文件删除并保留该文件；误删后在该项目执行 `/dispatch init`（或点控件「激活」）重建，原手写字段会丢。
 - **只识别 `file_path` / `path`**：参数里两个都没有时守卫直接放行，观测行按「未知路径」计数。
 - **fail-open**：守卫内部异常按放行处理、日志写失败不影响调用；检查点判定与投递异常同样吞掉——「没提醒」不等于「没问题」，补救只能看决定日志。
+- **回执预算与长文落盘是提示词约定（0.33.0）**：宿主不截断完成通知，插件也不拦截 `parent delivery`；子代理仍可能发回超长回执或主控仍直接写长契约。判据是实际 `request/header` / 会话日志里的回执与写工具参数；不遵守时按派发词判回执不合格、要求压缩或改用报告文件，但不阻塞任务。完整证据留在 `dispatch/reports/`，不因压缩回执而丢失。
 - **override 是文件不是散文**：正文里写「豁免」「直接做」彻底无效；每会话有效、新会话必须重写；它仍是单文件，并行会话可互相复用；取不到会话开始时间时跳过新鲜度判断（日志 `override-unbounded`）。
 - **记账在 TEMP 里**：`log` 默认落系统临时目录，不随仓库版本化；要长期留档就把路径指到固定位置，或写 `false` 全关。
 - **观测计数与守卫是两套口径**：观测行按去重路径计、失败写入不计；检查点的只读判定按调用名、尝试即算（失败或被拒也算执行类）；守卫只看参数路径，不解析 `pwsh`。
@@ -440,6 +459,7 @@ node plugins/dispatch-protocol/scripts/verify-stock-ablation.mjs <evidence.json>
 ## 回滚
 
 - 临时停用：插件页关掉组合包，或在 profile 的 `cordis.patch.yml` 给该行加 `disabled: true`；重启 DSH 后规则段、写入守卫、检查点全部消失。
+- 回滚 0.33.0 的提示词行为：退回 0.32.0 安装副本并重启 DSH；无新配置字段、无 profile 迁移。它在旧会话里按会话冻结的文本继续有效，新会话改用 0.32.0 的原文案。若只想恢复其中一项，可在 profile 同 id 的 `config` 里整体覆盖 `rules` / `footer`（`rules` 是整体替换，不是深合并）。
 - 只关闭 0.31.0 的 full 根执行工具守卫：在 profile 的 `cordis.patch.yml` 同 id `config` 抄全字段后加 `executionGuard: { enabled: false }`，重启 DSH 生效；写入守卫和其它机制不变。项目级临时退出用 `/dispatch auto` 或控件降档。
 - 只回滚 0.29.0 的整波收集：在 profile 的 `cordis.patch.yml` 给 `dispatch-protocol` 行的 `config` 加 `waveWait: { enabled: false }`（`config` 整体替换，抄全 `enabled`、`order`、`writePolicy`、`checkpoint` 等字段），重启 DSH 后 `dispatch_collect` 隐藏、`wait_agent` 保留，回到 0.28.0 的等待行为；规则段仍含等待条款，但工具不可用时按规则直接结束回合等完成事件。0.30.x（含 0.30.1）的 executor 独立于此开关，仍继续工作。
 - 只关闭 executor 的 `subagent_exec` 可见性（0.30.0 / 0.30.1 通用）：在 profile 的 `cordis.patch.yml` 给 `dispatch-protocol` 行的 `config` 加 `executor: { enabled: false }`（`config` 整体替换，抄全 `enabled`、`order`、`writePolicy`、`checkpoint`、`waveWait` 等字段），重启 DSH 后 `subagent_exec` 对所有 Agent 隐藏，阶段 A 的 `waveWait` / `dispatch_collect` / `wait_agent` 行为保留。**它不撤销** 三类 preset 的静态 `tool-registry-native.allow`，所以 readonly / spike 仍没有 CUA / 委派 / workflow 面，也不是完整恢复 0.29 角色工具面。把 `enabled` 恢复为 `true` 即重新启用可见性。0.30.0 上同一开关还会撤销其三类动态角色 deny；0.30.1 已删除该层，没有额外角色状态可撤，行为只限于上述可见性，且不需要迁移配置。
@@ -472,6 +492,7 @@ node plugins/dispatch-protocol/scripts/verify-stock-ablation.mjs <evidence.json>
 
 | 版本 | 要点 |
 |---|---|
+| `0.33.0` | 根上下文减负与 auto 升级校准：三类 dispatch preset 的 persona 与 `DEFAULT_RULES` / `BUSINESS_RULES` 的既有条款加入回执预算（执行/验证 ≤2KB，完整证据落盘 `dispatch/reports/`；只读评审/实测 ≤8KB，PASS 一行一条、FAIL 逐条证据与行号）与主控上下文卫生（契约只写跨批增量、需求全文只读一次、契约/规划 >20KB 交规划子代理落盘 `dispatch/contracts/` 或 `dispatch/briefs/`、派发词 >4KB 只发路径与差异）。`AUTO_TEXT` 增加 3–10 倍 token 成本锚点与强受益门槛（多个并行写批 / 生产数据、迁移、权限、资金风险需独立评审兜底 / 用户明确要求可追溯；仅触及契约面不再单独成立），并明确评审不能替代真机/E2E。仍六条规则，无新工具、配置字段、依赖或迁移；不改 native allow、写入守卫、沙箱、模型路由；自定义 `rules` / `footer` 不被覆写。 |
 | `0.32.0` | 三类委派工具模型选择统一沿用 model-pin 模式、交给官方「子智能体」设置：`tool-subagent-readonly` 与 `tool-subagent-spike` 从 `modelSelection: false` + `agentOptions`（`deepseek-official/deepseek-flash` 钉路）改为与 `tool-subagent-exec` 相同的五字段（`modelSelection: true`、`modelDiscovery: false`、无 `agentOptions`）——默认路由取官方 `defaultModel`（未配继承父路由、取模型默认 effort），显式路由受官方 `allowedModels` / 父路由授权约束，不再 pin 仓库级 provider/model/effort。preset 工具面（native allow）、`readonlySandbox` 沙箱收窄、`subagent_exec` 可见性与 `config` schema 全部不变；`DEFAULT_FOOTER` 归属句同步（规则与 `AUTO_TEXT` 不动）。`verify-install` 的 `readonly-tool` / `spike-tool` 改核五字段无钉路（新增 `assessReadonlyTool` 与共用五字段检查），`route-coverage` 改为 WARN 级检查 profile 覆盖是否用 `agentOptions` / `modelSelection: false` 绕开 `defaultModel`（修掉 `roles-migration` 里「默认路由改用顶层 provider/model」的过时指引）。行为 / 默认值变更升 minor；profile 里旧的 readonly / spike 手写钉路覆盖需删除或改五字段才跟随官方设置（迁移与回滚见正文）。配套 `subagent-model-pin` 0.8.0 同步避免覆盖显式路由与误告警。 |
 | `0.31.0` | 新增 `executionGuard`（默认 `{enabled:true, tools:['cua_run_code']}`）：`full` 根代理直接调用 `cua_run_code` 在执行前被 `ctx.tools.guard` 拒绝，拒绝串给出派给 `subagent` + `standard` 或写 `dispatch/override.json` 两条出路；`auto`/`off` 与全部子代理放行，`shadow` 只记 `execution-guard` 日志；复用 `readOverride` 新鲜度规则。`executionGuard.enabled:false` 只关此分支；`writePolicy.enabled:false` 仍为工具边界守卫总闸。不新增提示词 / preset / 模型工具，不改 native allow 或 `subagent_exec`；离线回归与文档检查见对应版本记录。 |
 | `0.30.2` | 补丁版，修复两个真实 full 会话暴露的问题：① 宿主的 `agent/turn-stopping` 只在正常路径触发，provider error / abort / pre-step blocked 回合直接写 `turn/end`，导致 `dispatch/runs` 漏行；改为同时订阅 `session/event` 的 `turn/end` 由已提交日志补写观测行，同一 `(session, turn)` 仍只保留首行，不需要 live agent 句柄。② `dispatch_collect` 收到挂起消息时，旧提示让模型「先处理该消息」，但消息实际要到宿主投递后才进模型上下文，模型因此在同一回合连续两次零秒 collect；新提示明确先停止调用工具、等宿主投递后再处理、不要立即再次调用 `dispatch_collect`，工具描述同步。无配置字段 / 工具名 / 参数 / 输出枚举 / 默认值变化，升级无需迁移 profile，无新依赖；正常收尾路径与决定日志不变。 |

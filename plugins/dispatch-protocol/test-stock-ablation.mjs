@@ -1621,7 +1621,8 @@ test('stock-ablation: dynamic-only generator removes exactly the three native ro
     expectedText = expectedText.replace(block, '')
   }
   assert.deepEqual(dynamicYaml, Buffer.from(expectedText, 'utf8'))
-  assert.deepEqual(expectedChanges.map((entry) => [entry.startLine, entry.endLine]), [[56, 59], [104, 107], [166, 169]])
+  // 0.33.0 在 readonly / executor 的 persona 增行后，后两个 native root 随之下移。
+  assert.deepEqual(expectedChanges.map((entry) => [entry.startLine, entry.endLine]), [[56, 59], [106, 109], [169, 172]])
   assert.equal((originalYaml.toString('utf8').match(/^[ \t]*- id: tool-registry-native[ \t]*$/gm) || []).length, 3)
   assert.equal((dynamicYaml.toString('utf8').match(/^[ \t]*- id: tool-registry-native[ \t]*$/gm) || []).length, 0)
   // Surrounding non-target configuration survives verbatim (personas, shells, compaction, subagent rows).

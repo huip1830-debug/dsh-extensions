@@ -2866,11 +2866,12 @@ test('0.15.0: the business preset is six non-empty rules and one short footer', 
     assert.equal(typeof rule, 'string', `rule ${index + 1} must be a string`)
     assert.ok(rule.trim() !== '', `rule ${index + 1} must be non-empty`)
   })
-  // 0.15.0 冻结时六条约 900 字符（派发稿的 1200–1800 区间是按「约 1.5K」估的）；
-  // 0.21.0 起实测 1117，0.26.0 在规则 5 增补「提交前不得清理 dispatch/」约 150
-  // 字符，仍在 900–1800 区间内，任何正文漂移都会在这里报出实际值。
-  assert.ok(total >= 900 && total <= 1800,
-    `BUSINESS_RULES is ${total} characters (expected 900-1800)`)
+  // 0.15.0 冻结时六条约 900 字符；0.21.0 起实测 1117，0.26.0 在规则 5 增补
+  // 「提交前不得清理 dispatch/」约 150 字符。0.33.0 在规则 1/2/4 追加根上下文
+  // 与回执预算约 394 字符，实测 1962；上界随这次有意的行为变更调到 2300，任何
+  // 正文漂移仍会在这里报出实际值。
+  assert.ok(total >= 900 && total <= 2300,
+    `BUSINESS_RULES is ${total} characters (expected 900-2300)`)
   assert.ok(BUSINESS_RULES.every(rule => !/^\d+\.\s/.test(rule)),
     'numbering is the renderer\'s job, so the preset stores bare rules')
   assert.equal(typeof BUSINESS_FOOTER, 'string')
@@ -3598,10 +3599,10 @@ test('0.28.0: a legacy top-level session.createdAt never anchors override freshn
 
 test('0.30.0/waveWait: the package declares the 0.3 host contract and ships a lockfile', () => {
   const manifest = JSON.parse(readFileSync(new URL('./package.json', import.meta.url), 'utf8'))
-  assert.equal(manifest.version, '0.32.0')
+  assert.equal(manifest.version, '0.33.0')
   const lock = JSON.parse(readFileSync(new URL('./package-lock.json', import.meta.url), 'utf8'))
-  assert.equal(lock.version, '0.32.0')
-  assert.equal(lock.packages[''].version, '0.32.0')
+  assert.equal(lock.version, '0.33.0')
+  assert.equal(lock.packages[''].version, '0.33.0')
   assert.equal(manifest.engines?.dsh, '>=0.3.0-rc.1', 'the host gates old DSH versions before load')
   assert.equal(manifest.peerDependencies?.['@deepseek-ai/dsh-tools'], '>=0.3.0-rc.1',
     'the peer declaration shares the host instance')
@@ -3682,6 +3683,45 @@ test('0.20.0: AUTO_TEXT gates asking on evidence instead of mandating a survey f
     'the permissive mid-task re-ask clause is retained verbatim')
   assert.match(AUTO_TEXT, /会不会从上面四件事中的至少一件显著受益/,
     'the benefit question survives the rewrite')
+})
+
+test('0.33.0: AUTO_TEXT adds a cost anchor and a strong-benefit gate while keeping the evidence ask', () => {
+  assert.match(AUTO_TEXT, /实测成本通常是 3–10 倍 token/,
+    'the hint compares the cost magnitude instead of only counting rounds')
+  assert.match(AUTO_TEXT, /至少命中一个强受益点/,
+    'a vague benefit is not enough to ask')
+  assert.match(AUTO_TEXT, /仅触及契约面（schema\/类型\/接口\/路由\/权限\/迁移）且有多个调用方要随之改动，但说不出并行批次或独立评审收益时，不算强受益点/,
+    'contract surface alone is explicitly not a strong benefit point')
+  assert.match(AUTO_TEXT, /不能替代真机\/E2E 验收/,
+    'the hint does not present review as a replacement for E2E')
+  assert.match(AUTO_TEXT, /每需求最多问一次/)
+  assert.match(AUTO_TEXT, /dispatch_upgrade_full/)
+  assert.doesNotMatch(AUTO_TEXT, /≥2 个文件|≥3 个文件/,
+    'still no hard file-count trigger')
+  assert.doesNotMatch(AUTO_TEXT, /subagent_exec|subagent_readonly/,
+    'auto still does not name tools that only full children see')
+})
+
+test('0.33.0: full rules and dispatch personas carry receipt budgets and long-artifact relief', () => {
+  for (const [name, rules] of [['default', DEFAULT_RULES], ['business', BUSINESS_RULES]]) {
+    assert.match(rules[0], /需求全文只通读一次/, `${name} rule 1 avoids repeated full-spec reads`)
+    assert.match(rules[0], /dispatch\/contracts\//, `${name} rule 1 names the delegated contract location`)
+    assert.match(rules[0], /派发词超过约 4KB 时只发路径与差异/, `${name} rule 1 files long dispatch briefs`)
+    assert.match(rules[1], /回执预算/, `${name} rule 2 carries the receipt budget`)
+    assert.match(rules[1], /执行\/验证批 final message ≤2KB/, `${name} executor receipts are capped at 2KB`)
+    assert.match(rules[1], /只读评审\/实测 ≤8KB/, `${name} readonly receipts are capped at 8KB`)
+    assert.match(rules[1], /dispatch\/reports\/<批次>\.md/, `${name} rule 2 names the report path`)
+    assert.match(rules[1], /主控按需定点读报告，不全文回读/, `${name} rule 2 avoids reading every report in full`)
+    assert.match(rules[3], /评审\/实测回执 ≤8KB/, `${name} rule 4 carries the review receipt cap`)
+    assert.match(rules[3], /PASS 项一行一条/, `${name} rule 4 keeps PASS items to one line`)
+  }
+  const yml = readFileSync(new URL('./cordis.patch.yml', import.meta.url), 'utf8')
+  assert.match(yml, /回执 ≤2KB/, 'executor persona caps the final receipt')
+  assert.match(yml, /dispatch\/reports\/<批次>\.md/, 'executor persona names the report file')
+  assert.match(yml, /回执 ≤8KB/, 'readonly and spike personas cap the final receipt')
+  assert.match(yml, /PASS 项一行一条/, 'readonly persona keeps PASS items to one line')
+  assert.match(yml, /不贴长篇通过推理/, 'readonly persona forbids long pass rationale')
+  assert.match(yml, /不粘贴长日志或完整 diff/, 'executor persona forbids pasting logs or full diffs')
 })
 
 // ---------------------------------------------------------------------------
@@ -4242,12 +4282,13 @@ test('0.22.0/0.24.0/0.25.0/0.26.0/waveWait/executor: the default text grew by a 
   // 155。0.25.0 删掉 footer 的 label 前缀强制句（净减 47）并在规则 1 换成 spike
   // 半句，累计增量回落到 141。0.26.0 在规则 5 增补「提交前不得清理 dispatch/」，
   // 增量约 160；0.30.0 executor 在规则 1 补普通批默认 subagent_exec / 特殊能力回退
-  // standard 一句（+113）。区间上下界留出措辞微调余量，超出时把实际增量报进失败信息。
+  // standard 一句（+113）。0.33.0 在规则 1/2/4 追加根上下文与回执预算约 +394，
+  // 累计增量 994；区间上下界留出措辞微调余量，超出时把实际增量报进失败信息。
   const body = DEFAULT_RULES.reduce((sum, rule) => sum + rule.length, 0)
   const delta = (body - 3326) + (DEFAULT_FOOTER.length - 702)
   t.diagnostic(`DEFAULT_RULES ${body} 字符 / footer ${DEFAULT_FOOTER.length} 字符 / 累计增量 ${delta}`)
-  assert.ok(delta >= 130 && delta <= 610,
-    `text delta is ${delta} characters (0.21.0 baseline = 3326 body + 702 footer; 0.22.0 grew 22, 0.24.0 grew ~155, 0.25.0 shrank the footer, 0.26.0 grew ~160, 0.29.0 waveWait grew rule 3, 0.30.0 executor grew rule 1 by 113)`)
+  assert.ok(delta >= 850 && delta <= 1100,
+    `text delta is ${delta} characters (0.21.0 baseline = 3326 body + 702 footer; 0.22.0 grew 22, 0.24.0 grew ~155, 0.25.0 shrank the footer, 0.26.0 grew ~160, 0.29.0 waveWait grew rule 3, 0.30.0 executor grew rule 1 by 113, 0.33.0 root-context pass grew rules 1/2/4 by ~394)`)
   assert.equal(DEFAULT_RULES.length, 6, 'the binding lands inside existing rules, never a seventh clause')
 })
 
@@ -6182,7 +6223,7 @@ test('executor: default and business rules route ordinary batches to subagent_ex
 
   assert.equal(
     createHash('sha256').update(AUTO_TEXT).digest('hex'),
-    'adb52c7d3bc93ed84cae21a45cb466ed03506e0ff58effef1af6d0587459bfaf',
+    '4b018f653aa342e16210a34ffea466724a2c96fb479131b1885ad1cafd74a018',
     'AUTO_TEXT stays byte-identical',
   )
   assert.doesNotMatch(AUTO_TEXT, /subagent_exec/)
@@ -7096,6 +7137,20 @@ test('executor-verify: missing stock plugins, shell conditions, persona and comp
   assert.equal(noSendResult.status, 'incomplete')
   assert.ok(noSendResult.missing.some(detail =>
     detail.includes('persona') && detail.includes('send_message')))
+
+  const noBudget = executorVerifyMutatePresetEntry(repo, 'persona', body =>
+    body.map(line => line.replaceAll('回执 ≤2KB', '回执不限')))
+  const noBudgetResult = verifyInstall.assessExecutorBundle(noBudget)
+  assert.equal(noBudgetResult.status, 'incomplete')
+  assert.ok(noBudgetResult.missing.some(detail =>
+    detail.includes('persona') && detail.includes('回执预算')))
+
+  const noReport = executorVerifyMutatePresetEntry(repo, 'persona', body =>
+    body.map(line => line.replaceAll('dispatch/reports/', 'reports/')))
+  const noReportResult = verifyInstall.assessExecutorBundle(noReport)
+  assert.equal(noReportResult.status, 'incomplete')
+  assert.ok(noReportResult.missing.some(detail =>
+    detail.includes('persona') && detail.includes('dispatch/reports/')))
 
   const noCompaction = verifyInstall.assessExecutorBundle(
     executorVerifyRemovePresetEntry(repo, 'compaction'))

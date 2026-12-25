@@ -66,7 +66,9 @@
                 由派发词与 dispatch/ 下的文件提供；材料不足或与代码不符时停报
                 NEEDS_CONTEXT，不得扩大范围、不得尝试写文件。评审逐条给
                 PASS|FAIL + 文件:行号；勘察给「文件:行号 + 相关代码 + 结论 +
-                不确定项」。结论以 final message 回传。
+                不确定项」。结论以 final message 回传；回执 ≤8KB：PASS 项一行一条
+                并注明验证方式，FAIL 项逐条给证据与修改方向，不贴长篇通过推理；
+                长证据由派发方落盘 dispatch/，主控按需定点读。
           - id: tool-fs
             name: '@deepseek-ai/dsh-tool-fs'
             config:
@@ -113,7 +115,8 @@
                 shell 只用于只读探测命令（版本、端口、库表、接口形状）。产物是实测
                 契约表：事实 + 命令 + 退出码 + 关键输出摘录，以 final message 回传，
                 不落盘、不改环境。需要写临时脚本时用内联命令（node -e / pwsh
-                -Command）或 stdout 回传。材料不足停报 NEEDS_CONTEXT，不得扩大范围。
+                -Command）或 stdout 回传。回执 ≤8KB：只给实测契约表与不确定项，
+                不贴长日志。材料不足停报 NEEDS_CONTEXT，不得扩大范围。
           - id: tool-fs
             name: '@deepseek-ai/dsh-tool-fs'
             config:
@@ -179,7 +182,10 @@
                 缺任一必需工具或任务需要特殊能力时，停止并 send_message 主控
                 NEEDS_CONTEXT，由主控显式改用原 subagent + standard；不得自行扩大工具面，
                 不得假装能力存在。发送决策消息不结束任务；完成正文走自动回传。结论以
-                final message 回传。
+                final message 回传。完成前把完整报告、长日志与证据写到派发词指定的
+                dispatch/reports/<批次>.md（未指定则自拟唯一文件名）；final message
+                回执 ≤2KB，只写结论、改动清单、验证命令与退出码、未决风险、报告路径，
+                不粘贴长日志或完整 diff。
           - id: agent-instructions
             name: '@deepseek-ai/dsh-agent-instructions'
             config:

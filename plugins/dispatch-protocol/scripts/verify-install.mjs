@@ -936,6 +936,13 @@ export function assessExecutorBundle(lines) {
     if (!personaText.includes('send_message')) {
       missing.push('persona 缺 send_message 上报约定')
     }
+    // 0.33.0：executor 的最终回执预算与完整报告落盘路径是 persona 的行为契约。
+    if (!personaText.includes('回执 ≤2KB')) {
+      missing.push('persona 缺回执预算 ≤2KB')
+    }
+    if (!personaText.includes('dispatch/reports/')) {
+      missing.push('persona 缺报告落盘路径 dispatch/reports/')
+    }
   }
   const instructions = entries.get('agent-instructions')
   if (instructions !== undefined && !findInsertField(instructions.body, 'maxBytes', '65536')) {
